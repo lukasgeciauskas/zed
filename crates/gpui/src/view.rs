@@ -338,6 +338,8 @@ struct ViewElementCacheKey {
     bounds: Bounds<Pixels>,
     content_mask: ContentMask<Pixels>,
     text_style: TextStyle,
+    /// The forced colors and direction the view inherits (Astryx patch R25).
+    inherited_paint: crate::InheritedPaint,
     opacity: f32,
     transform: crate::ElementTransform,
     /// The offscreen layers around the view (Astryx patch R3): whether there
@@ -556,6 +558,7 @@ fn prepaint_view(
             |element_state, window| {
                 let content_mask = window.content_mask();
                 let text_style = window.text_style();
+                let inherited_paint = window.inherited_paint();
                 let opacity = window.element_opacity();
                 let transform = window.element_transform();
                 let in_offscreen_layer = window.in_offscreen_layer();
@@ -567,6 +570,7 @@ fn prepaint_view(
                     && element_state.cache_key.bounds == bounds
                     && element_state.cache_key.content_mask == content_mask
                     && element_state.cache_key.text_style == text_style
+                    && element_state.cache_key.inherited_paint == inherited_paint
                     && element_state.cache_key.opacity.to_bits() == opacity.to_bits()
                     && element_state.cache_key.transform == transform
                     && element_state.cache_key.in_offscreen_layer == in_offscreen_layer
@@ -606,6 +610,7 @@ fn prepaint_view(
                             bounds,
                             content_mask,
                             text_style,
+                            inherited_paint,
                             opacity,
                             transform,
                             in_offscreen_layer,

@@ -284,6 +284,10 @@ name = "astryx_scrolling"
 path = "examples/astryx_scrolling.rs"
 
 [[example]]
+name = "astryx_forced_colors"
+path = "examples/astryx_forced_colors.rs"
+
+[[example]]
 name = "svg"
 path = "examples/svg/svg.rs"
 

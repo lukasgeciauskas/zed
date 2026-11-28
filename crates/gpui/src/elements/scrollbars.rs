@@ -114,13 +114,16 @@ pub(crate) fn thickness(size: ScrollbarSize) -> Pixels {
     }
 }
 
-/// The bars of an element `bounds` that can scroll by `max` and sits at `offset`.
+/// The bars of an element `bounds` that can scroll by `max` and sits at `offset`. In a
+/// right-to-left element (`rtl`) the vertical bar runs along the left edge, as browsers
+/// place it (Astryx patch R25).
 pub(crate) fn bars(
     bounds: Bounds<Pixels>,
     max: Point<Pixels>,
     offset: Point<Pixels>,
     overflow: Point<Overflow>,
     bar_size: ScrollbarSize,
+    rtl: bool,
 ) -> Vec<Bar> {
     if bar_size == ScrollbarSize::None {
         return Vec::new();
@@ -135,10 +138,12 @@ pub(crate) fn bars(
     };
     if vertical {
         let track_len = bounds.size.height - if horizontal { t } else { px(0.) };
-        let track = Bounds::new(
-            point(bounds.right() - t, bounds.top()),
-            size(t, track_len.max(px(0.))),
-        );
+        let left = if rtl {
+            bounds.left()
+        } else {
+            bounds.right() - t
+        };
+        let track = Bounds::new(point(left, bounds.top()), size(t, track_len.max(px(0.))));
         let len = thumb_len(track_len, bounds.size.height, max.y);
         let start = track.top() + (track_len - len) * (-offset.y / max.y).clamp(0., 1.);
         out.push(Bar {
@@ -149,8 +154,13 @@ pub(crate) fn bars(
     }
     if horizontal {
         let track_len = bounds.size.width - if vertical { t } else { px(0.) };
+        let left = if rtl && vertical {
+            bounds.left() + t
+        } else {
+            bounds.left()
+        };
         let track = Bounds::new(
-            point(bounds.left(), bounds.bottom() - t),
+            point(left, bounds.bottom() - t),
             size(track_len.max(px(0.)), t),
         );
         let len = thumb_len(track_len, bounds.size.width, max.x);

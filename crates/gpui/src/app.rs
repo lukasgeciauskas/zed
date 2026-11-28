@@ -976,6 +976,9 @@ pub struct App {
     pub(crate) mode: GpuiMode,
     pub(crate) cursor_hide_mode: CursorHideMode,
     pub(crate) reduce_motion: bool,
+    /// The forced palette every window paints with while forced colors are on (Astryx
+    /// patch R25).
+    pub(crate) forced_colors: Option<crate::ForcedColors>,
     /// Origin of the shared clock that phase-locks synced repeating animations.
     pub(crate) synced_animation_epoch: Instant,
     power_mode: PowerMode,
@@ -1095,6 +1098,7 @@ impl App {
                 quitting: false,
                 cursor_hide_mode: CursorHideMode::default(),
                 reduce_motion: false,
+                forced_colors: None,
                 synced_animation_epoch,
                 power_mode,
                 accessibility_force_disabled: false,
@@ -1442,6 +1446,24 @@ impl App {
     pub fn set_reduce_motion(&mut self, reduce_motion: bool) {
         if self.reduce_motion != reduce_motion {
             self.reduce_motion = reduce_motion;
+            self.refresh_windows();
+        }
+    }
+
+    /// The forced palette windows paint with while forced colors are on (CSS
+    /// `forced-colors: active`, a Windows contrast theme), else `None` (Astryx patch R25).
+    pub fn forced_colors(&self) -> Option<&crate::ForcedColors> {
+        self.forced_colors.as_ref()
+    }
+
+    /// Turns forced colors on with `palette` (`Some`) or off (`None`) for every window,
+    /// open now or later, except one that keeps its own
+    /// ([`Window::set_forced_colors`](crate::Window::set_forced_colors)). While they are on,
+    /// windows force the colors elements paint as browsers do in forced colors mode; see
+    /// [`ForcedColorScope`](crate::ForcedColorScope).
+    pub fn set_forced_colors(&mut self, palette: Option<crate::ForcedColors>) {
+        if self.forced_colors != palette {
+            self.forced_colors = palette;
             self.refresh_windows();
         }
     }
