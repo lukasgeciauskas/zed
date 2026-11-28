@@ -158,6 +158,55 @@ pub trait Styled: Sized {
         self
     }
 
+    /// Whether forced colors force this element's colors and its subtree's, CSS
+    /// `forced-color-adjust` (Astryx patch R25).
+    fn forced_color_adjust(mut self, adjust: crate::ForcedColorAdjust) -> Self {
+        self.style().forced_color_adjust = Some(adjust);
+        self
+    }
+
+    /// Keeps this element's colors and its subtree's in forced colors, CSS
+    /// `forced-color-adjust: none` (Astryx patch R25).
+    fn forced_color_adjust_none(self) -> Self {
+        self.forced_color_adjust(crate::ForcedColorAdjust::None)
+    }
+
+    /// Paints this element in forced colors as the browser paints the native element
+    /// `role` names: a button's face, border and text, a link's text (Astryx patch R25).
+    fn forced_color_role(mut self, role: crate::ForcedColorRole) -> Self {
+        self.style().forced_color_role = Some(role);
+        self
+    }
+
+    /// The background this element's `@media (forced-colors: active)` rule writes: the
+    /// system color `color`, painted while forced colors are on and never forced (Astryx
+    /// patch R25).
+    fn forced_bg(mut self, color: crate::SystemColor) -> Self {
+        self.style().forced_background = Some(color);
+        self
+    }
+
+    /// The border color this element's forced-colors rule writes (Astryx patch R25).
+    fn forced_border_color(mut self, color: crate::SystemColor) -> Self {
+        self.style().forced_border_color = Some(color);
+        self
+    }
+
+    /// The text color this element's forced-colors rule writes, which its subtree
+    /// inherits; SVGs inside follow it too (Astryx patch R25).
+    fn forced_text_color(mut self, color: crate::SystemColor) -> Self {
+        self.style().forced_text_color = Some(color);
+        self
+    }
+
+    /// The element's inline direction, CSS `direction`, which its subtree inherits
+    /// (Astryx patch R25). GPUI lays out physically; a right-to-left scroller draws its
+    /// vertical scrollbar along its left edge, as browsers do.
+    fn text_direction(mut self, direction: crate::TextDirection) -> Self {
+        self.style().text_direction = Some(direction);
+        self
+    }
+
     /// Sticks this element `offset` below its scrollport's top edge while scrolling would carry
     /// it higher, within its parent, as CSS `position: sticky; top` (Astryx patch R18). It
     /// draws, and takes the pointer, above its siblings.

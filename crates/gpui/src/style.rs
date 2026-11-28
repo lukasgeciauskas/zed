@@ -355,6 +355,32 @@ pub struct Style {
     /// (Astryx patch R3).
     pub mask: Option<crate::LayerMask>,
 
+    /// Whether forced colors force this element's colors, CSS `forced-color-adjust`;
+    /// inherited where unset (Astryx patch R25).
+    pub forced_color_adjust: Option<crate::ForcedColorAdjust>,
+
+    /// The native element whose forced colors this element takes, as the browser's
+    /// forced-colors style sheet gives them (Astryx patch R25). Its forced text color is
+    /// inherited; its background and border apply to this element alone.
+    pub forced_color_role: Option<crate::ForcedColorRole>,
+
+    /// The background this element's `@media (forced-colors: active)` rule writes: a
+    /// system color, painted while forced colors are on and never forced (Astryx patch
+    /// R25).
+    pub forced_background: Option<crate::SystemColor>,
+
+    /// The border color this element's forced-colors rule writes (Astryx patch R25).
+    pub forced_border_color: Option<crate::SystemColor>,
+
+    /// The text color this element's forced-colors rule writes, which its subtree
+    /// inherits (Astryx patch R25).
+    pub forced_text_color: Option<crate::SystemColor>,
+
+    /// The element's inline direction, CSS `direction`; inherited where unset (Astryx
+    /// patch R25). GPUI lays out physically, so the direction only places a scroller's
+    /// vertical scrollbar: along its left edge right to left, as browsers do.
+    pub text_direction: Option<crate::TextDirection>,
+
     /// The grid columns of this element
     /// Roughly equivalent to the Tailwind `grid-cols-<number>`
     pub grid_cols: Option<GridTemplate>,
@@ -848,7 +874,14 @@ impl Style {
 
         window.paint_drop_shadows(bounds, corner_radii, &self.box_shadow);
 
+        // Astryx patch R25: in forced colors, the element's own colors are forced (or
+        // taken from its forced-colors rule) here, and painted as they come out.
+        let forced = window.forced_color_scope();
         let background_color = self.background.as_ref().and_then(Fill::color);
+        let background_color = match forced {
+            Some(scope) => scope.own_background(background_color),
+            None => background_color,
+        };
         if background_color.is_some_and(|color| !color.is_transparent()) {
             let mut border_color = match background_color {
                 Some(color) => match color.tag {
@@ -865,7 +898,7 @@ impl Style {
                 None => Hsla::default(),
             };
             border_color.a = 0.;
-            window.paint_quad(quad(
+            window.paint_quad_unforced(quad(
                 bounds,
                 corner_radii,
                 background_color.unwrap_or_default(),
@@ -879,16 +912,25 @@ impl Style {
 
         continuation(window, cx);
 
-        if self.is_border_visible() {
+        let border_color = match forced {
+            Some(scope) if self.border_widths.any(|length| !length.is_zero()) => {
+                scope.own_border(self.border_color)
+            }
+            _ => self.border_color,
+        };
+        if border_color.is_some_and(|color| !color.is_transparent())
+            && self.border_widths.any(|length| !length.is_zero())
+        {
+            let border_color = border_color.unwrap_or_default();
             let border_widths = self.border_widths.to_pixels(rem_size);
-            let mut background = self.border_color.unwrap_or_default();
+            let mut background = border_color;
             background.a = 0.;
-            window.paint_quad(quad(
+            window.paint_quad_unforced(quad(
                 bounds,
                 corner_radii,
                 background,
                 border_widths,
-                self.border_color.unwrap_or_default(),
+                border_color,
                 self.border_style,
             ));
         }
@@ -898,12 +940,16 @@ impl Style {
             cx.remove_global::<DebugBelow>();
         }
     }
+}
 
-    fn is_border_visible(&self) -> bool {
-        self.border_color
-            .is_some_and(|color| !color.is_transparent())
-            && self.border_widths.any(|length| !length.is_zero())
-    }
+/// An inline direction, CSS `direction` (Astryx patch R25).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+pub enum TextDirection {
+    /// Left to right (`ltr`).
+    #[default]
+    Ltr,
+    /// Right to left (`rtl`).
+    Rtl,
 }
 
 impl Default for Style {
@@ -960,6 +1006,12 @@ impl Default for Style {
             filter_brightness: None,
             filter_grayscale: None,
             mask: None,
+            forced_color_adjust: None,
+            forced_color_role: None,
+            forced_background: None,
+            forced_border_color: None,
+            forced_text_color: None,
+            text_direction: None,
             grid_rows: None,
             grid_cols: None,
             grid_location: None,

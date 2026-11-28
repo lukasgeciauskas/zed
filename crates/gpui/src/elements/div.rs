@@ -2807,48 +2807,57 @@ impl Interactivity {
                     layer_effects.as_ref(),
                     |window| {
                         window.with_element_transform(transform, |window| {
-                            window.with_text_style(style.text_style().cloned(), |window| {
-                                window.with_content_mask(
-                                    style.overflow_mask(bounds, window.rem_size()),
-                                    |window| {
-                                        // Patch R20: nothing inert is a pointer target.
-                                        let hitbox = if window.inert_depth == 0
-                                            && self.should_insert_hitbox(&style, window, cx)
-                                        {
-                                            Some(window.insert_hitbox(bounds, self.hitbox_behavior))
-                                        } else {
-                                            None
-                                        };
+                            // Patch R25: the element's forced colors and direction.
+                            window.with_element_paint(&style, |window| {
+                                window.with_text_style(style.text_style().cloned(), |window| {
+                                    window.with_content_mask(
+                                        style.overflow_mask(bounds, window.rem_size()),
+                                        |window| {
+                                            // Patch R20: nothing inert is a pointer target.
+                                            let hitbox =
+                                                if window.inert_depth == 0
+                                                    && self.should_insert_hitbox(&style, window, cx)
+                                                {
+                                                    Some(window.insert_hitbox(
+                                                        bounds,
+                                                        self.hitbox_behavior,
+                                                    ))
+                                                } else {
+                                                    None
+                                                };
 
-                                        // Window prepaint checks whether the active tooltip is still hovered
-                                        // after this, so it needs the bounds from this frame rather than the
-                                        // ones from when the tooltip was scheduled.
-                                        if self.tooltip_builder.is_some()
-                                            && let Some(hitbox) = hitbox.as_ref()
-                                            && let Some(element_state) = element_state.as_mut()
-                                        {
-                                            element_state
-                                                .tooltip_source_bounds
-                                                .get_or_insert_with(Default::default)
-                                                .set(hitbox.bounds.intersect(&hitbox.content_mask.bounds));
-                                        }
+                                            // Window prepaint checks whether the active tooltip is still hovered
+                                            // after this, so it needs the bounds from this frame rather than the
+                                            // ones from when the tooltip was scheduled.
+                                            if self.tooltip_builder.is_some()
+                                                && let Some(hitbox) = hitbox.as_ref()
+                                                && let Some(element_state) = element_state.as_mut()
+                                            {
+                                                element_state
+                                                    .tooltip_source_bounds
+                                                    .get_or_insert_with(Default::default)
+                                                    .set(hitbox.bounds.intersect(&hitbox.content_mask.bounds));
+                                            }
 
-                                        let scroll_offset =
-                                            self.clamp_scroll_position(bounds, &style, window, cx);
-                                        let result = window
-                                            .with_element_opacity(style.opacity, |window| {
-                                                f(&style, scroll_offset, hitbox, window, cx)
-                                            });
-                                        self.insert_scrollbar_hitboxes(
-                                            bounds,
-                                            &style,
-                                            scroll_offset,
-                                            window,
-                                            cx,
-                                        );
-                                        (result, element_state)
-                                    },
-                                )
+                                            let scroll_offset = self
+                                                .clamp_scroll_position(bounds, &style, window, cx);
+                                            let result = window.with_element_opacity(
+                                                style.opacity,
+                                                |window| {
+                                                    f(&style, scroll_offset, hitbox, window, cx)
+                                                },
+                                            );
+                                            self.insert_scrollbar_hitboxes(
+                                                bounds,
+                                                &style,
+                                                scroll_offset,
+                                                window,
+                                                cx,
+                                            );
+                                            (result, element_state)
+                                        },
+                                    )
+                                })
                             })
                         })
                     },
@@ -3021,15 +3030,17 @@ impl Interactivity {
                     |window| {
                         window.with_element_transform(transform, |window| {
                             window.with_element_opacity(style.opacity, |window| {
-                                style.paint(
-                                    bounds,
-                                    window,
-                                    cx,
-                                    |window: &mut Window, cx: &mut App| {
-                                        window.with_text_style(
-                                            style.text_style().cloned(),
-                                            |window| {
-                                                window.with_content_mask(
+                                // Patch R25: the element's forced colors and direction.
+                                window.with_element_paint(&style, |window| {
+                                    style.paint(
+                                        bounds,
+                                        window,
+                                        cx,
+                                        |window: &mut Window, cx: &mut App| {
+                                            window.with_text_style(
+                                                style.text_style().cloned(),
+                                                |window| {
+                                                    window.with_content_mask(
                                     style.overflow_mask(bounds, window.rem_size()),
                                     |window| {
                                         window.with_tab_scope(tab_group, self.tab_trap, |window| {
@@ -3126,10 +3137,11 @@ impl Interactivity {
                                         })
                                     },
                                 );
-                                            },
-                                        );
-                                    },
-                                );
+                                                },
+                                            );
+                                        },
+                                    );
+                                });
                             });
                         });
                     },
@@ -3853,12 +3865,14 @@ impl Interactivity {
         if alpha <= 0. {
             return;
         }
+        let rtl = window.text_direction() == crate::TextDirection::Rtl;
         for bar in super::scrollbars::bars(
             bounds,
             max.get(),
             offset,
             style.overflow,
             style.scrollbar_size,
+            rtl,
         ) {
             let hitbox = window.insert_hitbox(bar.track, HitboxBehavior::BlockMouseExceptScroll);
             self.scrollbar_hitboxes.push((bar.axis, hitbox));
@@ -3896,7 +3910,9 @@ impl Interactivity {
         let current_view = window.current_view();
         let overflow = style.overflow;
         let bar_size = style.scrollbar_size;
-        let bars_now = bars(bounds, max.get(), *offset.borrow(), overflow, bar_size);
+        // Patch R25: a right-to-left scroller's vertical bar runs along its left edge.
+        let rtl = window.text_direction() == crate::TextDirection::Rtl;
+        let bars_now = bars(bounds, max.get(), *offset.borrow(), overflow, bar_size, rtl);
         if bars_now.is_empty() {
             return;
         }
@@ -3921,8 +3937,41 @@ impl Interactivity {
                 let state = state.borrow();
                 (state.hovered, state.drag.map(|(axis, _)| axis))
             };
+            // Patch R25: forced colors reset `scrollbar-color`, and the platform draws its
+            // forced-colors bars (Chromium's Fluent scrollbars): a `ButtonText` thumb,
+            // `Highlight` while hovered or dragged, on a `ButtonFace` track outlined in
+            // `ButtonText`.
+            let forced = window.forced_colors().copied().filter(|_| {
+                style.scrollbar_color.is_none()
+                    || window
+                        .forced_color_scope()
+                        .is_some_and(|scope| scope.forces())
+            });
             for bar in &bars_now {
                 let active = hovered == Some(bar.axis) || dragged == Some(bar.axis);
+                if let Some(palette) = forced {
+                    use crate::SystemColor;
+                    let outline = palette.get(SystemColor::ButtonText).opacity(alpha);
+                    window.paint_quad_unforced(crate::quad(
+                        bar.track,
+                        crate::Corners::default(),
+                        palette.get(SystemColor::ButtonFace).opacity(alpha),
+                        crate::Edges::all(px(1.)),
+                        outline,
+                        crate::BorderStyle::Solid,
+                    ));
+                    let thumb = painted_thumb(bar);
+                    let radius = thumb.size.width.min(thumb.size.height) / 2.;
+                    let thumb_color = if active {
+                        palette.get(SystemColor::Highlight)
+                    } else {
+                        palette.get(SystemColor::ButtonText)
+                    };
+                    window.paint_quad_unforced(
+                        crate::fill(thumb, thumb_color.opacity(alpha)).corner_radii(radius),
+                    );
+                    continue;
+                }
                 let color = colors(style.scrollbar_color, active);
                 if color.track.a > 0. {
                     window.paint_quad(crate::fill(bar.track, color.track.opacity(alpha)));
@@ -3938,7 +3987,7 @@ impl Interactivity {
         let geometry = {
             let (max, offset) = (max.clone(), offset.clone());
             move |axis: Axis| {
-                bars(bounds, max.get(), *offset.borrow(), overflow, bar_size)
+                bars(bounds, max.get(), *offset.borrow(), overflow, bar_size, rtl)
                     .into_iter()
                     .find(|bar| bar.axis == axis)
             }

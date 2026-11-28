@@ -1047,6 +1047,8 @@ pub(crate) struct DeferredDraw {
     parent_node: DispatchNodeId,
     element_id_stack: ElementIdStack,
     text_style_stack: Vec<TextStyleRefinement>,
+    /// The forced colors and direction where the draw was deferred (Astryx patch R25).
+    inherited_paint: crate::InheritedPaint,
     content_mask: Option<ContentMask<Pixels>>,
     rem_size: Pixels,
     element: Option<AnyElement>,
@@ -1500,6 +1502,14 @@ pub struct Window {
     pub(crate) root: Option<AnyView>,
     pub(crate) element_id_stack: ElementIdStack,
     pub(crate) text_style_stack: Vec<TextStyleRefinement>,
+    /// The forced palette this frame paints with (Astryx patch R25): the window's own,
+    /// else the app's.
+    pub(crate) forced_colors: Option<crate::ForcedColors>,
+    /// The palette the window keeps whatever the app's is, once `set_forced_colors` set it.
+    forced_colors_override: Option<Option<crate::ForcedColors>>,
+    /// The forced colors and direction of each element drawing, innermost last (Astryx
+    /// patch R25).
+    pub(crate) inherited_paint_stack: Vec<crate::InheritedPaint>,
     pub(crate) rendered_entity_stack: Vec<EntityId>,
     pub(crate) element_offset_stack: Vec<Point<Pixels>>,
     /// Whether the element whose layout was last requested is sticky (Astryx patch R18).
@@ -2728,6 +2738,9 @@ impl Window {
             root: None,
             element_id_stack: ElementIdStack::default(),
             text_style_stack: Vec::new(),
+            forced_colors: cx.forced_colors,
+            forced_colors_override: None,
+            inherited_paint_stack: Vec::new(),
             rendered_entity_stack: Vec::new(),
             element_offset_stack: Vec::new(),
             sticky_report: false,
@@ -3121,6 +3134,113 @@ impl Window {
             style.refine(refinement);
         }
         style
+    }
+
+    /// The forced palette this window paints with while forced colors are on (CSS
+    /// `forced-colors: active`), else `None` (Astryx patch R25): the window's own
+    /// ([`Self::set_forced_colors`]), else the app's ([`App::set_forced_colors`]).
+    pub fn forced_colors(&self) -> Option<&crate::ForcedColors> {
+        self.forced_colors.as_ref()
+    }
+
+    /// Gives this window a forced palette of its own, whatever the app's is: `Some` turns
+    /// forced colors on with it, `None` turns them off. [`Self::follow_app_forced_colors`]
+    /// undoes it.
+    pub fn set_forced_colors(&mut self, palette: Option<crate::ForcedColors>) {
+        self.forced_colors_override = Some(palette);
+        if self.forced_colors != palette {
+            self.forced_colors = palette;
+            self.refresh();
+        }
+    }
+
+    /// Drops the window's own forced palette: the app's applies again.
+    pub fn follow_app_forced_colors(&mut self, cx: &App) {
+        self.forced_colors_override = None;
+        if self.forced_colors != cx.forced_colors {
+            self.forced_colors = cx.forced_colors;
+            self.refresh();
+        }
+    }
+
+    /// What forced colors paint in the element drawing now, while they are on (Astryx
+    /// patch R25). Elements that paint their own quads, glyphs or paths read it, or ask
+    /// [`Self::forced_color`].
+    pub fn forced_color_scope(&self) -> Option<crate::ForcedColorScope> {
+        self.forced_colors.as_ref()?;
+        self.inherited_paint().forced
+    }
+
+    /// What painting `color` as `property` paints in the element drawing now: `color`
+    /// itself unless forced colors are on and force it (Astryx patch R25).
+    pub fn forced_color(&self, property: crate::ForcedColorProperty, color: Hsla) -> Hsla {
+        self.forced_color_scope()
+            .map_or(color, |scope| scope.resolve(property, color))
+    }
+
+    /// Paints `f` with `adjust` as its `forced-color-adjust`: an element that paints
+    /// colors forced colors must keep (a color swatch, a chart's series) wraps that
+    /// painting in `ForcedColorAdjust::None` (Astryx patch R25).
+    pub fn with_forced_color_adjust<R>(
+        &mut self,
+        adjust: crate::ForcedColorAdjust,
+        f: impl FnOnce(&mut Self) -> R,
+    ) -> R {
+        let Some(palette) = self.forced_colors else {
+            return f(self);
+        };
+        let mut paint = self.inherited_paint();
+        paint.forced = paint
+            .forced
+            .map(|scope| scope.with_adjust(adjust, &palette));
+        self.inherited_paint_stack.push(paint);
+        let result = f(self);
+        self.inherited_paint_stack.pop();
+        result
+    }
+
+    /// The inline direction of the element drawing now, CSS `direction` (Astryx patch
+    /// R25).
+    pub fn text_direction(&self) -> crate::TextDirection {
+        self.inherited_paint().direction
+    }
+
+    /// The forced colors and direction the element drawing now inherits.
+    pub(crate) fn inherited_paint(&self) -> crate::InheritedPaint {
+        self.inherited_paint_stack
+            .last()
+            .copied()
+            .unwrap_or_else(|| crate::InheritedPaint {
+                forced: self
+                    .forced_colors
+                    .as_ref()
+                    .map(crate::ForcedColorScope::root),
+                direction: crate::TextDirection::Ltr,
+            })
+    }
+
+    /// Prepaints or paints `f` as the inside of an element styled with `style`: its
+    /// forced colors and direction apply there (Astryx patch R25).
+    pub(crate) fn with_element_paint<R>(
+        &mut self,
+        style: &crate::Style,
+        f: impl FnOnce(&mut Self) -> R,
+    ) -> R {
+        if self.forced_colors.is_none() && style.text_direction.is_none() {
+            return f(self);
+        }
+        let parent = self.inherited_paint();
+        let paint = crate::InheritedPaint {
+            forced: match (parent.forced, self.forced_colors.as_ref()) {
+                (Some(scope), Some(palette)) => Some(scope.child(style, palette)),
+                _ => None,
+            },
+            direction: style.text_direction.unwrap_or(parent.direction),
+        };
+        self.inherited_paint_stack.push(paint);
+        let result = f(self);
+        self.inherited_paint_stack.pop();
+        result
     }
 
     /// Check if the platform window is maximized.
@@ -3569,6 +3689,31 @@ impl Window {
     #[cfg(any(test, feature = "test-support"))]
     pub fn painted_underlines(&self) -> Vec<Underline> {
         self.rendered_frame.scene.underlines.clone()
+    }
+
+    /// Returns the shadows in the most recently rendered frame's scene.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn painted_shadows(&self) -> Vec<Shadow> {
+        self.rendered_frame.scene.shadows.clone()
+    }
+
+    /// Returns the monochrome sprites (glyphs without subpixel antialiasing, and SVGs) in
+    /// the most recently rendered frame's scene.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn painted_monochrome_sprites(&self) -> Vec<MonochromeSprite> {
+        self.rendered_frame.scene.monochrome_sprites.clone()
+    }
+
+    /// Returns the subpixel-antialiased glyphs in the most recently rendered frame's scene.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn painted_subpixel_sprites(&self) -> Vec<SubpixelSprite> {
+        self.rendered_frame.scene.subpixel_sprites.clone()
+    }
+
+    /// Returns the paths in the most recently rendered frame's scene.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn painted_paths(&self) -> Vec<PaintedPath> {
+        self.rendered_frame.scene.paths.clone()
     }
 
     /// Set the content size of the window.
@@ -4029,9 +4174,11 @@ impl Window {
             pad: 0,
             bounds: self.underline_bounds(origin, width, style),
             content_mask: self.snapped_content_mask(),
-            color: style
-                .color
-                .unwrap_or_default()
+            color: self
+                .forced_color(
+                    crate::ForcedColorProperty::Fill,
+                    style.color.unwrap_or_default(),
+                )
                 .opacity(self.element_opacity()),
             thickness: self.snap_stroke(style.thickness),
             wavy: style.wavy.into(),
@@ -4226,6 +4373,8 @@ impl Window {
             self.layer_snapshots.clear();
             self.refresh();
         }
+        // Astryx patch R25: the frame paints with the window's palette, else the app's.
+        self.forced_colors = self.forced_colors_override.unwrap_or(cx.forced_colors);
         self.invalidate_entities();
         cx.entities.clear_accessed();
         debug_assert!(self.rendered_entity_stack.is_empty());
@@ -4713,6 +4862,9 @@ impl Window {
                         .clone_from(&deferred_draw.element_id_stack);
                     self.text_style_stack
                         .clone_from(&deferred_draw.text_style_stack);
+                    self.inherited_paint_stack.clear();
+                    self.inherited_paint_stack
+                        .push(deferred_draw.inherited_paint);
                     (
                         deferred_draw.element.take(),
                         deferred_draw.parent_node,
@@ -4758,6 +4910,7 @@ impl Window {
 
             self.element_id_stack.clear();
             self.text_style_stack.clear();
+            self.inherited_paint_stack.clear();
             round_start = round_end;
         }
     }
@@ -4777,6 +4930,9 @@ impl Window {
             let deferred_draw = &mut deferred_draws[deferred_draw_ix];
             self.element_id_stack
                 .clone_from(&deferred_draw.element_id_stack);
+            self.inherited_paint_stack.clear();
+            self.inherited_paint_stack
+                .push(deferred_draw.inherited_paint);
             self.next_frame
                 .dispatch_tree
                 .set_active_node(deferred_draw.parent_node);
@@ -4802,6 +4958,7 @@ impl Window {
         }
         self.next_frame.deferred_draws = deferred_draws;
         self.element_id_stack.clear();
+        self.inherited_paint_stack.clear();
     }
 
     fn deferred_draw_traversal_order(&mut self) -> SmallVec<[usize; 8]> {
@@ -4871,6 +5028,7 @@ impl Window {
                     parent_node: reused_subtree.refresh_node_id(deferred_draw.parent_node),
                     element_id_stack: deferred_draw.element_id_stack.clone(),
                     text_style_stack: deferred_draw.text_style_stack.clone(),
+                    inherited_paint: deferred_draw.inherited_paint,
                     content_mask: deferred_draw.content_mask,
                     rem_size: deferred_draw.rem_size,
                     priority: deferred_draw.priority,
@@ -5443,6 +5601,7 @@ impl Window {
             parent_node,
             element_id_stack: self.element_id_stack.clone(),
             text_style_stack: self.text_style_stack.clone(),
+            inherited_paint: self.inherited_paint(),
             content_mask,
             rem_size: self.rem_size(),
             priority,
@@ -5483,6 +5642,13 @@ impl Window {
         shadows: &[BoxShadow],
     ) {
         self.invalidator.debug_assert_paint();
+        // Astryx patch R25: forced colors drop box shadows.
+        if self
+            .forced_color_scope()
+            .is_some_and(|scope| scope.drops_shadows())
+        {
+            return;
+        }
 
         let transform = self.element_transform();
         let transformed_shadows;
@@ -5548,6 +5714,13 @@ impl Window {
         shadows: &[BoxShadow],
     ) {
         self.invalidator.debug_assert_paint();
+        // Astryx patch R25: forced colors drop box shadows.
+        if self
+            .forced_color_scope()
+            .is_some_and(|scope| scope.drops_shadows())
+        {
+            return;
+        }
 
         let transform = self.element_transform();
         let transformed_shadows;
@@ -5660,6 +5833,19 @@ impl Window {
     /// where the circular arcs meet. This will not display well when combined with dashed borders.
     /// Use `Corners::clamp_radii_for_quad_size` if the radii should fit within the bounds.
     pub fn paint_quad(&mut self, mut quad: PaintQuad) {
+        // Astryx patch R25: forced colors force the fill and the border.
+        if let Some(scope) = self.forced_color_scope() {
+            quad.background = scope.background(quad.background).unwrap_or_default();
+            if quad.border_widths != Edges::default() {
+                quad.border_color = scope.border(quad.border_color);
+            }
+        }
+        self.paint_quad_unforced(quad);
+    }
+
+    /// [`Self::paint_quad`] with the quad's colors as they are, for a style whose
+    /// forced colors are already resolved.
+    pub(crate) fn paint_quad_unforced(&mut self, mut quad: PaintQuad) {
         self.invalidator.debug_assert_paint();
 
         let transform = self.element_transform();
@@ -5789,7 +5975,12 @@ impl Window {
             path.transformed(&transform)
         };
         let opacity = self.element_opacity();
-        let color: Background = color.into();
+        let mut color: Background = color.into();
+        // Astryx patch R25: a filled shape follows the forced text color, as an SVG fill
+        // does; a gradient (a paint server) stays.
+        if let (Some(scope), Some(solid)) = (self.forced_color_scope(), color.as_solid()) {
+            color = scope.fill(solid).into();
+        }
         self.next_frame.scene.insert_primitive(PaintedPath::new(
             path,
             scale_factor,
@@ -5841,7 +6032,12 @@ impl Window {
             bounds,
             content_mask: self.snapped_content_mask(),
             thickness: self.snap_stroke(height),
-            color: style.color.unwrap_or_default().opacity(opacity),
+            color: self
+                .forced_color(
+                    crate::ForcedColorProperty::Fill,
+                    style.color.unwrap_or_default(),
+                )
+                .opacity(opacity),
             wavy: false.into(),
         });
     }
@@ -5864,6 +6060,8 @@ impl Window {
     ) -> Result<()> {
         self.invalidator.debug_assert_paint();
 
+        // Astryx patch R25: forced colors force the text color.
+        let color = self.forced_color(crate::ForcedColorProperty::Text, color);
         let element_opacity = self.element_opacity();
         let scale_factor = self.scale_factor();
         let transform = self.element_transform();
@@ -6059,6 +6257,9 @@ impl Window {
         cx: &App,
     ) -> Result<()> {
         self.invalidator.debug_assert_paint();
+
+        // Astryx patch R25: an SVG's `currentColor` fill follows the forced text color.
+        let color = self.forced_color(crate::ForcedColorProperty::Fill, color);
 
         let element_transform = self.element_transform();
         let transformation = element_transform.after_matrix(transformation, self.scale_factor());
