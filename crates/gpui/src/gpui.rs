@@ -36,6 +36,7 @@ mod element;
 mod element_transform;
 mod elements;
 mod executor;
+mod forced_colors;
 mod geometry;
 mod gestures;
 mod global;
@@ -127,6 +128,11 @@ pub use element::*;
 pub use element_transform::*;
 pub use elements::*;
 pub use executor::*;
+pub(crate) use forced_colors::InheritedPaint;
+pub use forced_colors::{
+    ForcedColorAdjust, ForcedColorProperty, ForcedColorRole, ForcedColorScope, ForcedColors,
+    SystemColor,
+};
 pub use geometry::*;
 pub use gestures::*;
 pub use global::*;
