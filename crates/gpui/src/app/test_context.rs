@@ -1705,6 +1705,76 @@ mod accessibility_tests {
         }
     }
 
+    struct Related;
+
+    impl Render for Related {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            use crate::ParentElement as _;
+            div()
+                .child(
+                    div()
+                        .id("dialog")
+                        .role(accesskit::Role::Dialog)
+                        .aria_labelled_by(["title"])
+                        .aria_described_by(["body", "nothing-by-this-name"]),
+                )
+                .child(
+                    div()
+                        .id("title")
+                        .role(accesskit::Role::Heading)
+                        .aria_id("title")
+                        .aria_label("Settings"),
+                )
+                .child(
+                    div()
+                        .id("body")
+                        .role(accesskit::Role::Paragraph)
+                        .aria_id("body")
+                        .aria_label("Changes save at once"),
+                )
+                .child(
+                    div()
+                        .id("status")
+                        .role(accesskit::Role::Status)
+                        .aria_live(accesskit::Live::Polite)
+                        .aria_atomic(true)
+                        .aria_label("Saved"),
+                )
+        }
+    }
+
+    // Astryx patch R31: naming and describing relations by name, and live regions.
+    #[gpui::test]
+    fn relations_by_name_and_live_regions_reach_the_tree(cx: &mut TestAppContext) {
+        let (_, cx) = cx.add_window_view(|_, _| Related);
+        assert!(cx.activate_accessibility());
+        cx.update(|window, _| window.refresh());
+        cx.run_until_parked();
+        let tree = cx.accessibility_tree().expect("a tree");
+        let id_of = |label: &str| {
+            tree.nodes
+                .iter()
+                .find(|(_, node)| node.label() == Some(label))
+                .map(|(id, _)| *id)
+                .expect(label)
+        };
+        let (title, body) = (id_of("Settings"), id_of("Changes save at once"));
+        let (_, dialog) = tree
+            .nodes
+            .iter()
+            .find(|(_, node)| node.role() == accesskit::Role::Dialog)
+            .expect("the dialog");
+        assert_eq!(dialog.labelled_by(), [title]);
+        assert_eq!(dialog.described_by(), [body], "an unknown name is skipped");
+        let (_, status) = tree
+            .nodes
+            .iter()
+            .find(|(_, node)| node.role() == accesskit::Role::Status)
+            .expect("the status");
+        assert_eq!(status.live(), Some(accesskit::Live::Polite));
+        assert!(status.is_live_atomic());
+    }
+
     // Astryx patch R29: a test reads the tree a screen reader gets.
     #[gpui::test]
     fn a_test_window_reports_its_accessibility_tree(cx: &mut TestAppContext) {

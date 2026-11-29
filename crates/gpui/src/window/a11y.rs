@@ -123,6 +123,18 @@ pub(crate) type A11yActionListener =
 ///
 /// Manages the AccessKit tree that is built each frame and the mappings
 /// needed to dispatch incoming action requests back to the right elements.
+/// A relation between accessibility nodes that names its targets (Astryx patches R15,
+/// R31).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum A11yRelation {
+    /// `aria-controls`.
+    Controls,
+    /// `aria-labelledby`: the targets' text names the owner.
+    LabelledBy,
+    /// `aria-describedby`: the targets' text describes the owner.
+    DescribedBy,
+}
+
 pub(crate) struct A11y {
     /// Whether accessibility has been [forcibly disabled] for this window.
     ///
@@ -396,9 +408,10 @@ pub(crate) struct A11yNodeBuilder {
     /// focused.
     active_descendant: Option<NodeId>,
     /// Astryx patch R15: nodes by the name `aria_id` gives them, and the
-    /// `aria-controls` relations to resolve at the end of the frame.
+    /// Relations by name (`aria-controls`, `aria-labelledby`, `aria-describedby`) to
+    /// resolve at the end of the frame (Astryx patches R15, R31).
     named: FxHashMap<SharedString, NodeId>,
-    controls: Vec<(NodeId, SmallVec<[SharedString; 2]>)>,
+    controls: Vec<(NodeId, A11yRelation, SmallVec<[SharedString; 2]>)>,
     #[cfg(debug_assertions)]
     node_info: FxHashMap<NodeId, debug::NodeDebugInfo>,
 }
@@ -514,16 +527,21 @@ impl A11yNodeBuilder {
         self.named.insert(name, id);
     }
 
-    /// Astryx patch R15: `owner` controls the nodes named `names`.
-    pub(crate) fn relate_controls(&mut self, owner: NodeId, names: SmallVec<[SharedString; 2]>) {
-        self.controls.push((owner, names));
+    /// Astryx patches R15 and R31: `owner` relates to the nodes named `names`.
+    pub(crate) fn relate(
+        &mut self,
+        owner: NodeId,
+        relation: A11yRelation,
+        names: SmallVec<[SharedString; 2]>,
+    ) {
+        self.controls.push((owner, relation, names));
     }
 
     /// Astryx patch R15: sets each pending relation on its owner, with the
     /// named nodes this frame built.
     fn resolve_relations(&mut self) {
         let controls = std::mem::take(&mut self.controls);
-        for (owner, names) in controls {
+        for (owner, relation, names) in controls {
             let ids: Vec<NodeId> = names
                 .iter()
                 .filter_map(|name| self.named.get(name).copied())
@@ -533,7 +551,11 @@ impl A11yNodeBuilder {
                 continue;
             }
             if let Some((_, node)) = self.all_nodes.iter_mut().find(|(id, _)| *id == owner) {
-                node.set_controls(ids);
+                match relation {
+                    A11yRelation::Controls => node.set_controls(ids),
+                    A11yRelation::LabelledBy => node.set_labelled_by(ids),
+                    A11yRelation::DescribedBy => node.set_described_by(ids),
+                }
             }
         }
         self.named.clear();
@@ -730,8 +752,9 @@ mod tests {
         let button = NodeId(1);
         let (first, second) = (NodeId(2), NodeId(3));
         assert!(builder.push(button, test_node()));
-        builder.relate_controls(
+        builder.relate(
             button,
+            super::A11yRelation::Controls,
             ["a".into(), "missing".into(), "b".into()]
                 .into_iter()
                 .collect(),
@@ -757,7 +780,11 @@ mod tests {
         // A new frame forgets the names.
         let mut builder = new_builder();
         assert!(builder.push(button, test_node()));
-        builder.relate_controls(button, ["a".into()].into_iter().collect());
+        builder.relate(
+            button,
+            super::A11yRelation::Controls,
+            ["a".into()].into_iter().collect(),
+        );
         builder.pop();
         let update = builder.finalize();
         assert!(

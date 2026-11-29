@@ -1577,6 +1577,40 @@ pub trait StatefulInteractiveElement: InteractiveElement {
         self
     }
 
+    /// Astryx patch R31: the elements whose text names this one (`aria-labelledby`), by
+    /// the names their `aria_id` gives, in order. A name no node has this frame is
+    /// skipped.
+    fn aria_labelled_by(
+        mut self,
+        names: impl IntoIterator<Item = impl Into<SharedString>>,
+    ) -> Self {
+        self.interactivity().aria_labelled_by = names.into_iter().map(Into::into).collect();
+        self
+    }
+
+    /// Astryx patch R31: the elements whose text describes this one
+    /// (`aria-describedby`), by the names their `aria_id` gives, in order.
+    fn aria_described_by(
+        mut self,
+        names: impl IntoIterator<Item = impl Into<SharedString>>,
+    ) -> Self {
+        self.interactivity().aria_described_by = names.into_iter().map(Into::into).collect();
+        self
+    }
+
+    /// Astryx patch R31: makes this element a live region (`aria-live`): assistive
+    /// technology announces changes to its content as it does a browser's.
+    fn aria_live(mut self, live: accesskit::Live) -> Self {
+        self.interactivity().aria.live = Some(live);
+        self
+    }
+
+    /// Astryx patch R31: a live region announced whole on any change (`aria-atomic`).
+    fn aria_atomic(mut self, atomic: bool) -> Self {
+        self.interactivity().aria.atomic = atomic;
+        self
+    }
+
     /// Report this element as the active descendant of the element that
     /// tracks `focus` (`aria-activedescendant`), while that element holds
     /// focus, wherever this element sits in the tree: the options of a
@@ -2472,6 +2506,9 @@ pub(crate) struct AriaProperties {
     pub(crate) has_popup: Option<accesskit::HasPopup>,
     // Astryx patch R14: a sorted column header's direction.
     pub(crate) sort_direction: Option<accesskit::SortDirection>,
+    // Astryx patch R31: live regions.
+    pub(crate) live: Option<accesskit::Live>,
+    pub(crate) atomic: bool,
 }
 
 /// The interactivity struct. Powers all of the general-purpose
@@ -2560,6 +2597,9 @@ pub struct Interactivity {
     // named elements this one controls (`aria-controls`).
     pub(crate) a11y_name: Option<SharedString>,
     pub(crate) aria_controls: SmallVec<[SharedString; 2]>,
+    // Astryx patch R31: naming and describing relations.
+    pub(crate) aria_labelled_by: SmallVec<[SharedString; 2]>,
+    pub(crate) aria_described_by: SmallVec<[SharedString; 2]>,
     pub(crate) override_role: Option<accesskit::Role>,
     pub(crate) aria: AriaProperties,
 
@@ -2758,11 +2798,23 @@ impl Interactivity {
             if let Some(name) = self.a11y_name.clone() {
                 window.a11y.nodes.name_node(name, node_id);
             }
-            if !self.aria_controls.is_empty() {
-                window
-                    .a11y
-                    .nodes
-                    .relate_controls(node_id, self.aria_controls.clone());
+            for (relation, names) in [
+                (
+                    crate::window::a11y::A11yRelation::Controls,
+                    &self.aria_controls,
+                ),
+                (
+                    crate::window::a11y::A11yRelation::LabelledBy,
+                    &self.aria_labelled_by,
+                ),
+                (
+                    crate::window::a11y::A11yRelation::DescribedBy,
+                    &self.aria_described_by,
+                ),
+            ] {
+                if !names.is_empty() {
+                    window.a11y.nodes.relate(node_id, relation, names.clone());
+                }
             }
         }
         window.with_optional_element_state::<InteractiveElementState, _>(
@@ -4424,6 +4476,12 @@ impl Interactivity {
         }
         if let Some(keyshortcuts) = &self.aria.keyshortcuts {
             node.set_keyboard_shortcut(keyshortcuts.to_string());
+        }
+        if let Some(live) = self.aria.live {
+            node.set_live(live);
+        }
+        if self.aria.atomic {
+            node.set_live_atomic();
         }
         if let Some(selected) = self.aria.selected {
             node.set_selected(selected);
