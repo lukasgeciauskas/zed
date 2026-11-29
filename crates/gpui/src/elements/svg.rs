@@ -346,7 +346,7 @@ impl Transformation {
 }
 
 /// How a value's rate of change varies over one pass of a [`TimedTransformation`].
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default)]
 pub enum Easing {
     /// A constant rate.
     #[default]
@@ -361,7 +361,24 @@ pub enum Easing {
     /// Unlike the other easings it ends where it started, so the value
     /// reaches `to` at the first beat and is back at `from` by the end.
     Heartbeat,
+    /// CSS's `cubic-bezier(x1, y1, x2, y2)` (Astryx patch R33): `ease-in-out` is
+    /// `CubicBezier(0.42, 0.0, 0.58, 1.0)`, `ease` is `CubicBezier(0.25, 0.1, 0.25, 1.0)`.
+    CubicBezier(f32, f32, f32, f32),
 }
+
+impl PartialEq for Easing {
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Easing::CubicBezier(a, b, c, d), Easing::CubicBezier(e, f, g, h)) => [a, b, c, d]
+                .iter()
+                .zip([e, f, g, h])
+                .all(|(x, y)| x.to_bits() == y.to_bits()),
+            _ => std::mem::discriminant(self) == std::mem::discriminant(other),
+        }
+    }
+}
+
+impl Eq for Easing {}
 
 impl Easing {
     fn apply(self, delta: f32) -> f32 {
@@ -371,8 +388,54 @@ impl Easing {
             Easing::EaseInOut => ease_in_out(delta),
             Easing::EaseOutQuint => ease_out_quint()(delta),
             Easing::Heartbeat => heartbeat(delta),
+            Easing::CubicBezier(x1, y1, x2, y2) => cubic_bezier(x1, y1, x2, y2, delta),
         }
     }
+}
+
+/// The progress `cubic-bezier(x1, y1, x2, y2)` gives at `delta`, as browsers solve it:
+/// the curve's parameter for `x = delta` by Newton's method, falling back to bisection,
+/// then its `y` (Astryx patch R33).
+pub fn cubic_bezier(x1: f32, y1: f32, x2: f32, y2: f32, delta: f32) -> f32 {
+    let delta = delta.clamp(0., 1.);
+    if delta == 0. || delta == 1. {
+        return delta;
+    }
+    let (x1, y1, x2, y2) = (x1 as f64, y1 as f64, x2 as f64, y2 as f64);
+    let (cx, cy) = (3. * x1, 3. * y1);
+    let (bx, by) = (3. * (x2 - x1) - cx, 3. * (y2 - y1) - cy);
+    let (ax, ay) = (1. - cx - bx, 1. - cy - by);
+    let x_at = |t: f64| ((ax * t + bx) * t + cx) * t;
+    let y_at = |t: f64| ((ay * t + by) * t + cy) * t;
+    let dx_at = |t: f64| (3. * ax * t + 2. * bx) * t + cx;
+    let x = delta as f64;
+    let mut t = x;
+    for _ in 0..8 {
+        let error = x_at(t) - x;
+        if error.abs() < 1e-7 {
+            return y_at(t) as f32;
+        }
+        let slope = dx_at(t);
+        if slope.abs() < 1e-6 {
+            break;
+        }
+        t -= error / slope;
+    }
+    let (mut low, mut high) = (0., 1.);
+    t = x;
+    for _ in 0..64 {
+        let value = x_at(t);
+        if (value - x).abs() < 1e-7 {
+            break;
+        }
+        if value < x {
+            low = t;
+        } else {
+            high = t;
+        }
+        t = (low + high) / 2.;
+    }
+    y_at(t) as f32
 }
 
 /// A [`Transformation`] that repeatedly moves from one pose to another over a
@@ -734,5 +797,35 @@ mod tests {
                 .child(icon().with_timed_transformation(self.spin.with_max_fps(20.)))
                 .child(icon().with_transformation(Transformation::alpha(0.5)))
         }
+    }
+}
+
+#[cfg(test)]
+mod cubic_bezier_tests {
+    use super::{Easing, cubic_bezier};
+
+    // Astryx patch R33: CSS's timing functions, against an independent bisection.
+    #[test]
+    fn css_timing_functions_match_the_browser() {
+        let cases = [
+            ((0.25, 0.1, 0.25, 1.0), 0.5, 0.802_403_4),
+            ((0.42, 0.0, 0.58, 1.0), 0.25, 0.129_161_93),
+            ((0.42, 0.0, 1.0, 1.0), 0.5, 0.315_356_8),
+            ((0.0, 0.0, 0.58, 1.0), 0.7, 0.870_423_2),
+        ];
+        for ((x1, y1, x2, y2), x, expected) in cases {
+            let y = cubic_bezier(x1, y1, x2, y2, x);
+            assert!(
+                (y - expected).abs() < 1e-4,
+                "cubic-bezier({x1}, {y1}, {x2}, {y2}) at {x}: {y}"
+            );
+        }
+        assert_eq!(cubic_bezier(0.42, 0.0, 0.58, 1.0, 0.0), 0.0);
+        assert_eq!(cubic_bezier(0.42, 0.0, 0.58, 1.0, 1.0), 1.0);
+        assert_eq!(
+            Easing::CubicBezier(0.42, 0.0, 0.58, 1.0),
+            Easing::CubicBezier(0.42, 0.0, 0.58, 1.0)
+        );
+        assert_ne!(Easing::CubicBezier(0.42, 0.0, 0.58, 1.0), Easing::EaseInOut);
     }
 }
