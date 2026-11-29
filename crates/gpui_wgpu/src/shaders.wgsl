@@ -84,7 +84,9 @@ struct GlobalParams {
     depth_scale: f32,
     quad_count: u32,
     premultiplied_alpha: u32,
-    pad: u32,
+    // Whether the opaque pass drew the opaque rectangles, so the quad pass
+    // skips them; not in a pass with a backdrop blur (Astryx patch R2).
+    opaque_prepass: u32,
     // Where the render target's top-left pixel is in the window's device
     // pixels: zero for the window, a layer's region for an offscreen layer
     // (Astryx patch R3).
@@ -562,7 +564,8 @@ fn quad_depth(quad_id: u32) -> f32 {
     return saturate(f32(quad_id + 1u) * globals.depth_scale);
 }
 
-// Opaque rectangles are drawn by the opaque pass instead of the quad pass.
+// Opaque rectangles are drawn by the opaque pass instead of the quad pass,
+// unless the pass has none (one with a backdrop blur, Astryx patch R2).
 fn is_opaque_rectangle(quad: Quad) -> bool {
     return quad.background.tag == 0u
         && quad.background.solid.a >= 1.0
@@ -585,7 +588,7 @@ fn vs_quad(@builtin(vertex_index) vertex_id: u32, @builtin(instance_index) insta
     let quad = load_quad(instance_id);
 
     var out = QuadVarying();
-    if (is_opaque_rectangle(quad)) {
+    if (globals.opaque_prepass != 0u && is_opaque_rectangle(quad)) {
         out.position = CULLED_POSITION;
         return out;
     }
@@ -1542,10 +1545,18 @@ struct LayerParams {
     // The blur's step, (1, 0) or (0, 1), and its standard deviation.
     blur_direction: vec2<f32>,
     blur_sigma: f32,
-    pad: f32,
+    // 1 when the blur reads the region's edge pixels beyond it, as a backdrop
+    // does (Astryx patch R2), rather than transparency.
+    blur_clamp: f32,
     // The painted mask's texture size; it covers the same region.
     mask_texture_size: vec2<f32>,
     pad2: vec2<f32>,
+    // The rounded rectangle the composite is clipped to, in its content's
+    // device pixels: origin, size (a backdrop blur's element, Astryx patch
+    // R2); none when its width is zero.
+    shape: vec4<f32>,
+    // The shape's corner radii, clockwise from the top left.
+    corner_radii: vec4<f32>,
 }
 
 @group(1) @binding(0) var<uniform> layer_params: LayerParams;
@@ -1580,6 +1591,19 @@ fn layer_mask_alpha(position: vec2<f32>) -> f32 {
         previous = stop;
     }
     return previous.y;
+}
+
+// Coverage of the rounded rectangle `layer_params.shape` at a position in the
+// content's device pixels (Astryx patch R2).
+fn layer_shape_alpha(position: vec2<f32>) -> f32 {
+    let half_size = layer_params.shape.zw * 0.5;
+    let q = position - (layer_params.shape.xy + half_size);
+    let radii = layer_params.corner_radii;
+    var radius = select(select(radii.y, radii.z, q.y >= 0.0), select(radii.x, radii.w, q.y >= 0.0), q.x < 0.0);
+    radius = min(radius, min(half_size.x, half_size.y));
+    let d = abs(q) - (half_size - vec2<f32>(radius));
+    let distance = length(max(d, vec2<f32>(0.0))) + min(max(d.x, d.y), 0.0) - radius;
+    return saturate(0.5 - distance);
 }
 
 struct LayerCompositeVarying {
@@ -1619,6 +1643,9 @@ fn fs_layer_composite(input: LayerCompositeVarying) -> @location(0) vec4<f32> {
     let gray = dot(color.rgb, GRAYSCALE_FACTORS);
     color = vec4<f32>(mix(color.rgb, vec3<f32>(gray), layer_params.grayscale), color.a);
     var alpha = layer_params.opacity * layer_mask_alpha(input.layer_position);
+    if (layer_params.shape.z > 0.0) {
+        alpha *= layer_shape_alpha(input.layer_position);
+    }
     if (layer_params.mask_gradient.w > 0.5) {
         alpha *= painted_mask;
     }
@@ -1638,11 +1665,17 @@ fn vs_layer_blur(@builtin(vertex_index) vertex_id: u32) -> LayerBlurVarying {
     return out;
 }
 
-// The source at a position in its region's pixels; transparent outside it.
+// The source at a position in its region's pixels (the region starts at its
+// origin in the source: a backdrop's, Astryx patch R2); transparent outside it,
+// or the nearest edge pixel's color when the blur clamps, as a backdrop's does.
 fn layer_blur_sample(position: vec2<f32>) -> vec4<f32> {
-    let color = textureSampleLevel(t_layer, s_layer, position / layer_params.texture_size, 0.0);
-    let inside = all(position >= vec2<f32>(0.0)) && all(position <= layer_params.region.zw);
-    return select(vec4<f32>(0.0), color, inside);
+    let size = layer_params.region.zw;
+    let clamps = layer_params.blur_clamp > 0.5;
+    let inside = all(position >= vec2<f32>(0.0)) && all(position <= size);
+    let clamped = clamp(position, vec2<f32>(0.5), size - vec2<f32>(0.5));
+    let at = select(position, clamped, clamps);
+    let color = textureSampleLevel(t_layer, s_layer, (layer_params.region.xy + at) / layer_params.texture_size, 0.0);
+    return select(vec4<f32>(0.0), color, inside || clamps);
 }
 
 // One direction of a separable Gaussian blur. Each pair of neighboring taps

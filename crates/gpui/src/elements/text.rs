@@ -896,6 +896,31 @@ impl TextLayout {
     }
 
     fn paint(&self, text: &str, window: &mut Window, cx: &mut App) {
+        // Astryx patch R26: what headless tools read.
+        #[cfg(any(test, feature = "test-support"))]
+        if window.records_painted_elements() {
+            let recorded = self.0.borrow().as_ref().and_then(|inner| {
+                let bounds = inner.bounds?;
+                let color = inner
+                    .lines
+                    .first()
+                    .and_then(|line| line.decoration_runs.first())
+                    .map(|run| run.color);
+                Some((bounds, color, inner.line_height))
+            });
+            if let Some((bounds, color, line_height)) = recorded {
+                let mut element = window.painted_element("text", bounds);
+                element.text = Some(SharedString::from(text.to_string()));
+                element.line_height = line_height;
+                if let Some(color) = color {
+                    element.text_color = match window.inherited_paint().forced {
+                        Some(forced) => forced.text(color),
+                        None => color,
+                    };
+                }
+                window.record_painted_element(element, false);
+            }
+        }
         self.paint_lines(TextPaintPass::All, window, cx)
             .with_context(|| format!("failed to paint {text}"))
             .unwrap();

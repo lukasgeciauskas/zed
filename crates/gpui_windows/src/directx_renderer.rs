@@ -848,6 +848,12 @@ impl DirectXRenderer {
                         radii.bottom_right.0,
                         radii.bottom_left.0,
                     ],
+                    rounded_bounds: [
+                        blur.bounds.origin.x.0,
+                        blur.bounds.origin.y.0,
+                        blur.bounds.size.width.0,
+                        blur.bounds.size.height.0,
+                    ],
                     mask_gradient: [
                         blur.mask_gradient[0],
                         blur.mask_gradient[1],
@@ -1785,6 +1791,9 @@ struct LayerParams {
     /// The composite's corner radii in device pixels, clockwise from the top left (a
     /// backdrop blur's, Astryx patch R2); zero for none.
     corner_radii: [f32; 4],
+    /// The rounded rectangle the radii round: the element's own bounds, which the region
+    /// may cut (Astryx patch R2).
+    rounded_bounds: [f32; 4],
 }
 
 impl Default for LayerParams {
@@ -1807,6 +1816,7 @@ impl Default for LayerParams {
             mask_texture_size: [1.0; 2],
             _pad2: [0.0; 2],
             corner_radii: [0.0; 4],
+            rounded_bounds: [0.0; 4],
         }
     }
 }
