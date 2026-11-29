@@ -2818,6 +2818,12 @@ pub struct WindowOptions {
     /// Whether the window should be shown when created
     pub show: bool,
 
+    /// Whether the window opens off every display: shown there without being
+    /// activated and kept out of the taskbar and the window switcher, so an app can be
+    /// drawn and its window captured (`PrintWindow`) without anything appearing on
+    /// screen or taking focus. Windows only; other platforms ignore it.
+    pub offscreen: bool,
+
     /// The kind of window to create
     pub kind: WindowKind,
 
@@ -2939,6 +2945,10 @@ pub struct WindowParams {
     #[cfg_attr(any(target_os = "linux", target_os = "freebsd"), allow(dead_code))]
     pub show: bool,
 
+    /// See [`WindowOptions::offscreen`].
+    #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+    pub offscreen: bool,
+
     /// An image to set as the window icon (x11 only)
     #[cfg_attr(feature = "wayland", allow(dead_code))]
     pub icon: Option<Arc<image::RgbaImage>>,
@@ -3005,6 +3015,7 @@ impl Default for WindowOptions {
             }),
             focus: true,
             show: true,
+            offscreen: false,
             kind: WindowKind::Normal,
             is_movable: true,
             app_owns_titlebar_drag: false,
