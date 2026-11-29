@@ -1510,6 +1510,9 @@ pub struct Window {
     /// The forced colors and direction of each element drawing, innermost last (Astryx
     /// patch R25).
     pub(crate) inherited_paint_stack: Vec<crate::InheritedPaint>,
+    /// The direction each element requesting layout sets for its children, innermost last
+    /// (Astryx patch R27).
+    pub(crate) layout_direction_stack: Vec<crate::TextDirection>,
     pub(crate) rendered_entity_stack: Vec<EntityId>,
     pub(crate) element_offset_stack: Vec<Point<Pixels>>,
     /// Whether the element whose layout was last requested is sticky (Astryx patch R18).
@@ -2743,6 +2746,7 @@ impl Window {
             forced_colors: cx.forced_colors,
             forced_colors_override: None,
             inherited_paint_stack: Vec::new(),
+            layout_direction_stack: Vec::new(),
             rendered_entity_stack: Vec::new(),
             element_offset_stack: Vec::new(),
             sticky_report: false,
@@ -3205,6 +3209,30 @@ impl Window {
     /// R25).
     pub fn text_direction(&self) -> crate::TextDirection {
         self.inherited_paint().direction
+    }
+
+    /// The direction the element requesting layout now inherits (Astryx patch R27): the
+    /// nearest `text_direction` an ancestor set while layout is requested, or, for an
+    /// element laid out while it prepaints (a list's item, a deferred draw), the direction
+    /// it inherits there.
+    pub(crate) fn layout_direction(&self) -> crate::TextDirection {
+        self.layout_direction_stack
+            .last()
+            .copied()
+            .unwrap_or_else(|| self.inherited_paint().direction)
+    }
+
+    /// Requests layout in `f` with `direction` inherited by the elements requested there
+    /// (Astryx patch R27).
+    pub(crate) fn with_layout_direction<R>(
+        &mut self,
+        direction: crate::TextDirection,
+        f: impl FnOnce(&mut Self) -> R,
+    ) -> R {
+        self.layout_direction_stack.push(direction);
+        let result = f(self);
+        self.layout_direction_stack.pop();
+        result
     }
 
     /// The forced colors and direction the element drawing now inherits.
@@ -6544,11 +6572,18 @@ impl Window {
     #[must_use]
     pub fn request_layout(
         &mut self,
-        style: Style,
+        mut style: Style,
         children: impl IntoIterator<Item = LayoutId>,
         cx: &mut App,
     ) -> LayoutId {
         self.invalidator.debug_assert_prepaint();
+        // A node lays its children out in the direction it sets or inherits (Astryx patch
+        // R27).
+        style.text_direction = Some(
+            style
+                .text_direction
+                .unwrap_or_else(|| self.layout_direction()),
+        );
 
         cx.layout_id_buffer.clear();
         cx.layout_id_buffer.extend(children);

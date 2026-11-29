@@ -984,9 +984,31 @@ layout_style! {
     grid_auto_flow: Option<crate::GridAutoFlow>,
     grid_auto_columns: Option<Vec<crate::GridTrack>>,
     grid_auto_rows: Option<Vec<crate::GridTrack>>,
+    text_direction: Option<crate::TextDirection>,
 }
 
 impl LayoutStyle {
+    /// Taffy's `direction` (Astryx patch R27): right to left, a block's or a flex
+    /// column's inline axis starts on the right, so a child narrower than the box sits at
+    /// its right edge, as in a browser. Rows and grids stay left to right: Rustryx mirrors
+    /// them itself (`flex_row_reverse`, its grid placement).
+    fn direction(&self) -> taffy::style::Direction {
+        use crate::{Display, FlexDirection};
+        let inline_axis_follows = match self.display {
+            Display::Block | Display::InlineBlock => true,
+            Display::Flex | Display::InlineFlex => matches!(
+                self.flex_direction,
+                FlexDirection::Column | FlexDirection::ColumnReverse
+            ),
+            _ => false,
+        };
+        if inline_axis_follows && self.text_direction == Some(crate::TextDirection::Rtl) {
+            taffy::style::Direction::Rtl
+        } else {
+            taffy::style::Direction::Ltr
+        }
+    }
+
     fn to_taffy(&self) -> taffy::style::Style {
         use taffy::style_helpers::{fr, length, minmax, repeat};
 
@@ -1093,6 +1115,7 @@ impl LayoutStyle {
                 .as_ref()
                 .map(|location| to_grid_line(&location.column))
                 .unwrap_or_default(),
+            direction: self.direction(),
             ..Default::default()
         }
     }

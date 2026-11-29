@@ -3,6 +3,8 @@ mod animation;
 mod canvas;
 mod container_query;
 mod deferred;
+#[cfg(test)]
+mod direction_tests;
 mod div;
 mod image_cache;
 mod img;
