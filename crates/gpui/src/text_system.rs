@@ -607,7 +607,25 @@ impl TextSystem {
             if let Some(font_id) = lookup_font(font) {
                 Some(font_id)
             } else {
-                let font_id = self.fallback_font_stack.iter().find_map(lookup_font);
+                let font_id = self
+                    .fallback_font_stack
+                    .iter()
+                    .find_map(&mut lookup_font)
+                    .or_else(|| {
+                        // Neither the family nor any fallback is here (a browser without
+                        // the platform's usual faces): any family the text system has,
+                        // in name order, in the requested weight and style (Astryx patch
+                        // R28), as a browser draws with some font rather than none.
+                        let mut names = self.platform_text_system.all_font_names();
+                        names.sort();
+                        names.dedup();
+                        names.into_iter().find_map(|family| {
+                            lookup_font(&Font {
+                                family: family.into(),
+                                ..font.clone()
+                            })
+                        })
+                    });
                 if let Some(font_id) = font_id {
                     font_ids.with_upgraded(|font_ids| {
                         font_ids.insert(font.clone(), CachedFont::Fallback(font_id));
@@ -1309,6 +1327,68 @@ pub fn font_name_with_fallbacks_shared<'a>(
 mod font_resolution_tests {
     use super::*;
     use crate::NoopTextSystem;
+
+    /// A text system with one family, named nothing the fallback stack names.
+    struct OneFamily;
+
+    impl PlatformTextSystem for OneFamily {
+        fn add_fonts(&self, _fonts: Vec<Cow<'static, [u8]>>) -> Result<()> {
+            Ok(())
+        }
+        fn all_font_names(&self) -> Vec<String> {
+            vec!["Only Font".into()]
+        }
+        fn font_id(&self, descriptor: &Font) -> Result<FontId> {
+            if descriptor.family.as_ref() == "Only Font" {
+                Ok(FontId(7))
+            } else {
+                Err(anyhow::anyhow!("no {}", descriptor.family))
+            }
+        }
+        fn font_metrics(&self, font_id: FontId) -> FontMetrics {
+            NoopTextSystem::new().font_metrics(font_id)
+        }
+        fn typographic_bounds(&self, font_id: FontId, glyph_id: GlyphId) -> Result<Bounds<f32>> {
+            NoopTextSystem::new().typographic_bounds(font_id, glyph_id)
+        }
+        fn advance(&self, font_id: FontId, glyph_id: GlyphId) -> Result<Size<f32>> {
+            NoopTextSystem::new().advance(font_id, glyph_id)
+        }
+        fn glyph_for_char(&self, font_id: FontId, ch: char) -> Option<GlyphId> {
+            NoopTextSystem::new().glyph_for_char(font_id, ch)
+        }
+        fn glyph_raster_bounds(&self, params: &RenderGlyphParams) -> Result<Bounds<DevicePixels>> {
+            NoopTextSystem::new().glyph_raster_bounds(params)
+        }
+        fn rasterize_glyph(
+            &self,
+            params: &RenderGlyphParams,
+            raster_bounds: Bounds<DevicePixels>,
+        ) -> Result<(Size<DevicePixels>, Vec<u8>)> {
+            NoopTextSystem::new().rasterize_glyph(params, raster_bounds)
+        }
+        fn layout_line(&self, text: &str, font_size: Pixels, runs: &[FontRun]) -> LineLayout {
+            NoopTextSystem::new().layout_line(text, font_size, runs)
+        }
+        fn recommended_rendering_mode(
+            &self,
+            font_id: FontId,
+            font_size: Pixels,
+        ) -> TextRenderingMode {
+            NoopTextSystem::new().recommended_rendering_mode(font_id, font_size)
+        }
+    }
+
+    // Astryx patch R28: a font stack with no family the text system has resolves to a
+    // family it has, instead of panicking.
+    #[test]
+    fn a_stack_with_no_available_family_resolves_to_any_family_there_is() {
+        let text_system = TextSystem::new(Arc::new(OneFamily));
+        let id = text_system.resolve_font(&font("SF Mono"));
+        assert_eq!(id, FontId(7));
+        // And again, from the cache.
+        assert_eq!(text_system.resolve_font(&font("SF Mono").bold()), FontId(7));
+    }
 
     #[test]
     fn caches_resolved_font_fallbacks() {
