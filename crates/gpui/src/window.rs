@@ -815,7 +815,7 @@ impl HitboxId {
         if window.captured_hitbox == Some(self) {
             return true;
         }
-        if window.last_input_was_keyboard() {
+        if window.last_input_was_keyboard() && window.keyboard_hides_hover.get() {
             return false;
         }
         self.hit_test(window)
@@ -1401,6 +1401,8 @@ pub struct Window {
     #[cfg(feature = "profiler")]
     pub(crate) window_profiler: profiler::WindowProfiler,
     last_input_modality: InputModality,
+    /// Whether a key press hides hover (the app's setting, Astryx patch R36).
+    pub(crate) keyboard_hides_hover: Rc<Cell<bool>>,
     touch_gestures: TouchGestureRecognizer,
     touch_prediction_enabled: bool,
     long_press_timer: Option<Task<()>>,
@@ -2615,6 +2617,7 @@ impl Window {
             #[cfg(feature = "profiler")]
             window_profiler: profiler::WindowProfiler::new(handle.window_id())?,
             last_input_modality: InputModality::Mouse,
+            keyboard_hides_hover: cx.keyboard_hides_hover.clone(),
             touch_gestures: TouchGestureRecognizer::new(
                 cx.platform
                     .gestures()
@@ -12186,6 +12189,52 @@ mod inspector_tests {
             }
         })
         .expect("closed inspector has no bookkeeping and no style overrides");
+    }
+}
+
+#[cfg(test)]
+mod keyboard_hover_tests {
+    use crate::{
+        Context, InteractiveElement, IntoElement, Modifiers, Render, StatefulInteractiveElement,
+        Styled, TestAppContext, Window, div, point, px,
+    };
+
+    struct View;
+
+    impl Render for View {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div()
+                .id("target")
+                .debug_selector(|| "target".into())
+                .size(px(40.))
+                .hover(|s| s.bg(crate::red()))
+                .on_click(|_, _, _| {})
+        }
+    }
+
+    fn hovered(cx: &mut crate::VisualTestContext) -> bool {
+        cx.update(|window, _| window.refresh());
+        cx.run_until_parked();
+        cx.update(|window, _| {
+            window
+                .rendered_frame
+                .hitboxes
+                .iter()
+                .any(|hitbox| hitbox.is_hovered(window))
+        })
+    }
+
+    // Astryx patch R36: by default a key press hides hover; an app can keep it, as
+    // browsers keep `:hover` while someone types.
+    #[crate::test]
+    fn a_key_press_hides_hover_unless_the_app_keeps_it(cx: &mut TestAppContext) {
+        let (_, cx) = cx.add_window_view(|_, _| View);
+        cx.simulate_mouse_move(point(px(10.), px(10.)), None, Modifiers::none());
+        assert!(hovered(cx));
+        cx.simulate_keystrokes("a");
+        assert!(!hovered(cx), "Zed's default: the keyboard hides hover");
+        cx.update(|_, cx| cx.set_keyboard_hides_hover(false));
+        assert!(hovered(cx), "kept while the pointer stays");
     }
 }
 

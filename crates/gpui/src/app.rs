@@ -910,6 +910,8 @@ pub struct App {
     pub(crate) observers: SubscriberSet<EntityId, Handler>,
     pub(crate) event_listeners: SubscriberSet<EntityId, (TypeId, Listener)>,
     pub(crate) keystroke_observers: SingleSubscriberSet<KeystrokeObserver>,
+    /// Whether a key press hides hover in this app's windows (Astryx patch R36).
+    pub(crate) keyboard_hides_hover: Rc<Cell<bool>>,
     pub(crate) keystroke_interceptors: SingleSubscriberSet<KeystrokeObserver>,
     pub(crate) keyboard_layout_observers: SingleSubscriberSet<Handler>,
     pub(crate) text_scale_factor_observers: SingleSubscriberSet<Handler>,
@@ -1070,6 +1072,7 @@ impl App {
                 event_listeners: SubscriberSet::new(),
                 release_listeners: SubscriberSet::new(),
                 keystroke_observers: SingleSubscriberSet::new(),
+                keyboard_hides_hover: Rc::new(Cell::new(true)),
                 keystroke_interceptors: SingleSubscriberSet::new(),
                 keyboard_layout_observers: SingleSubscriberSet::new(),
                 text_scale_factor_observers: SingleSubscriberSet::new(),
@@ -2237,6 +2240,20 @@ impl App {
     /// Opens the specified path with the system's default application.
     pub fn open_with_system(&self, path: &Path) {
         self.platform.open_with_system(path)
+    }
+
+    /// Sets whether a key press hides hover until the pointer moves again (the default, so
+    /// keyboard navigation shows no hover highlight under a resting pointer), or, with
+    /// `false`, keeps an element hovered while the pointer stays on it, as browsers keep
+    /// `:hover` while someone types. It applies to every window of the app (Astryx patch
+    /// R36).
+    pub fn set_keyboard_hides_hover(&mut self, hides: bool) {
+        self.keyboard_hides_hover.set(hides);
+    }
+
+    /// Whether a key press hides hover in this app's windows (Astryx patch R36).
+    pub fn keyboard_hides_hover(&self) -> bool {
+        self.keyboard_hides_hover.get()
     }
 
     /// Returns whether the user has configured scrollbars to auto-hide at the platform level.
