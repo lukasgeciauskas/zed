@@ -1023,6 +1023,28 @@ pub trait Styled: Sized {
         self
     }
 
+    /// Multiplies the colors of what is drawn behind this element, after its backdrop blur,
+    /// like CSS `backdrop-filter: brightness()` (Astryx patch R35).
+    fn backdrop_brightness(mut self, amount: f32) -> Self {
+        self.style().backdrop_brightness = Some(amount);
+        self
+    }
+
+    /// Scales the contrast of what is drawn behind this element, after its backdrop blur
+    /// and brightness, like CSS `backdrop-filter: contrast()` (Astryx patch R35).
+    fn backdrop_contrast(mut self, amount: f32) -> Self {
+        self.style().backdrop_contrast = Some(amount);
+        self
+    }
+
+    /// Saturates what is drawn behind this element, after its backdrop blur, brightness
+    /// and contrast, like CSS `backdrop-filter: saturate()`: 1 leaves it as it is, 0 makes
+    /// it gray and 1.8 is `saturate(180%)` (Astryx patch R35).
+    fn backdrop_saturate(mut self, amount: f32) -> Self {
+        self.style().backdrop_saturate = Some(amount);
+        self
+    }
+
     /// Multiplies the colors of this element and its children, like CSS
     /// `filter: brightness()` (Astryx patch R3).
     fn filter_brightness(mut self, brightness: f32) -> Self {

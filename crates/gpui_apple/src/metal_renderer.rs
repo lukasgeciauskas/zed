@@ -2,9 +2,9 @@ use crate::metal_atlas::MetalAtlas;
 use anyhow::{Context as _, Result};
 use block2::RcBlock;
 use gpui::{
-    AtlasTextureId, BackdropBlur, Bounds, ContentMask, DevicePixels, LayerComposite,
-    MAX_LAYER_MASK_STOPS, OffscreenLayer, PaintSurface, PaintedPath, PrimitiveBatch, ScaledPixels,
-    Scene, SceneBatch, Size, quad_depth, quad_depth_scale, size,
+    AtlasTextureId, BackdropBlur, BackdropBlurPlan, Bounds, ContentMask, DevicePixels,
+    LayerComposite, MAX_LAYER_MASK_STOPS, OffscreenLayer, PaintSurface, PaintedPath,
+    PrimitiveBatch, ScaledPixels, Scene, SceneBatch, Size, quad_depth, quad_depth_scale, size,
 };
 #[cfg(any(test, feature = "bench-support", feature = "test-support"))]
 use image::RgbaImage;
@@ -843,6 +843,7 @@ impl MetalRenderer {
                 &texture.texture,
                 &scratch.texture,
                 &uniforms(texture, [1.0, 0.0]),
+                [width, height],
             )
             .and_then(|()| {
                 self.blur_pass(
@@ -850,21 +851,23 @@ impl MetalRenderer {
                     &scratch.texture,
                     &texture.texture,
                     &uniforms(&scratch, [0.0, 1.0]),
+                    [width, height],
                 )
             });
         self.layer_pool.release(scratch);
         result
     }
 
-    /// One direction of a layer's blur, from `source` into `destination`:
-    /// `uniforms.region` is read from the source and written at the
-    /// destination's top-left.
+    /// One pass of a layer's or a backdrop's blur, from `source` into `destination`:
+    /// `uniforms.region` is read from the source and `destination_size` pixels are
+    /// written at the destination's top-left.
     fn blur_pass(
         &self,
         command_buffer: &ProtocolObject<dyn MTLCommandBuffer>,
         source: &ProtocolObject<dyn MTLTexture>,
         destination: &ProtocolObject<dyn MTLTexture>,
         uniforms: &LayerUniforms,
+        destination_size: [u32; 2],
     ) -> Result<()> {
         let render_pass_descriptor = MTLRenderPassDescriptor::new();
         // SAFETY: Index zero is within the render pass's color attachment array.
@@ -888,8 +891,8 @@ impl MetalRenderer {
         command_encoder.setViewport(MTLViewport {
             originX: 0.0,
             originY: 0.0,
-            width: uniforms.region[2] as f64,
-            height: uniforms.region[3] as f64,
+            width: destination_size[0] as f64,
+            height: destination_size[1] as f64,
             znear: 0.0,
             zfar: 1.0,
         });
@@ -917,11 +920,13 @@ impl MetalRenderer {
         Ok(())
     }
 
-    /// Blurs what `target` holds behind a backdrop blur (Astryx patch R2) into a
-    /// pooled texture: horizontally from the target's `region` into a scratch
-    /// texture, reading the region's edge pixels beyond it, so the edges don't
-    /// darken, then vertically into the result. Returns it with the uniforms
-    /// that draw it back over the blur's rounded rectangle.
+    /// Filters what `target` holds behind a backdrop blur (Astryx patches R2, R35) into a
+    /// pooled texture, as [`BackdropBlurPlan`] says: a small blur horizontally from the
+    /// target's `region` into a scratch texture, then vertically into the result; a large
+    /// one halves the region first (the first halving adding the mirrored border) and
+    /// blurs the reduced copy; no blur copies the region. Every pass mirrors the pixels
+    /// beyond its source's edges. Returns the result with the uniforms that draw it back
+    /// over the blur's rounded rectangle, recolored.
     fn blur_backdrop(
         &mut self,
         blur: &BackdropBlur,
@@ -930,56 +935,86 @@ impl MetalRenderer {
         command_buffer: &ProtocolObject<dyn MTLCommandBuffer>,
     ) -> Result<(LayerTexture, LayerUniforms)> {
         let [x, y, width, height] = region;
-        let scratch = self
-            .layer_pool
-            .acquire(&self.device, width, height, self.is_apple_gpu)?;
-        let blurred = match self
-            .layer_pool
-            .acquire(&self.device, width, height, self.is_apple_gpu)
-        {
-            Ok(blurred) => blurred,
-            Err(error) => {
-                self.layer_pool.release(scratch);
-                return Err(error);
-            }
-        };
-        let pass = |origin: [u32; 2], texture_size: [f32; 2], direction: [f32; 2]| LayerUniforms {
-            region: [
-                origin[0] as f32,
-                origin[1] as f32,
-                width as f32,
-                height as f32,
-            ],
-            texture_size,
-            blur_direction: direction,
-            blur_sigma: blur.sigma,
-            blur_clamp: 1.0,
-            ..LayerUniforms::default()
-        };
+        let plan = BackdropBlurPlan::new(blur.sigma);
         let target_size = [
             target.texture.width() as f32,
             target.texture.height() as f32,
         ];
-        let scratch_size = [scratch.width as f32, scratch.height as f32];
-        let result = self
-            .blur_pass(
+        // A pass reading `size` pixels of `source` (the target's region while it is
+        // `None`), `scale` of them to a destination pixel.
+        let pass = |source: Option<&LayerTexture>,
+                    size: [u32; 2],
+                    direction: [f32; 2],
+                    sigma: f32,
+                    scale: f32,
+                    padding: f32| LayerUniforms {
+            region: match source {
+                None => [x as f32, y as f32, size[0] as f32, size[1] as f32],
+                Some(_) => [0.0, 0.0, size[0] as f32, size[1] as f32],
+            },
+            texture_size: source.map_or(target_size, |source| {
+                [source.width as f32, source.height as f32]
+            }),
+            blur_direction: direction,
+            blur_sigma: sigma,
+            blur_mirror: 1.0,
+            blur_scale: scale,
+            padding: [padding; 2],
+            ..LayerUniforms::default()
+        };
+        let mut current: Option<LayerTexture> = None;
+        let mut size = [width, height];
+        for level in 1..=plan.halvings {
+            let next_size = [
+                plan.halved_size(width, level),
+                plan.halved_size(height, level),
+            ];
+            let next = self.layer_pool.acquire(
+                &self.device,
+                next_size[0],
+                next_size[1],
+                self.is_apple_gpu,
+            )?;
+            let padding = if level == 1 { plan.padding as f32 } else { 0.0 };
+            let uniforms = pass(current.as_ref(), size, [0.0; 2], 0.0, 2.0, padding);
+            let source = current
+                .as_ref()
+                .map_or(target.texture, |current| &*current.texture);
+            self.blur_pass(command_buffer, source, &next.texture, &uniforms, next_size)?;
+            // The command buffer runs its passes in order, so the texture can be reused
+            // after.
+            if let Some(previous) = current.replace(next) {
+                self.layer_pool.release(previous);
+            }
+            size = next_size;
+        }
+        let blurred = self
+            .layer_pool
+            .acquire(&self.device, size[0], size[1], self.is_apple_gpu)?;
+        let source = current
+            .as_ref()
+            .map_or(target.texture, |current| &*current.texture);
+        if blur.sigma > 0.0 {
+            let scratch =
+                self.layer_pool
+                    .acquire(&self.device, size[0], size[1], self.is_apple_gpu)?;
+            let horizontal = pass(current.as_ref(), size, [1.0, 0.0], plan.sigma, 1.0, 0.0);
+            let vertical = pass(Some(&scratch), size, [0.0, 1.0], plan.sigma, 1.0, 0.0);
+            self.blur_pass(command_buffer, source, &scratch.texture, &horizontal, size)?;
+            self.blur_pass(
                 command_buffer,
-                target.texture,
                 &scratch.texture,
-                &pass([x, y], target_size, [1.0, 0.0]),
-            )
-            .and_then(|()| {
-                self.blur_pass(
-                    command_buffer,
-                    &scratch.texture,
-                    &blurred.texture,
-                    &pass([0, 0], scratch_size, [0.0, 1.0]),
-                )
-            });
-        self.layer_pool.release(scratch);
-        if let Err(error) = result {
-            self.layer_pool.release(blurred);
-            return Err(error);
+                &blurred.texture,
+                &vertical,
+                size,
+            )?;
+            self.layer_pool.release(scratch);
+        } else {
+            let copy = pass(None, size, [0.0; 2], 0.0, 1.0, 0.0);
+            self.blur_pass(command_buffer, source, &blurred.texture, &copy, size)?;
+        }
+        if let Some(current) = current {
+            self.layer_pool.release(current);
         }
         let uniforms = LayerUniforms::for_backdrop(
             blur,
@@ -990,6 +1025,7 @@ impl MetalRenderer {
                 height as f32,
             ],
             &blurred,
+            plan,
         );
         Ok((blurred, uniforms))
     }
@@ -1870,7 +1906,7 @@ fn backdrop_region(blur: &BackdropBlur, target: &PassTarget<'_>) -> Option<[u32;
         < (bounds.origin.x.0 + bounds.size.width.0).min(clip.origin.x.0 + clip.size.width.0)
         && bounds.origin.y.0.max(clip.origin.y.0)
             < (bounds.origin.y.0 + bounds.size.height.0).min(clip.origin.y.0 + clip.size.height.0);
-    if !visible || blur.sigma <= 0.0 || blur.opacity <= 0.0 {
+    if !visible || blur.is_identity() || blur.opacity <= 0.0 {
         return None;
     }
     let [origin_x, origin_y] = target.origin;
@@ -2435,20 +2471,31 @@ pub struct LayerUniforms {
     pub mask_gradient: [f32; 4],
     /// The gradient mask's `(parameter, alpha)` stops, in pairs.
     pub mask_stops: [f32; 16],
-    /// The blur's step, (1, 0) or (0, 1), and its standard deviation.
+    /// The blur's step, (1, 0) or (0, 1), and its standard deviation; zero for a
+    /// copy, or a halving (Astryx patch R35).
     pub blur_direction: [f32; 2],
     pub blur_sigma: f32,
-    /// 1 when the blur reads the region's edge pixels beyond it, as a backdrop
-    /// does (Astryx patch R2), rather than transparency.
-    pub blur_clamp: f32,
+    /// 1 when the blur mirrors the region's pixels beyond its edges, as a
+    /// backdrop's are (Astryx patches R2, R35), rather than reading transparency.
+    pub blur_mirror: f32,
     /// The painted mask's texture size; it covers the same region.
     pub mask_texture_size: [f32; 2],
+    /// How far before the region the texture starts, or a blur pass's
+    /// destination: a reduced backdrop's mirrored border (Astryx patch R35).
+    pub padding: [f32; 2],
     /// The rounded rectangle the composite is clipped to, in its content's
     /// device pixels (origin, then size; a backdrop blur's element, Astryx
     /// patch R2); none when its width is zero.
     pub shape: [f32; 4],
     /// The shape's corner radii, clockwise from the top left.
     pub corner_radii: [f32; 4],
+    /// How many source pixels a blur pass's destination pixel spans: 2 when it
+    /// halves a backdrop's copy, else 1 (Astryx patch R35).
+    pub blur_scale: f32,
+    /// CSS `saturate()` and `contrast()` on the composite; 1 for none (Astryx
+    /// patch R35).
+    pub saturation: f32,
+    pub contrast: f32,
 }
 
 impl Default for LayerUniforms {
@@ -2467,10 +2514,14 @@ impl Default for LayerUniforms {
             mask_stops: [0.0; 16],
             blur_direction: [0.0; 2],
             blur_sigma: 0.0,
-            blur_clamp: 0.0,
+            blur_mirror: 0.0,
             mask_texture_size: [1.0; 2],
+            padding: [0.0; 2],
             shape: [0.0; 4],
             corner_radii: [0.0; 4],
+            blur_scale: 1.0,
+            saturation: 1.0,
+            contrast: 1.0,
         }
     }
 }
@@ -2529,17 +2580,29 @@ impl LayerUniforms {
         }
     }
 
-    /// Draws a blurred backdrop (Astryx patch R2) from `texture` over `region`
-    /// (in the content's device pixels), clipped to the blur's content mask and
-    /// rounded rectangle, faded by its opacity and its linear mask.
-    fn for_backdrop(blur: &BackdropBlur, region: [f32; 4], texture: &LayerTexture) -> Self {
+    /// Draws a blurred backdrop (Astryx patches R2, R35) from `texture` over `region`
+    /// (in the content's device pixels), recolored, clipped to the blur's content mask
+    /// and rounded rectangle, faded by its opacity and its linear mask. A reduced copy
+    /// (`plan`) is read at the region's pixels scaled down, past its border, with
+    /// linear filtering.
+    fn for_backdrop(
+        blur: &BackdropBlur,
+        region: [f32; 4],
+        texture: &LayerTexture,
+        plan: BackdropBlurPlan,
+    ) -> Self {
         let clip = blur.content_mask.bounds;
         let bounds = blur.bounds;
         let radii = blur.corner_radii;
+        let scale = plan.scale() as f32;
         Self {
             region,
-            texture_size: [texture.width as f32, texture.height as f32],
+            texture_size: [texture.width as f32 * scale, texture.height as f32 * scale],
+            padding: [plan.padding as f32; 2],
             opacity: blur.opacity,
+            brightness: blur.brightness,
+            contrast: blur.contrast,
+            saturation: blur.saturation,
             mask_stop_count: blur.mask_stop_count,
             clip: [
                 clip.origin.x.0,
@@ -3057,6 +3120,9 @@ mod layer_tests {
             },
             corner_radii: Corners::all(ScaledPixels(radius)),
             sigma,
+            brightness: 1.0,
+            contrast: 1.0,
+            saturation: 1.0,
             opacity: 1.0,
             mask_gradient: [0.0; 3],
             mask_stops: [[0.0; 2]; gpui::MAX_LAYER_MASK_STOPS],
@@ -3113,7 +3179,7 @@ mod layer_tests {
             "corner: {}",
             gray(8, 4)
         );
-        // The blur reads the edge's pixels beyond it, so its edges don't darken.
+        // The blur mirrors the pixels beyond its edges, so its edges don't darken.
         assert!((gray(20, 5) - 128).abs() < 40, "top edge: {}", gray(20, 5));
     }
 
@@ -3229,5 +3295,171 @@ mod layer_tests {
         }
         // The frame's own texture went back to the pool, with the blur's two.
         assert_eq!(renderer.layer_pool.free.len(), 3);
+    }
+
+    // --- backdrop filters as Chromium draws them (Astryx patch R35) --- //
+
+    fn render_sized(scene: &mut Scene, width: i32, height: i32) -> image::RgbaImage {
+        scene.finish();
+        let mut renderer = MetalHeadlessRenderer::new().expect("a Metal device");
+        renderer
+            .render_scene_to_image(scene, size(DevicePixels(width), DevicePixels(height)))
+            .expect("the scene renders")
+    }
+
+    /// A backdrop filter over `(x, y, width, height)` that leaves colors as they are.
+    fn backdrop_filter(x: f32, y: f32, width: f32, height: f32, sigma: f32) -> gpui::BackdropBlur {
+        let mut blur = backdrop_blur(x, y, width, height, 0., sigma);
+        blur.content_mask = ContentMask {
+            bounds: bounds(0., 0., 4096., 4096.),
+        };
+        blur
+    }
+
+    /// The exact Gaussian of standard deviation `sigma` across `row`, its pixels beyond
+    /// either end read through `edge` (which maps an index outside to one inside).
+    fn gaussian(row: &[f32], sigma: f32, edge: impl Fn(i64) -> i64) -> Vec<f32> {
+        let radius = (sigma * 4.0).ceil() as i64;
+        (0..row.len() as i64)
+            .map(|x| {
+                let (mut sum, mut total) = (0.0, 0.0);
+                for k in -radius..=radius {
+                    let weight = (-((k * k) as f32) / (2.0 * sigma * sigma)).exp();
+                    sum += weight * row[edge(x + k) as usize];
+                    total += weight;
+                }
+                sum / total
+            })
+            .collect()
+    }
+
+    /// Chromium's mirror: the pixels beyond an end are those before it, reversed.
+    fn mirrored(len: usize) -> impl Fn(i64) -> i64 {
+        let len = len as i64;
+        move |index| {
+            let index = index.rem_euclid(2 * len);
+            if index < len {
+                index
+            } else {
+                2 * len - 1 - index
+            }
+        }
+    }
+
+    /// Repeating the end pixels, as backdrop blurs did before patch R35.
+    fn clamped(len: usize) -> impl Fn(i64) -> i64 {
+        let last = len as i64 - 1;
+        move |index| index.clamp(0, last)
+    }
+
+    /// Next to a sharp edge the blur keeps the color near the edge, as Chromium's mirror
+    /// does: a one-pixel black line at the region's left edge, white after it and red
+    /// outside. Repeating the edge pixel would darken the edge to about half.
+    #[test]
+    fn a_backdrop_blur_mirrors_the_pixels_at_its_edges() {
+        let mut scene = Scene::default();
+        scene.insert_primitive(quad(0., 0., 64., 32., gpui::white()));
+        scene.insert_primitive(quad(0., 0., 16., 32., gpui::red()));
+        scene.insert_primitive(quad(16., 0., 1., 32., gpui::black()));
+        scene.insert_primitive(backdrop_filter(16., 0., 32., 32., 4.));
+        let image = render_sized(&mut scene, 64, 32);
+        let row: Vec<f32> = (0..32).map(|x| if x == 0 { 0.0 } else { 1.0 }).collect();
+        let mirror = gaussian(&row, 4.0, mirrored(row.len()));
+        let clamp = gaussian(&row, 4.0, clamped(row.len()));
+        for y in [1, 16, 30] {
+            for x in 0..12 {
+                let [r, g, b, _] = image.get_pixel(16 + x as u32, y).0;
+                let expected = mirror[x] * 255.0;
+                assert!(
+                    (r as f32 - expected).abs() <= 3.0,
+                    "({x}, {y}): {r}, the mirrored Gaussian's {expected:.1}"
+                );
+                // Nothing of the red outside is read.
+                assert!(
+                    r.abs_diff(g) <= 2 && r.abs_diff(b) <= 2,
+                    "({x}, {y}): {r}, {g}, {b}"
+                );
+            }
+        }
+        // The case tells the two apart: about 205 at the edge mirrored, 115 clamped.
+        assert!(mirror[0] * 255.0 - clamp[0] * 255.0 > 60.0);
+    }
+
+    /// A large blur (16 device pixels, its copy halved twice) stays within a few levels of
+    /// the exact Gaussian, the mirrored edges included: a white band at the region's left
+    /// edge, black, then white from the middle.
+    #[test]
+    fn a_large_backdrop_blur_stays_close_to_the_exact_gaussian() {
+        let mut scene = Scene::default();
+        scene.insert_primitive(quad(0., 0., 192., 48., gpui::white()));
+        scene.insert_primitive(quad(0., 0., 16., 48., gpui::red()));
+        scene.insert_primitive(quad(176., 0., 16., 48., gpui::blue()));
+        scene.insert_primitive(quad(24., 0., 72., 48., gpui::black()));
+        scene.insert_primitive(backdrop_filter(16., 8., 160., 32., 16.));
+        let image = render_sized(&mut scene, 192, 48);
+        let row: Vec<f32> = (0..160)
+            .map(|x| if (8..80).contains(&x) { 0.0 } else { 1.0 })
+            .collect();
+        let exact = gaussian(&row, 16.0, mirrored(row.len()));
+        for y in [9, 24, 38] {
+            for (x, expected) in exact.iter().enumerate() {
+                let [r, g, b, _] = image.get_pixel(16 + x as u32, y).0;
+                let expected = expected * 255.0;
+                assert!(
+                    (r as f32 - expected).abs() <= 4.0,
+                    "({x}, {y}): {r}, the exact Gaussian's {expected:.1}"
+                );
+                assert!(
+                    r.abs_diff(g) <= 2 && r.abs_diff(b) <= 2,
+                    "({x}, {y}): {r}, {g}, {b}"
+                );
+            }
+        }
+        // Outside, the scene stays sharp.
+        assert_pixel(&image, 8, 24, [255, 0, 0, 255]);
+        assert_pixel(&image, 184, 24, [0, 0, 255, 255]);
+        assert_pixel(&image, 40, 4, [0, 0, 0, 255]);
+    }
+
+    /// CSS `saturate()`, `brightness()` and `contrast()` recolor the backdrop, after its
+    /// blur: rgb(160, 120, 100) under saturate(0) is its luminance, under saturate(180%)
+    /// further from it.
+    #[test]
+    fn a_backdrop_filter_recolors_what_is_behind() {
+        let mut scene = Scene::default();
+        scene.insert_primitive(quad(0., 0., 96., 32., gpui::rgb(0xa07864).into()));
+        let filters: [(f32, f32, fn(&mut gpui::BackdropBlur)); 6] = [
+            (0., 0., |blur| blur.saturation = 0.),
+            (32., 0., |blur| blur.saturation = 1.8),
+            (64., 0., |blur| {
+                blur.sigma = 16.;
+                blur.saturation = 1.8
+            }),
+            (0., 16., |blur| blur.brightness = 0.5),
+            (32., 16., |blur| blur.contrast = 0.5),
+            (64., 16., |blur| blur.sigma = 16.),
+        ];
+        for (x, y, filter) in filters {
+            let mut blur = backdrop_filter(x, y, 32., 16., 0.);
+            filter(&mut blur);
+            scene.insert_primitive(blur);
+        }
+        let image = render_sized(&mut scene, 96, 32);
+        let near = |x: u32, y: u32, expected: [f32; 3]| {
+            let actual = image.get_pixel(x, y).0;
+            assert!(
+                (0..3).all(|i| (actual[i] as f32 - expected[i]).abs() <= 3.0),
+                "({x}, {y}) was {actual:?}, expected {expected:?}"
+            );
+        };
+        // Luminance 0.213 * 160 + 0.715 * 120 + 0.072 * 100.
+        near(16, 8, [127.1, 127.1, 127.1]);
+        near(48, 8, [186.3, 114.3, 78.3]);
+        // A blur of one color is that color: then saturated alike.
+        near(80, 8, [186.3, 114.3, 78.3]);
+        near(16, 24, [80.0, 60.0, 50.0]);
+        // Half the distance from middle gray.
+        near(48, 24, [143.8, 123.8, 113.8]);
+        near(80, 24, [160.0, 120.0, 100.0]);
     }
 }

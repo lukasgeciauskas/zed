@@ -691,11 +691,12 @@ impl From<LayerComposite> for Primitive {
     }
 }
 
-/// A blurred copy of what is already drawn behind an element, clipped to the element's
-/// rounded rectangle: CSS `backdrop-filter: blur()` (Astryx patch R2). Renderers copy the
+/// A filtered copy of what is already drawn behind an element, clipped to the element's
+/// rounded rectangle: CSS `backdrop-filter` (Astryx patches R2, R35). Renderers copy the
 /// region behind `bounds` from the target they are drawing into, blur it (reading only
-/// inside `bounds`, its edge pixels repeated beyond it, where Chromium mirrors them) and
-/// draw it back.
+/// inside `bounds`, its pixels mirrored beyond its edges as Chromium's
+/// `SkTileMode::kMirror` does; see [`BackdropBlurPlan`]), change its colors with
+/// `brightness`, `contrast` and `saturation` in that order, and draw it back.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct BackdropBlur {
     #[expect(missing_docs)]
@@ -706,8 +707,17 @@ pub struct BackdropBlur {
     pub content_mask: ContentMask<ScaledPixels>,
     /// The element's corner radii.
     pub corner_radii: Corners<ScaledPixels>,
-    /// The Gaussian's standard deviation in device pixels, CSS `blur()`'s length.
+    /// The Gaussian's standard deviation in device pixels, CSS `blur()`'s length; zero
+    /// for none.
     pub sigma: f32,
+    /// Multiplies the blurred colors, CSS `brightness()`; 1 for none (Astryx patch R35).
+    pub brightness: f32,
+    /// Scales the colors' distance from middle gray, CSS `contrast()`; 1 for none
+    /// (Astryx patch R35).
+    pub contrast: f32,
+    /// Saturates the colors with the Filter Effects `saturate` matrix, CSS `saturate()`:
+    /// 1 for none, 0 for gray (Astryx patch R35).
+    pub saturation: f32,
     /// The element's opacity: the blurred copy fades with it.
     pub opacity: f32,
     /// The element's linear mask, as an offscreen layer's (`LayerFilter::mask_gradient`):
@@ -723,6 +733,82 @@ pub struct BackdropBlur {
 impl From<BackdropBlur> for Primitive {
     fn from(blur: BackdropBlur) -> Self {
         Primitive::BackdropBlur(blur)
+    }
+}
+
+impl BackdropBlur {
+    /// Whether drawing it leaves what is behind as it is: no blur and no color change.
+    pub fn is_identity(&self) -> bool {
+        self.sigma <= 0.0
+            && self.brightness == 1.0
+            && self.contrast == 1.0
+            && self.saturation == 1.0
+    }
+}
+
+/// The largest standard deviation, in device pixels, a backdrop blur is computed with at
+/// full resolution; a larger one blurs a copy halved until its standard deviation is at
+/// most this, as Skia's blurs do (`kMaxSigma`, Astryx patch R35).
+pub const BACKDROP_BLUR_MAX_SIGMA: f32 = 4.0;
+
+/// The most times a backdrop's copy is halved.
+const MAX_BACKDROP_BLUR_HALVINGS: u32 = 8;
+
+/// How a renderer computes a backdrop blur of a given standard deviation (Astryx patch
+/// R35). One up to [`BACKDROP_BLUR_MAX_SIGMA`] is exact: two Gaussian passes over the
+/// copied region, its pixels mirrored beyond its edges. A larger one, as Skia does, halves
+/// the copy `halvings` times (each pixel of a halving is one bilinear read, the average of
+/// a 2 by 2 block), blurs it with the reduced `sigma` and is drawn back with linear
+/// filtering. The first halving reads the region with its pixels mirrored `padding`
+/// pixels beyond each edge, so the reduced copy already holds, mirrored at full
+/// resolution, everything the blur reads beyond the region.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct BackdropBlurPlan {
+    /// How many times the copy is halved; zero for an exact blur.
+    pub halvings: u32,
+    /// The Gaussian's standard deviation in the reduced copy's pixels.
+    pub sigma: f32,
+    /// The mirrored border the first halving adds on each side of the region, in its
+    /// full-resolution pixels; zero for an exact blur.
+    pub padding: u32,
+}
+
+impl BackdropBlurPlan {
+    /// The plan for a blur of standard deviation `sigma` device pixels.
+    pub fn new(sigma: f32) -> Self {
+        let mut halvings = 0;
+        let mut reduced = sigma.max(0.0);
+        while reduced > BACKDROP_BLUR_MAX_SIGMA && halvings < MAX_BACKDROP_BLUR_HALVINGS {
+            halvings += 1;
+            reduced *= 0.5;
+        }
+        // The reduced blur reads up to two pixels beyond three standard deviations; two more
+        // keep it clear of the border's own edge.
+        let padding = if halvings == 0 {
+            0
+        } else {
+            ((reduced * 3.0).ceil() as u32 + 4) << halvings
+        };
+        Self {
+            halvings,
+            sigma: reduced,
+            padding,
+        }
+    }
+
+    /// How many full-resolution pixels a pixel of the reduced copy spans on each side.
+    pub fn scale(&self) -> u32 {
+        1 << self.halvings
+    }
+
+    /// The length in pixels of a region's side `side` pixels long after `level` halvings,
+    /// its border included: the side itself before the first.
+    pub fn halved_size(&self, side: u32, level: u32) -> u32 {
+        if level == 0 {
+            side
+        } else {
+            (side + 2 * self.padding).div_ceil(1 << level)
+        }
     }
 }
 
@@ -2053,11 +2139,32 @@ mod tests {
             content_mask: ContentMask { bounds: square(x) },
             corner_radii: Corners::default(),
             sigma: 4.,
+            brightness: 1.,
+            contrast: 1.,
+            saturation: 1.,
             opacity: 1.,
             mask_gradient: [0.; 3],
             mask_stops: [[0.; 2]; MAX_LAYER_MASK_STOPS],
             mask_stop_count: 0,
         }
+    }
+
+    /// Astryx patch R35: a blur up to four device pixels is exact; a larger one halves its
+    /// copy until it is at most four, with a mirrored border for the reduced blur to read.
+    #[test]
+    fn a_large_backdrop_blur_halves_its_copy() {
+        let exact = BackdropBlurPlan::new(4.);
+        assert_eq!((exact.halvings, exact.sigma, exact.padding), (0, 4., 0));
+        assert_eq!(exact.halved_size(40, 0), 40);
+        let once = BackdropBlurPlan::new(6.);
+        assert_eq!((once.halvings, once.sigma, once.padding), (1, 3., 26));
+        let twice = BackdropBlurPlan::new(16.);
+        assert_eq!((twice.halvings, twice.sigma, twice.padding), (2, 4., 64));
+        assert_eq!(twice.scale(), 4);
+        // 160 pixels and 64 more on each side, halved, then quartered.
+        assert_eq!(twice.halved_size(160, 1), 144);
+        assert_eq!(twice.halved_size(160, 2), 72);
+        assert_eq!(twice.halved_size(31, 2), 40);
     }
 
     /// Astryx patch R2: a backdrop blur draws after what was painted behind it and

@@ -1390,6 +1390,9 @@ bool is_shaped(Quad quad) {
 // CSS grayscale()'s luminance weights.
 constant float3 LAYER_GRAYSCALE_FACTORS = float3(0.2126, 0.7152, 0.0722);
 
+// The Filter Effects saturate matrix's luminance weights (Astryx patch R35).
+constant float3 LAYER_SATURATE_FACTORS = float3(0.213, 0.715, 0.072);
+
 // Clamped, so a layer's edge never samples the opposite edge.
 constexpr sampler layer_sampler(mag_filter::linear, min_filter::linear,
                                 address::clamp_to_edge);
@@ -1479,12 +1482,28 @@ fragment float4 layer_composite_fragment(
     return float4(0.0);
   }
   float2 offset = input.layer_position - layer_region_origin(layer);
+  // A reduced backdrop's texture starts its mirrored border before the region
+  // (Astryx patch R35).
+  float2 padding = float2(layer->padding[0], layer->padding[1]);
   float4 color = layer_texture.sample(
-      layer_sampler, offset / float2(layer->texture_size[0], layer->texture_size[1]));
+      layer_sampler,
+      (offset + padding) / float2(layer->texture_size[0], layer->texture_size[1]));
   // Premultiplied, as primitives blend into a transparent target.
   color.rgb = min(color.rgb * layer->brightness, float3(color.a));
+  // CSS contrast() about middle gray, on premultiplied colors (Astryx patch R35).
+  if (layer->contrast != 1.0) {
+    color.rgb = clamp((color.rgb - 0.5 * color.a) * layer->contrast + 0.5 * color.a,
+                      float3(0.0), float3(color.a));
+  }
   float gray = dot(color.rgb, LAYER_GRAYSCALE_FACTORS);
   color.rgb = mix(color.rgb, float3(gray), layer->grayscale);
+  // CSS saturate(): the Filter Effects matrix, which moves each color away from
+  // (or towards) its luminance (Astryx patch R35).
+  if (layer->saturation != 1.0) {
+    float luminance = dot(color.rgb, LAYER_SATURATE_FACTORS);
+    color.rgb = clamp(mix(float3(luminance), color.rgb, layer->saturation), float3(0.0),
+                      float3(color.a));
+  }
   float alpha = layer->opacity * layer_mask_alpha(input.layer_position, layer);
   if (layer->shape[2] > 0.0) {
     alpha *= layer_shape_alpha(input.layer_position, layer);
@@ -1509,21 +1528,32 @@ vertex LayerBlurFragmentInput layer_blur_vertex(uint vertex_id [[vertex_id]]) {
   return output;
 }
 
+// A position mirrored into a region `size` pixels large, as SkTileMode::kMirror
+// repeats it (Astryx patch R35), kept half a pixel inside so a bilinear read
+// stays in it. Pixel centers, and the edges between pixels, land on their
+// mirror images exactly.
+float2 layer_mirror(float2 position, float2 size) {
+  float2 period = 2.0 * size;
+  position -= period * floor(position / period);
+  position = select(position, period - position, position > size);
+  return clamp(position, float2(0.5), size - float2(0.5));
+}
+
 // The source at a position in its region's pixels (the region starts at its
 // origin in the source: a backdrop's, Astryx patch R2); transparent outside it,
-// or the nearest edge pixel's color when the blur clamps, as a backdrop's does.
+// or the region's pixels mirrored there for a backdrop.
 float4 layer_blur_sample(texture2d<float> source, float2 position,
                          constant LayerUniforms *layer) {
   float2 size = layer_region_size(layer);
-  bool clamps = layer->blur_clamp > 0.5;
+  bool mirrors = layer->blur_mirror > 0.5;
   bool inside = all(position >= float2(0.0)) && all(position <= size);
-  if (clamps) {
-    position = clamp(position, float2(0.5), size - float2(0.5));
+  if (mirrors) {
+    position = layer_mirror(position, size);
   }
   float4 color = source.sample(
       layer_sampler, (layer_region_origin(layer) + position) /
                          float2(layer->texture_size[0], layer->texture_size[1]));
-  return (inside || clamps) ? color : float4(0.0);
+  return (inside || mirrors) ? color : float4(0.0);
 }
 
 // One direction of a separable Gaussian blur. Each pair of neighboring taps
@@ -1532,9 +1562,18 @@ fragment float4 layer_blur_fragment(
     LayerBlurFragmentInput input [[stage_in]],
     constant LayerUniforms *layer [[buffer(LayerInputIndex_Uniforms)]],
     texture2d<float> source [[texture(LayerInputIndex_Texture)]]) {
-  float2 center = input.position.xy;
+  // The destination pixel's center in the source region's pixels: the same
+  // pixel, or the center of a 2 by 2 block when the pass halves a backdrop's
+  // copy, whose first halving starts `padding` before the region (Astryx
+  // patch R35).
+  float2 center = input.position.xy * layer->blur_scale -
+                  float2(layer->padding[0], layer->padding[1]);
+  // No blur: a copy, or a halving's block average in one bilinear read.
+  if (layer->blur_sigma <= 0.0) {
+    return layer_blur_sample(source, center, layer);
+  }
   float2 direction = float2(layer->blur_direction[0], layer->blur_direction[1]);
-  float sigma = max(layer->blur_sigma, 0.001);
+  float sigma = layer->blur_sigma;
   int radius = min(int(ceil(sigma * 3.0)), 192);
   float denominator = 2.0 * sigma * sigma;
   float4 sum = layer_blur_sample(source, center, layer);

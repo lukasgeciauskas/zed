@@ -5727,31 +5727,48 @@ impl Window {
         corner_radii: Corners<Pixels>,
         radius: Pixels,
     ) {
-        self.paint_backdrop_blur_masked(bounds, corner_radii, radius, None, 1.0);
+        let filter = crate::BackdropFilter {
+            blur: radius,
+            ..crate::BackdropFilter::default()
+        };
+        self.paint_backdrop_filter_masked(bounds, corner_radii, filter, None, 1.0);
     }
 
-    /// [`Self::paint_backdrop_blur`] for an element whose own offscreen layer would hide
-    /// what is behind it: painted before the layer, with the layer's linear mask and
-    /// opacity (Astryx patch R2).
-    pub(crate) fn paint_backdrop_blur_masked(
+    /// Paints a filtered copy of what is already drawn behind `bounds`, clipped to its
+    /// corners: CSS `backdrop-filter` with `filter`'s blur, then its brightness, contrast
+    /// and saturation (Astryx patches R2, R35). Paint the element's background after it. A
+    /// renderer without the effect draws nothing for it.
+    pub fn paint_backdrop_filter(
         &mut self,
         bounds: Bounds<Pixels>,
         corner_radii: Corners<Pixels>,
-        radius: Pixels,
+        filter: crate::BackdropFilter,
+    ) {
+        self.paint_backdrop_filter_masked(bounds, corner_radii, filter, None, 1.0);
+    }
+
+    /// [`Self::paint_backdrop_filter`] for an element whose own offscreen layer would hide
+    /// what is behind it: painted before the layer, with the layer's linear mask and
+    /// opacity (Astryx patch R2).
+    pub(crate) fn paint_backdrop_filter_masked(
+        &mut self,
+        bounds: Bounds<Pixels>,
+        corner_radii: Corners<Pixels>,
+        filter: crate::BackdropFilter,
         mask: Option<&crate::LinearMask>,
         opacity: f32,
     ) {
         self.invalidator.debug_assert_paint();
-        if radius <= px(0.) || bounds.is_empty() {
+        if filter.is_identity() || bounds.is_empty() {
             return;
         }
-        let mut filter = crate::LayerFilter::default();
+        let mut masked = crate::LayerFilter::default();
         if let Some(mask) = mask {
             mask.resolve(
                 bounds,
                 self.element_transform(),
                 self.scale_factor(),
-                &mut filter,
+                &mut masked,
             );
         }
         let transform = self.element_transform();
@@ -5769,11 +5786,15 @@ impl Window {
             bounds: self.snap_bounds(bounds),
             content_mask: self.snapped_content_mask(),
             corner_radii: corner_radii.scale(scale),
-            sigma: radius.0 * scale,
+            sigma: filter.blur.0.max(0.0) * scale,
+            // CSS takes no negative amounts (Astryx patch R35).
+            brightness: filter.brightness.max(0.0),
+            contrast: filter.contrast.max(0.0),
+            saturation: filter.saturate.max(0.0),
             opacity: self.element_opacity() * opacity,
-            mask_gradient: filter.mask_gradient,
-            mask_stops: filter.mask_stops,
-            mask_stop_count: filter.mask_stop_count,
+            mask_gradient: masked.mask_gradient,
+            mask_stops: masked.mask_stops,
+            mask_stop_count: masked.mask_stop_count,
         };
         self.next_frame.scene.insert_primitive(blur);
     }

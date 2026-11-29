@@ -174,6 +174,42 @@ pub struct GridTemplate {
     pub min_size: GridTemplateMinSize,
 }
 
+/// What CSS `backdrop-filter` does to what is drawn behind an element (Astryx patches R2,
+/// R35): a Gaussian blur, then `brightness()`, `contrast()` and `saturate()`, in that
+/// order (Tailwind's). See [`crate::Window::paint_backdrop_filter`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct BackdropFilter {
+    /// The blur's standard deviation, CSS `blur()`'s length; zero for none.
+    pub blur: Pixels,
+    /// Multiplies the colors, CSS `brightness()`; 1 for none.
+    pub brightness: f32,
+    /// Scales the colors' distance from middle gray, CSS `contrast()`; 1 for none.
+    pub contrast: f32,
+    /// Saturates the colors, CSS `saturate()`: 1 for none, 0 for gray, above 1 for more.
+    pub saturate: f32,
+}
+
+impl Default for BackdropFilter {
+    fn default() -> Self {
+        Self {
+            blur: Pixels::ZERO,
+            brightness: 1.0,
+            contrast: 1.0,
+            saturate: 1.0,
+        }
+    }
+}
+
+impl BackdropFilter {
+    /// Whether it leaves what is behind as it is.
+    pub fn is_identity(&self) -> bool {
+        self.blur <= Pixels::ZERO
+            && self.brightness == 1.0
+            && self.contrast == 1.0
+            && self.saturate == 1.0
+    }
+}
+
 /// The CSS styling that can be applied to an element via the `Styled` trait
 #[derive(Clone, Refineable, Debug)]
 #[refineable(Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -347,6 +383,19 @@ pub struct Style {
     /// `backdrop-filter: blur()`; the element's own background draws over the blur, so a
     /// translucent background frosts it (Astryx patch R2).
     pub backdrop_blur: Option<Pixels>,
+
+    /// Multiplies the colors of what is drawn behind the element, after its backdrop blur,
+    /// like CSS `backdrop-filter: brightness()` (Astryx patch R35).
+    pub backdrop_brightness: Option<f32>,
+
+    /// Scales the contrast of what is drawn behind the element, after its backdrop
+    /// brightness, like CSS `backdrop-filter: contrast()` (Astryx patch R35).
+    pub backdrop_contrast: Option<f32>,
+
+    /// Saturates what is drawn behind the element, after its backdrop blur, brightness and
+    /// contrast, like CSS `backdrop-filter: saturate()`: 1 leaves it as it is, 0 makes it
+    /// gray (Astryx patch R35).
+    pub backdrop_saturate: Option<f32>,
 
     /// Scales the colors of the element and its subtree, like CSS
     /// `filter: brightness()` (Astryx patch R3).
@@ -806,6 +855,19 @@ impl Style {
         Some(effects)
     }
 
+    /// The backdrop filter `backdrop_blur`, `backdrop_brightness`, `backdrop_contrast` and
+    /// `backdrop_saturate` ask for, or `None` when it would leave what is behind as it is
+    /// (Astryx patches R2, R35).
+    pub fn backdrop_filter(&self) -> Option<BackdropFilter> {
+        let filter = BackdropFilter {
+            blur: self.backdrop_blur.unwrap_or_default(),
+            brightness: self.backdrop_brightness.unwrap_or(1.0),
+            contrast: self.backdrop_contrast.unwrap_or(1.0),
+            saturate: self.backdrop_saturate.unwrap_or(1.0),
+        };
+        (!filter.is_identity()).then_some(filter)
+    }
+
     /// Returns true if the style is visible and the background is opaque.
     pub fn has_opaque_background(&self) -> bool {
         self.background
@@ -899,9 +961,10 @@ impl Style {
 
         window.paint_drop_shadows(bounds, corner_radii, &self.box_shadow);
 
-        // Astryx patch R2: what is behind blurs before the background draws over it.
-        if let Some(radius) = self.backdrop_blur {
-            window.paint_backdrop_blur(bounds, corner_radii, radius);
+        // Astryx patches R2 and R35: what is behind is blurred and recolored before the
+        // background draws over it.
+        if let Some(filter) = self.backdrop_filter() {
+            window.paint_backdrop_filter(bounds, corner_radii, filter);
         }
 
         // Astryx patch R25: in forced colors, the element's own colors are forced (or
@@ -1047,6 +1110,9 @@ impl Default for Style {
             layer_opacity: None,
             filter_blur: None,
             backdrop_blur: None,
+            backdrop_brightness: None,
+            backdrop_contrast: None,
+            backdrop_saturate: None,
             filter_brightness: None,
             filter_grayscale: None,
             mask: None,

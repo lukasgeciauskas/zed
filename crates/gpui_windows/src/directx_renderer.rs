@@ -689,45 +689,51 @@ impl DirectXRenderer {
 
     /// Blurs a layer's texture in place: horizontally into a scratch
     /// texture, then vertically back.
-    /// `clamp` reads the edge's pixels beyond the region, as a backdrop does (Astryx
-    /// patch R2); otherwise the region ends in transparency, as a layer's content does.
+    /// `mirror` mirrors the region's pixels beyond its edges, as a backdrop's are (Astryx
+    /// patches R2, R35); otherwise the region ends in transparency, as a layer's content does.
     fn blur_layer(
         &mut self,
         texture: &LayerTexture,
         sigma: f32,
-        clamp: bool,
+        mirror: bool,
         width: u32,
         height: u32,
     ) -> Result<()> {
         let devices = self.devices.as_ref().context("devices missing")?;
         let scratch = self.layer_pool.acquire(&devices.device, width, height)?;
-        let first = self.blur_pass(texture, &scratch, sigma, clamp, [1.0, 0.0], width, height);
-        let second = first.and_then(|()| {
-            self.blur_pass(&scratch, texture, sigma, clamp, [0.0, 1.0], width, height)
-        });
+        let pass = |direction| BlurPass {
+            source_size: [width, height],
+            destination_size: [width, height],
+            direction,
+            sigma,
+            mirror,
+            scale: 1.0,
+            padding: 0.0,
+        };
+        let first = self.blur_pass(texture, &scratch, &pass([1.0, 0.0]));
+        let second = first.and_then(|()| self.blur_pass(&scratch, texture, &pass([0.0, 1.0])));
         self.layer_pool.release(scratch);
         second
     }
 
-    #[allow(clippy::too_many_arguments)]
+    /// One pass of a blur from `source` into `destination`, both from their top-left.
     fn blur_pass(
         &self,
         source: &LayerTexture,
         destination: &LayerTexture,
-        sigma: f32,
-        clamp: bool,
-        direction: [f32; 2],
-        width: u32,
-        height: u32,
+        pass: &BlurPass,
     ) -> Result<()> {
         let devices = self.devices.as_ref().context("devices missing")?;
         let context = &devices.device_context;
+        let [width, height] = pass.source_size;
         let params = LayerParams {
             region: [0.0, 0.0, width as f32, height as f32],
             texture_size: [source.width as f32, source.height as f32],
-            blur_direction: direction,
-            blur_sigma: sigma,
-            blur_clamp: if clamp { 1.0 } else { 0.0 },
+            blur_direction: pass.direction,
+            blur_sigma: pass.sigma,
+            blur_mirror: if pass.mirror { 1.0 } else { 0.0 },
+            blur_scale: pass.scale,
+            padding: [pass.padding; 2],
             ..LayerParams::default()
         };
         update_buffer(
@@ -741,8 +747,8 @@ impl DirectXRenderer {
         let viewport = D3D11_VIEWPORT {
             TopLeftX: 0.0,
             TopLeftY: 0.0,
-            Width: width as f32,
-            Height: height as f32,
+            Width: pass.destination_size[0] as f32,
+            Height: pass.destination_size[1] as f32,
             MinDepth: 0.0,
             MaxDepth: 1.0,
         };
@@ -772,10 +778,71 @@ impl DirectXRenderer {
         Ok(())
     }
 
-    /// Draws a backdrop blur (Astryx patch R2): copies the region behind it from the
-    /// target, blurs the copy (reading the region's edge pixels beyond it, so the edges
-    /// don't darken) and draws it back at its depth, clipped to its corners and content
-    /// mask and faded with its opacity.
+    /// Blurs a backdrop's copy, `width` by `height` pixels from its top-left, as
+    /// [`BackdropBlurPlan`] says (Astryx patches R2, R35), and returns the texture to draw
+    /// back with the plan. A small blur is exact and in place; a large one halves the copy
+    /// (the first halving adding the mirrored border) and blurs the reduced copy. Either
+    /// mirrors the pixels beyond the region's edges. The copy is released on failure.
+    fn blur_backdrop(
+        &mut self,
+        copy: LayerTexture,
+        width: u32,
+        height: u32,
+        sigma: f32,
+    ) -> Result<(LayerTexture, BackdropBlurPlan)> {
+        let plan = BackdropBlurPlan::new(sigma);
+        if sigma <= 0.0 {
+            return Ok((copy, plan));
+        }
+        let mut current = copy;
+        let mut size = [width, height];
+        for level in 1..=plan.halvings {
+            let next_size = [
+                plan.halved_size(width, level),
+                plan.halved_size(height, level),
+            ];
+            let devices = self.devices.as_ref().context("devices missing")?;
+            let next = match self
+                .layer_pool
+                .acquire(&devices.device, next_size[0], next_size[1])
+            {
+                Ok(next) => next,
+                Err(error) => {
+                    self.layer_pool.release(current);
+                    return Err(error);
+                }
+            };
+            let halving = BlurPass {
+                source_size: size,
+                destination_size: next_size,
+                direction: [0.0; 2],
+                sigma: 0.0,
+                mirror: true,
+                scale: 2.0,
+                padding: if level == 1 { plan.padding as f32 } else { 0.0 },
+            };
+            let result = self.blur_pass(&current, &next, &halving);
+            self.layer_pool.release(current);
+            current = next;
+            size = next_size;
+            if let Err(error) = result {
+                self.layer_pool.release(current);
+                return Err(error);
+            }
+        }
+        match self.blur_layer(&current, plan.sigma, true, size[0], size[1]) {
+            Ok(()) => Ok((current, plan)),
+            Err(error) => {
+                self.layer_pool.release(current);
+                Err(error)
+            }
+        }
+    }
+
+    /// Draws a backdrop filter (Astryx patches R2, R35): copies the region behind it from
+    /// the target, blurs the copy (mirroring the region's pixels beyond its edges, so the
+    /// edges don't darken) and draws it back at its depth, recolored, clipped to its
+    /// corners and content mask and faded with its opacity.
     fn draw_backdrop_blur(
         &mut self,
         blur: &BackdropBlur,
@@ -792,14 +859,13 @@ impl DirectXRenderer {
         let y1 = (blur.bounds.origin.y.0 + blur.bounds.size.height.0 - origin[1])
             .ceil()
             .min(viewport.Height);
-        if x1 - x0 < 1.0 || y1 - y0 < 1.0 || blur.sigma <= 0.0 {
+        if x1 - x0 < 1.0 || y1 - y0 < 1.0 || blur.is_identity() || blur.opacity <= 0.0 {
             return Ok(());
         }
         let (width, height) = ((x1 - x0) as u32, (y1 - y0) as u32);
         let devices = self.devices.as_ref().context("devices missing")?;
         let device = devices.device.clone();
         let context = devices.device_context.clone();
-        let copy = self.layer_pool.acquire(&device, width, height)?;
         let source: ID3D11Resource = unsafe {
             target
                 .render_target_view
@@ -807,6 +873,7 @@ impl DirectXRenderer {
                 .context("missing render target view")?
                 .GetResource()?
         };
+        let copy = self.layer_pool.acquire(&device, width, height)?;
         let region = D3D11_BOX {
             left: x0 as u32,
             top: y0 as u32,
@@ -820,72 +887,92 @@ impl DirectXRenderer {
             context.OMSetRenderTargets(None, None);
             context.CopySubresourceRegion(&copy.texture, 0, 0, 0, 0, &source, 0, Some(&region));
         }
-        let result = self
-            .blur_layer(&copy, blur.sigma, true, width, height)
-            .and_then(|()| {
-                unsafe {
-                    context.OMSetRenderTargets(
-                        Some(slice::from_ref(&target.render_target_view)),
-                        target.depth_stencil_view.as_ref(),
-                    );
-                }
-                self.set_viewport_depth_range(depth, depth)?;
-                let clip = blur.content_mask.bounds;
-                let radii = blur.corner_radii;
-                let params = LayerParams {
-                    region: [x0 + origin[0], y0 + origin[1], width as f32, height as f32],
-                    texture_size: [copy.width as f32, copy.height as f32],
-                    opacity: blur.opacity,
-                    clip: [
-                        clip.origin.x.0,
-                        clip.origin.y.0,
-                        clip.size.width.0,
-                        clip.size.height.0,
-                    ],
-                    corner_radii: [
-                        radii.top_left.0,
-                        radii.top_right.0,
-                        radii.bottom_right.0,
-                        radii.bottom_left.0,
-                    ],
-                    rounded_bounds: [
-                        blur.bounds.origin.x.0,
-                        blur.bounds.origin.y.0,
-                        blur.bounds.size.width.0,
-                        blur.bounds.size.height.0,
-                    ],
-                    mask_gradient: [
-                        blur.mask_gradient[0],
-                        blur.mask_gradient[1],
-                        blur.mask_gradient[2],
-                        0.0,
-                    ],
-                    mask_stops: pair_mask_stops(&blur.mask_stops),
-                    mask_stop_count: blur.mask_stop_count,
-                    ..LayerParams::default()
-                };
-                update_buffer(
-                    &context,
-                    self.globals
-                        .layer_params_buffer
-                        .as_ref()
-                        .context("layer params buffer missing")?,
-                    &[params],
-                )?;
-                self.pipelines.layer_composite.bind(
-                    &context,
-                    &self.globals,
-                    &copy.shader_resource_view,
-                    None,
-                );
-                unsafe {
-                    context.Draw(4, 0);
-                    context.PSSetShaderResources(0, Some(&[None]));
-                }
-                Ok(())
-            });
-        self.layer_pool.release(copy);
+        let (blurred, plan) = self.blur_backdrop(copy, width, height, blur.sigma)?;
+        let region = [x0 + origin[0], y0 + origin[1], width as f32, height as f32];
+        let result = self.composite_backdrop(blur, &blurred, plan, region, target, depth);
+        self.layer_pool.release(blurred);
         result
+    }
+
+    /// Draws a blurred backdrop back over `region` (in the content's device pixels) at its
+    /// depth: a reduced copy is read at the region's pixels scaled down, past its border,
+    /// with linear filtering (Astryx patches R2, R35).
+    fn composite_backdrop(
+        &self,
+        blur: &BackdropBlur,
+        blurred: &LayerTexture,
+        plan: BackdropBlurPlan,
+        region: [f32; 4],
+        target: &PassTarget,
+        depth: f32,
+    ) -> Result<()> {
+        let devices = self.devices.as_ref().context("devices missing")?;
+        let context = &devices.device_context;
+        unsafe {
+            context.OMSetRenderTargets(
+                Some(slice::from_ref(&target.render_target_view)),
+                target.depth_stencil_view.as_ref(),
+            );
+        }
+        self.set_viewport_depth_range(depth, depth)?;
+        let clip = blur.content_mask.bounds;
+        let radii = blur.corner_radii;
+        let scale = plan.scale() as f32;
+        let params = LayerParams {
+            region,
+            texture_size: [blurred.width as f32 * scale, blurred.height as f32 * scale],
+            padding: [plan.padding as f32; 2],
+            opacity: blur.opacity,
+            brightness: blur.brightness,
+            contrast: blur.contrast,
+            saturation: blur.saturation,
+            clip: [
+                clip.origin.x.0,
+                clip.origin.y.0,
+                clip.size.width.0,
+                clip.size.height.0,
+            ],
+            corner_radii: [
+                radii.top_left.0,
+                radii.top_right.0,
+                radii.bottom_right.0,
+                radii.bottom_left.0,
+            ],
+            rounded_bounds: [
+                blur.bounds.origin.x.0,
+                blur.bounds.origin.y.0,
+                blur.bounds.size.width.0,
+                blur.bounds.size.height.0,
+            ],
+            mask_gradient: [
+                blur.mask_gradient[0],
+                blur.mask_gradient[1],
+                blur.mask_gradient[2],
+                0.0,
+            ],
+            mask_stops: pair_mask_stops(&blur.mask_stops),
+            mask_stop_count: blur.mask_stop_count,
+            ..LayerParams::default()
+        };
+        update_buffer(
+            context,
+            self.globals
+                .layer_params_buffer
+                .as_ref()
+                .context("layer params buffer missing")?,
+            &[params],
+        )?;
+        self.pipelines.layer_composite.bind(
+            context,
+            &self.globals,
+            &blurred.shader_resource_view,
+            None,
+        );
+        unsafe {
+            context.Draw(4, 0);
+            context.PSSetShaderResources(0, Some(&[None]));
+        }
+        Ok(())
     }
 
     fn draw_layer_composite(
@@ -1783,17 +1870,45 @@ struct LayerParams {
     mask_stops: [[f32; 4]; 4],
     blur_direction: [f32; 2],
     blur_sigma: f32,
-    /// Whether the blur reads the edge's pixels beyond the region (a backdrop, Astryx
-    /// patch R2) rather than transparency.
-    blur_clamp: f32,
+    /// Whether the blur mirrors the region's pixels beyond its edges (a backdrop, Astryx
+    /// patches R2, R35) rather than reading transparency there.
+    blur_mirror: f32,
     mask_texture_size: [f32; 2],
-    _pad2: [f32; 2],
+    /// How far before the region the texture starts, or a blur pass's destination: a
+    /// reduced backdrop's mirrored border (Astryx patch R35); zero for none.
+    padding: [f32; 2],
     /// The composite's corner radii in device pixels, clockwise from the top left (a
     /// backdrop blur's, Astryx patch R2); zero for none.
     corner_radii: [f32; 4],
     /// The rounded rectangle the radii round: the element's own bounds, which the region
     /// may cut (Astryx patch R2).
     rounded_bounds: [f32; 4],
+    /// How many source pixels a blur pass's destination pixel spans: 2 when it halves a
+    /// backdrop's copy, else 1 (Astryx patch R35).
+    blur_scale: f32,
+    /// CSS `saturate()` and `contrast()` on the composite; 1 for none (Astryx patch R35).
+    saturation: f32,
+    contrast: f32,
+    _pad3: f32,
+}
+
+/// One pass of a layer's or a backdrop's blur (Astryx patches R3, R35).
+#[derive(Clone, Copy, Debug)]
+struct BlurPass {
+    /// The source region's size, from its texture's top-left.
+    source_size: [u32; 2],
+    /// The size drawn, from the destination's top-left.
+    destination_size: [u32; 2],
+    /// The Gaussian's step, (1, 0) or (0, 1).
+    direction: [f32; 2],
+    /// The Gaussian's standard deviation; zero for a copy, or a halving.
+    sigma: f32,
+    /// Whether the source's pixels are mirrored beyond its edges, as a backdrop's are.
+    mirror: bool,
+    /// How many source pixels a destination pixel spans: 2 for a halving.
+    scale: f32,
+    /// How far before the region the destination starts: the first halving's border.
+    padding: f32,
 }
 
 impl Default for LayerParams {
@@ -1812,11 +1927,15 @@ impl Default for LayerParams {
             mask_stops: [[0.0; 4]; 4],
             blur_direction: [0.0; 2],
             blur_sigma: 0.0,
-            blur_clamp: 0.0,
+            blur_mirror: 0.0,
             mask_texture_size: [1.0; 2],
-            _pad2: [0.0; 2],
+            padding: [0.0; 2],
             corner_radii: [0.0; 4],
             rounded_bounds: [0.0; 4],
+            blur_scale: 1.0,
+            saturation: 1.0,
+            contrast: 1.0,
+            _pad3: 0.0,
         }
     }
 }
