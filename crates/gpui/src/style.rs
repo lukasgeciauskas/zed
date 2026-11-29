@@ -877,9 +877,21 @@ impl Style {
         // Astryx patch R25: in forced colors, the element's own colors are forced (or
         // taken from its forced-colors rule) here, and painted as they come out.
         let forced = window.forced_color_scope();
+        // The system colors this style's own forced-colors rule writes. They are read from
+        // the style, not the scope: an element painted without a scope of its own (a
+        // `canvas`) paints inside its parent's, whose rule is not its own.
+        let palette = window.forced_colors().copied();
+        let own = |color: Option<crate::SystemColor>| {
+            color
+                .zip(palette.as_ref())
+                .map(|(color, palette)| palette.get(color))
+        };
         let background_color = self.background.as_ref().and_then(Fill::color);
         let background_color = match forced {
-            Some(scope) => scope.own_background(background_color),
+            Some(scope) => match own(self.forced_background) {
+                Some(color) => Some(color.into()),
+                None => background_color.and_then(|background| scope.background(background)),
+            },
             None => background_color,
         };
         if background_color.is_some_and(|color| !color.is_transparent()) {
@@ -914,7 +926,8 @@ impl Style {
 
         let border_color = match forced {
             Some(scope) if self.border_widths.any(|length| !length.is_zero()) => {
-                scope.own_border(self.border_color)
+                own(self.forced_border_color)
+                    .or_else(|| self.border_color.map(|color| scope.border(color)))
             }
             _ => self.border_color,
         };

@@ -484,3 +484,34 @@ fn custom_painting_asks_the_window(cx: &mut TestAppContext) {
         assert_eq!(kept, token());
     });
 }
+
+struct CanvasInside;
+
+impl Render for CanvasInside {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        div().size_full().child(
+            div()
+                .w(px(40.))
+                .h(px(20.))
+                .bg(token())
+                .forced_bg(SystemColor::Highlight)
+                .child(crate::canvas(|_, _, _| {}, |_, _, _, _| {}).size_full()),
+        )
+    }
+}
+
+/// A `canvas` paints no scope of its own: its parent's forced-colors rule is not its
+/// own, so it paints no background.
+#[crate::test]
+fn a_canvas_child_does_not_repaint_its_parents_rule(cx: &mut TestAppContext) {
+    let p = night_sky();
+    cx.update(|cx| cx.set_forced_colors(Some(p)));
+    let (_, cx) = cx.add_window_view(|_, _| CanvasInside);
+    cx.run_until_parked();
+    let quads = cx.update(|window, _| window.painted_quads());
+    let highlights = quads
+        .iter()
+        .filter(|q| q.background.as_solid() == Some(p.get(SystemColor::Highlight)))
+        .count();
+    assert_eq!(highlights, 1, "the element's own fill only");
+}
