@@ -5608,6 +5608,40 @@ impl Window {
         self.insert_quad(quad);
     }
 
+    /// Paints a blurred copy of what is already drawn behind `bounds`, clipped to its
+    /// corners, CSS `backdrop-filter: blur(radius)` (Astryx patch R2). Paint the element's
+    /// background after it. A renderer without the effect draws nothing for it.
+    pub fn paint_backdrop_blur(
+        &mut self,
+        bounds: Bounds<Pixels>,
+        corner_radii: Corners<Pixels>,
+        radius: Pixels,
+    ) {
+        self.invalidator.debug_assert_paint();
+        if radius <= px(0.) || bounds.is_empty() {
+            return;
+        }
+        let transform = self.element_transform();
+        let (bounds, corner_radii) = if transform.is_identity() {
+            (bounds, corner_radii)
+        } else {
+            (
+                transform.apply_bounds(bounds),
+                transform.apply_corners(corner_radii),
+            )
+        };
+        let scale = self.scale_factor();
+        let blur = crate::BackdropBlur {
+            order: 0,
+            bounds: self.snap_bounds(bounds),
+            content_mask: self.snapped_content_mask(),
+            corner_radii: corner_radii.scale(scale),
+            sigma: radius.0 * scale,
+            opacity: self.element_opacity(),
+        };
+        self.next_frame.scene.insert_primitive(blur);
+    }
+
     fn insert_quad(&mut self, quad: Quad) {
         let has_background = !quad.background.is_transparent();
         let has_border =

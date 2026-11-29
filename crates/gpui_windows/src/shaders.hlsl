@@ -11,6 +11,10 @@ cbuffer GlobalParams: register(b0) {
     // pixels: zero for the window, a layer's region for an offscreen layer
     // (Astryx patch R3).
     float2 global_origin;
+    // Whether opaque rectangles were drawn ahead by the opaque pass; not in a pass with
+    // a backdrop blur (Astryx patch R2).
+    uint opaque_prepass;
+    uint3 global_pad;
 };
 
 cbuffer BatchParams: register(b1) {
@@ -542,7 +546,7 @@ QuadFragmentInput quad_vertex(uint vertex_id: SV_VertexID, uint instance_id: SV_
     uint quad_id = batch_start_index + instance_id;
     Quad quad = quads[quad_id];
 
-    if (is_opaque_rectangle(quad)) {
+    if (opaque_prepass != 0u && is_opaque_rectangle(quad)) {
         QuadFragmentInput culled = (QuadFragmentInput)0;
         culled.position = CULLED_POSITION;
         return culled;
@@ -1408,10 +1412,15 @@ cbuffer LayerParams: register(b2) {
     // The blur's step, (1, 0) or (0, 1), and its standard deviation.
     float2 layer_blur_direction;
     float layer_blur_sigma;
-    float layer_pad;
+    // Whether the blur reads the edge's pixels beyond the region, as a backdrop does
+    // (Astryx patch R2), rather than transparency.
+    float layer_blur_clamp;
     // The painted mask's texture size; it covers the same region.
     float2 layer_mask_texture_size;
     float2 layer_pad2;
+    // The composite's corner radii, clockwise from the top left; zero for none (a
+    // backdrop blur's, Astryx patch R2).
+    float4 layer_corner_radii;
 };
 
 Texture2D<float4> t_layer: register(t0);
@@ -1467,6 +1476,20 @@ LayerCompositeFragmentInput layer_composite_vertex(uint vertex_id: SV_VertexID) 
     return output;
 }
 
+// Coverage of the region's rounded rectangle at a position in its content's pixels
+// (Astryx patch R2).
+float layer_rounded_alpha(float2 position) {
+    float2 half_size = layer_region.zw * 0.5;
+    float2 q = position - (layer_region.xy + half_size);
+    float radius = q.x < 0.0
+        ? (q.y < 0.0 ? layer_corner_radii.x : layer_corner_radii.w)
+        : (q.y < 0.0 ? layer_corner_radii.y : layer_corner_radii.z);
+    radius = min(radius, min(half_size.x, half_size.y));
+    float2 d = abs(q) - (half_size - radius);
+    float distance = length(max(d, 0.0)) + min(max(d.x, d.y), 0.0) - radius;
+    return saturate(0.5 - distance);
+}
+
 float4 layer_composite_fragment(LayerCompositeFragmentInput input): SV_Target {
     float2 target = frag_position(input.position);
     if (any(target < layer_clip.xy) || any(target >= layer_clip.xy + layer_clip.zw)) {
@@ -1479,6 +1502,9 @@ float4 layer_composite_fragment(LayerCompositeFragmentInput input): SV_Target {
     float gray = dot(color.rgb, GRAYSCALE_FACTORS);
     color.rgb = lerp(color.rgb, float3(gray, gray, gray), layer_grayscale);
     float alpha = layer_opacity * layer_mask_alpha(input.layer_position);
+    if (any(layer_corner_radii > 0.0)) {
+        alpha *= layer_rounded_alpha(input.layer_position);
+    }
     if (layer_mask_gradient.w > 0.5) {
         float2 mask_uv = (input.layer_position - layer_region.xy) / layer_mask_texture_size;
         alpha *= t_layer_mask.Sample(s_layer, mask_uv).a;
@@ -1500,7 +1526,9 @@ LayerBlurFragmentInput layer_blur_vertex(uint vertex_id: SV_VertexID) {
 
 // The source at a position in its region's pixels; transparent outside it.
 float4 layer_blur_sample(float2 position) {
-    if (any(position < float2(0.0, 0.0)) || any(position > layer_region.zw)) {
+    if (layer_blur_clamp > 0.5) {
+        position = clamp(position, float2(0.5, 0.5), layer_region.zw - float2(0.5, 0.5));
+    } else if (any(position < float2(0.0, 0.0)) || any(position > layer_region.zw)) {
         return float4(0.0, 0.0, 0.0, 0.0);
     }
     return t_layer.SampleLevel(s_layer, position / layer_texture_size, 0.0);

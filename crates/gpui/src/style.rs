@@ -343,6 +343,11 @@ pub struct Style {
     /// patch R3).
     pub filter_blur: Option<Pixels>,
 
+    /// Blurs what is drawn behind the element, inside its rounded rectangle, like CSS
+    /// `backdrop-filter: blur()`; the element's own background draws over the blur, so a
+    /// translucent background frosts it (Astryx patch R2).
+    pub backdrop_blur: Option<Pixels>,
+
     /// Scales the colors of the element and its subtree, like CSS
     /// `filter: brightness()` (Astryx patch R3).
     pub filter_brightness: Option<f32>,
@@ -874,6 +879,11 @@ impl Style {
 
         window.paint_drop_shadows(bounds, corner_radii, &self.box_shadow);
 
+        // Astryx patch R2: what is behind blurs before the background draws over it.
+        if let Some(radius) = self.backdrop_blur {
+            window.paint_backdrop_blur(bounds, corner_radii, radius);
+        }
+
         // Astryx patch R25: in forced colors, the element's own colors are forced (or
         // taken from its forced-colors rule) here, and painted as they come out.
         let forced = window.forced_color_scope();
@@ -1016,6 +1026,7 @@ impl Default for Style {
             rotate: None,
             layer_opacity: None,
             filter_blur: None,
+            backdrop_blur: None,
             filter_brightness: None,
             filter_grayscale: None,
             mask: None,

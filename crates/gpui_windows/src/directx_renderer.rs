@@ -262,6 +262,7 @@ impl DirectXRenderer {
         target: &PassTarget,
         clear_color: &[f32; 4],
         depth_scale: f32,
+        opaque_prepass: bool,
     ) -> Result<()> {
         let device_context = &self
             .devices
@@ -279,6 +280,8 @@ impl DirectXRenderer {
                 is_bgr: self.font_info.is_bgr as u32,
                 depth_scale,
                 origin: target.origin,
+                opaque_prepass: opaque_prepass as u32,
+                _pad: [0; 3],
             }],
         )?;
         self.pass_viewport = target.viewport;
@@ -479,7 +482,10 @@ impl DirectXRenderer {
         layers: &[Option<RenderedLayer>],
     ) -> Result<()> {
         let depth_scale = quad_depth_scale(scene.quads.len());
-        self.pre_draw(target, clear_color, depth_scale)?;
+        // A backdrop blur copies what is drawn before it, so opaque rectangles in front of
+        // it can't be drawn ahead (Astryx patch R2).
+        let opaque_prepass = scene.backdrop_blurs.is_empty();
+        self.pre_draw(target, clear_color, depth_scale, opaque_prepass)?;
         self.upload_scene_buffers(scene)?;
 
         let annotation = self
@@ -488,7 +494,7 @@ impl DirectXRenderer {
             .and_then(|devices| devices.annotation.clone())
             .filter(|annotation| unsafe { annotation.GetStatus().as_bool() });
 
-        if !scene.quads.is_empty() {
+        if opaque_prepass && !scene.quads.is_empty() {
             let _annotation = annotation.as_ref().map(|annotation| {
                 Annotation::new(
                     annotation,
@@ -524,6 +530,16 @@ impl DirectXRenderer {
                         {
                             self.draw_layer_composite(composite, layer, rendered)?;
                         }
+                    }
+                    continue;
+                }
+                SceneBatch::BackdropBlurs(range) => {
+                    for blur in &scene.backdrop_blurs[range] {
+                        self.draw_backdrop_blur(
+                            blur,
+                            target,
+                            quad_depth(quad_cursor, depth_scale),
+                        )?;
                     }
                     continue;
                 }
@@ -616,7 +632,9 @@ impl DirectXRenderer {
         };
         let rendered = RenderedLayer { color, mask };
         if layer.filter.blur > 0.0 {
-            if let Err(error) = self.blur_layer(&rendered.color, layer, width, height) {
+            if let Err(error) =
+                self.blur_layer(&rendered.color, layer.filter.blur, false, width, height)
+            {
                 self.release_layers(vec![Some(rendered)]);
                 return Err(error);
             }
@@ -671,27 +689,33 @@ impl DirectXRenderer {
 
     /// Blurs a layer's texture in place: horizontally into a scratch
     /// texture, then vertically back.
+    /// `clamp` reads the edge's pixels beyond the region, as a backdrop does (Astryx
+    /// patch R2); otherwise the region ends in transparency, as a layer's content does.
     fn blur_layer(
         &mut self,
         texture: &LayerTexture,
-        layer: &OffscreenLayer,
+        sigma: f32,
+        clamp: bool,
         width: u32,
         height: u32,
     ) -> Result<()> {
         let devices = self.devices.as_ref().context("devices missing")?;
         let scratch = self.layer_pool.acquire(&devices.device, width, height)?;
-        let first = self.blur_pass(texture, &scratch, layer, [1.0, 0.0], width, height);
-        let second = first
-            .and_then(|()| self.blur_pass(&scratch, texture, layer, [0.0, 1.0], width, height));
+        let first = self.blur_pass(texture, &scratch, sigma, clamp, [1.0, 0.0], width, height);
+        let second = first.and_then(|()| {
+            self.blur_pass(&scratch, texture, sigma, clamp, [0.0, 1.0], width, height)
+        });
         self.layer_pool.release(scratch);
         second
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn blur_pass(
         &self,
         source: &LayerTexture,
         destination: &LayerTexture,
-        layer: &OffscreenLayer,
+        sigma: f32,
+        clamp: bool,
         direction: [f32; 2],
         width: u32,
         height: u32,
@@ -702,7 +726,8 @@ impl DirectXRenderer {
             region: [0.0, 0.0, width as f32, height as f32],
             texture_size: [source.width as f32, source.height as f32],
             blur_direction: direction,
-            blur_sigma: layer.filter.blur,
+            blur_sigma: sigma,
+            blur_clamp: if clamp { 1.0 } else { 0.0 },
             ..LayerParams::default()
         };
         update_buffer(
@@ -745,6 +770,108 @@ impl DirectXRenderer {
             context.PSSetShaderResources(0, Some(&[None]));
         }
         Ok(())
+    }
+
+    /// Draws a backdrop blur (Astryx patch R2): copies the region behind it from the
+    /// target, blurs the copy (reading the region's edge pixels beyond it, so the edges
+    /// don't darken) and draws it back at its depth, clipped to its corners and content
+    /// mask and faded with its opacity.
+    fn draw_backdrop_blur(
+        &mut self,
+        blur: &BackdropBlur,
+        target: &PassTarget,
+        depth: f32,
+    ) -> Result<()> {
+        let origin = target.origin;
+        let viewport = target.viewport;
+        let x0 = (blur.bounds.origin.x.0 - origin[0]).floor().max(0.0);
+        let y0 = (blur.bounds.origin.y.0 - origin[1]).floor().max(0.0);
+        let x1 = (blur.bounds.origin.x.0 + blur.bounds.size.width.0 - origin[0])
+            .ceil()
+            .min(viewport.Width);
+        let y1 = (blur.bounds.origin.y.0 + blur.bounds.size.height.0 - origin[1])
+            .ceil()
+            .min(viewport.Height);
+        if x1 - x0 < 1.0 || y1 - y0 < 1.0 || blur.sigma <= 0.0 {
+            return Ok(());
+        }
+        let (width, height) = ((x1 - x0) as u32, (y1 - y0) as u32);
+        let devices = self.devices.as_ref().context("devices missing")?;
+        let device = devices.device.clone();
+        let context = devices.device_context.clone();
+        let copy = self.layer_pool.acquire(&device, width, height)?;
+        let source: ID3D11Resource = unsafe {
+            target
+                .render_target_view
+                .as_ref()
+                .context("missing render target view")?
+                .GetResource()?
+        };
+        let region = D3D11_BOX {
+            left: x0 as u32,
+            top: y0 as u32,
+            front: 0,
+            right: x1 as u32,
+            bottom: y1 as u32,
+            back: 1,
+        };
+        unsafe {
+            // The target is read, so it can't stay bound for output meanwhile.
+            context.OMSetRenderTargets(None, None);
+            context.CopySubresourceRegion(&copy.texture, 0, 0, 0, 0, &source, 0, Some(&region));
+        }
+        let result = self
+            .blur_layer(&copy, blur.sigma, true, width, height)
+            .and_then(|()| {
+                unsafe {
+                    context.OMSetRenderTargets(
+                        Some(slice::from_ref(&target.render_target_view)),
+                        target.depth_stencil_view.as_ref(),
+                    );
+                }
+                self.set_viewport_depth_range(depth, depth)?;
+                let clip = blur.content_mask.bounds;
+                let radii = blur.corner_radii;
+                let params = LayerParams {
+                    region: [x0 + origin[0], y0 + origin[1], width as f32, height as f32],
+                    texture_size: [copy.width as f32, copy.height as f32],
+                    opacity: blur.opacity,
+                    clip: [
+                        clip.origin.x.0,
+                        clip.origin.y.0,
+                        clip.size.width.0,
+                        clip.size.height.0,
+                    ],
+                    corner_radii: [
+                        radii.top_left.0,
+                        radii.top_right.0,
+                        radii.bottom_right.0,
+                        radii.bottom_left.0,
+                    ],
+                    ..LayerParams::default()
+                };
+                update_buffer(
+                    &context,
+                    self.globals
+                        .layer_params_buffer
+                        .as_ref()
+                        .context("layer params buffer missing")?,
+                    &[params],
+                )?;
+                self.pipelines.layer_composite.bind(
+                    &context,
+                    &self.globals,
+                    &copy.shader_resource_view,
+                    None,
+                );
+                unsafe {
+                    context.Draw(4, 0);
+                    context.PSSetShaderResources(0, Some(&[None]));
+                }
+                Ok(())
+            });
+        self.layer_pool.release(copy);
+        result
     }
 
     fn draw_layer_composite(
@@ -1487,6 +1614,11 @@ struct GlobalParams {
     depth_scale: f32,
     /// Where the target's top-left pixel is in the window's device pixels.
     origin: [f32; 2],
+    /// Whether opaque rectangles were drawn ahead of the pass, so the quad pass skips
+    /// them; not when the pass has a backdrop blur, which must not see what is in front
+    /// of it (Astryx patch R2).
+    opaque_prepass: u32,
+    _pad: [u32; 3],
 }
 
 /// The largest side of an offscreen layer's texture (Direct3D 11's limit).
@@ -1502,7 +1634,7 @@ struct PassTarget {
 
 /// A texture an offscreen layer is drawn into, with its depth buffer.
 struct LayerTexture {
-    _texture: ID3D11Texture2D,
+    texture: ID3D11Texture2D,
     render_target_view: Option<ID3D11RenderTargetView>,
     shader_resource_view: Option<ID3D11ShaderResourceView>,
     _depth_texture: ID3D11Texture2D,
@@ -1609,7 +1741,7 @@ fn create_layer_texture(device: &ID3D11Device, width: u32, height: u32) -> Resul
     let (depth_texture, depth_stencil_view) =
         create_depth_stencil_texture_and_view(device, width, height)?;
     Ok(LayerTexture {
-        _texture: texture,
+        texture,
         render_target_view,
         shader_resource_view,
         _depth_texture: depth_texture,
@@ -1637,9 +1769,14 @@ struct LayerParams {
     mask_stops: [[f32; 4]; 4],
     blur_direction: [f32; 2],
     blur_sigma: f32,
-    _pad: f32,
+    /// Whether the blur reads the edge's pixels beyond the region (a backdrop, Astryx
+    /// patch R2) rather than transparency.
+    blur_clamp: f32,
     mask_texture_size: [f32; 2],
     _pad2: [f32; 2],
+    /// The composite's corner radii in device pixels, clockwise from the top left (a
+    /// backdrop blur's, Astryx patch R2); zero for none.
+    corner_radii: [f32; 4],
 }
 
 impl Default for LayerParams {
@@ -1658,9 +1795,10 @@ impl Default for LayerParams {
             mask_stops: [[0.0; 4]; 4],
             blur_direction: [0.0; 2],
             blur_sigma: 0.0,
-            _pad: 0.0,
+            blur_clamp: 0.0,
             mask_texture_size: [1.0; 2],
             _pad2: [0.0; 2],
+            corner_radii: [0.0; 4],
         }
     }
 }

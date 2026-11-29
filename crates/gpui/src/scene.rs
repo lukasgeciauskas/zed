@@ -60,6 +60,8 @@ pub struct Scene {
     pub offscreen_layers: Vec<OffscreenLayer>,
     /// The places [`Self::offscreen_layers`] are drawn at.
     pub layer_composites: Vec<LayerComposite>,
+    /// Blurred copies of what is already drawn behind elements (Astryx patch R2).
+    pub backdrop_blurs: Vec<BackdropBlur>,
     /// Layers being painted, innermost last; primitives go to the last one.
     offscreen_stack: Vec<OffscreenBuild>,
     /// The union of what this scene draws, after clipping.
@@ -85,6 +87,7 @@ impl Scene {
         self.paint_operations.clear();
         self.offscreen_layers.clear();
         self.layer_composites.clear();
+        self.backdrop_blurs.clear();
         self.offscreen_stack.clear();
         self.content_bounds = None;
         self.primitive_bounds.clear();
@@ -362,6 +365,9 @@ impl Scene {
             Primitive::Layer(composite) => self
                 .layer_composites
                 .push(LayerComposite { order, ..composite }),
+            Primitive::BackdropBlur(blur) => {
+                self.backdrop_blurs.push(BackdropBlur { order, ..blur })
+            }
         }
     }
 
@@ -414,6 +420,7 @@ impl Scene {
         self.offscreen_stack.clear();
         self.layer_composites
             .sort_by_key(|composite| composite.order);
+        self.backdrop_blurs.sort_by_key(|blur| blur.order);
         let keys = &mut Vec::new();
         sort_in_place(&mut self.shadows, keys, |shadow| (shadow.order, 0));
         sort_in_place(&mut self.quads, keys, |quad| (quad.order, 0));
@@ -482,7 +489,7 @@ impl Scene {
         // Renderers without offscreen layers never get a scene with any.
         self.batches_with_layers().filter_map(|batch| match batch {
             SceneBatch::Primitives(batch) => Some(batch),
-            SceneBatch::Layers(_) => None,
+            SceneBatch::Layers(_) | SceneBatch::BackdropBlurs(_) => None,
         })
     }
 
@@ -499,6 +506,8 @@ impl Scene {
         BatchIterator {
             layers_start: 0,
             layers_iter: self.layer_composites.iter().peekable(),
+            backdrop_blurs_start: 0,
+            backdrop_blurs_iter: self.backdrop_blurs.iter().peekable(),
             shadows_start: 0,
             shadows_iter: self.shadows.iter().peekable(),
             quads_start: 0,
@@ -682,6 +691,32 @@ impl From<LayerComposite> for Primitive {
     }
 }
 
+/// A blurred copy of what is already drawn behind an element, clipped to the element's
+/// rounded rectangle: CSS `backdrop-filter: blur()` (Astryx patch R2). Renderers copy the
+/// region behind `bounds` from the target they are drawing into, blur it (reading only
+/// inside `bounds`, mirrored at its edges, as Chromium does) and draw it back.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct BackdropBlur {
+    #[expect(missing_docs)]
+    pub order: DrawOrder,
+    /// The element's bounds, the region blurred and drawn.
+    pub bounds: Bounds<ScaledPixels>,
+    /// The clip.
+    pub content_mask: ContentMask<ScaledPixels>,
+    /// The element's corner radii.
+    pub corner_radii: Corners<ScaledPixels>,
+    /// The Gaussian's standard deviation in device pixels, CSS `blur()`'s length.
+    pub sigma: f32,
+    /// The element's opacity: the blurred copy fades with it.
+    pub opacity: f32,
+}
+
+impl From<BackdropBlur> for Primitive {
+    fn from(blur: BackdropBlur) -> Self {
+        Primitive::BackdropBlur(blur)
+    }
+}
+
 /// A layer being painted.
 struct OffscreenBuild {
     /// Where primitives go: the content, or the mask while one is painted.
@@ -747,6 +782,7 @@ impl Clone for Scene {
             paint_operations: Vec::new(),
             offscreen_layers: self.offscreen_layers.clone(),
             layer_composites: self.layer_composites.clone(),
+            backdrop_blurs: self.backdrop_blurs.clone(),
             offscreen_stack: Vec::new(),
             content_bounds: self.content_bounds,
             primitive_bounds: BoundsTree::default(),
@@ -995,6 +1031,9 @@ pub fn quad_depth(quad_id: u32, scale: f32) -> f32 {
     allow(dead_code)
 )]
 pub(crate) enum PrimitiveKind {
+    /// A blurred copy of what is behind an element (Astryx patch R2): first, so the
+    /// element's own background, painted after it, shares its draw order and draws on it.
+    BackdropBlur,
     Shadow,
     #[default]
     Quad,
@@ -1059,6 +1098,7 @@ pub enum Primitive {
     Surface(PaintSurface),
     NativeView(PaintNativeView),
     Layer(LayerComposite),
+    BackdropBlur(BackdropBlur),
 }
 
 #[expect(missing_docs)]
@@ -1075,6 +1115,7 @@ impl Primitive {
             Primitive::Surface(_) => PrimitiveKind::Surface,
             Primitive::NativeView(_) => PrimitiveKind::NativeView,
             Primitive::Layer(_) => PrimitiveKind::Layer,
+            Primitive::BackdropBlur(_) => PrimitiveKind::BackdropBlur,
         }
     }
 
@@ -1090,6 +1131,7 @@ impl Primitive {
             Primitive::Surface(surface) => &surface.bounds,
             Primitive::NativeView(native_view) => &native_view.bounds,
             Primitive::Layer(composite) => &composite.bounds,
+            Primitive::BackdropBlur(blur) => &blur.bounds,
         }
     }
 
@@ -1120,6 +1162,7 @@ impl Primitive {
             Primitive::Surface(surface) => &surface.content_mask,
             Primitive::NativeView(native_view) => &native_view.content_mask,
             Primitive::Layer(composite) => &composite.content_mask,
+            Primitive::BackdropBlur(blur) => &blur.content_mask,
         }
     }
 }
@@ -1152,6 +1195,8 @@ struct BatchIterator<'a> {
     native_views_iter: Peekable<slice::Iter<'a, PaintNativeView>>,
     layers_start: usize,
     layers_iter: Peekable<slice::Iter<'a, LayerComposite>>,
+    backdrop_blurs_start: usize,
+    backdrop_blurs_iter: Peekable<slice::Iter<'a, BackdropBlur>>,
 }
 
 impl<'a> Iterator for BatchIterator<'a> {
@@ -1197,6 +1242,10 @@ impl<'a> Iterator for BatchIterator<'a> {
             (
                 self.layers_iter.peek().map(|layer| layer.order),
                 PrimitiveKind::Layer,
+            ),
+            (
+                self.backdrop_blurs_iter.peek().map(|blur| blur.order),
+                PrimitiveKind::BackdropBlur,
             ),
         ];
         orders_and_kinds.sort_by_key(|(order, kind)| (order.unwrap_or(u32::MAX), *kind));
@@ -1383,6 +1432,14 @@ impl<'a> Iterator for BatchIterator<'a> {
                 self.layers_start = layers_end;
                 Some(SceneBatch::Layers(layers_start..layers_end))
             }
+            PrimitiveKind::BackdropBlur => {
+                // One blur a batch: each reads what is drawn before it, the blurs before
+                // it in this order included.
+                let start = self.backdrop_blurs_start;
+                self.backdrop_blurs_iter.next();
+                self.backdrop_blurs_start = start + 1;
+                Some(SceneBatch::BackdropBlurs(start..start + 1))
+            }
         }
     }
 }
@@ -1432,6 +1489,9 @@ pub enum SceneBatch {
     Primitives(PrimitiveBatch),
     /// Composites of offscreen layers: a range of [`Scene::layer_composites`].
     Layers(Range<usize>),
+    /// Backdrop blurs, each drawn on its own: a range of [`Scene::backdrop_blurs`]
+    /// (Astryx patch R2).
+    BackdropBlurs(Range<usize>),
 }
 
 impl SceneBatch {
@@ -1440,6 +1500,7 @@ impl SceneBatch {
         match self {
             Self::Primitives(batch) => batch.label(),
             Self::Layers(range) => format!("offscreen layers ({})", range.len()),
+            Self::BackdropBlurs(range) => format!("backdrop blurs ({})", range.len()),
         }
     }
 }
@@ -1974,6 +2035,44 @@ mod tests {
     fn batch_labels(scene: &mut Scene) -> Vec<String> {
         scene.finish();
         scene.batches().map(|batch| batch.label()).collect()
+    }
+
+    fn blur(x: f32) -> BackdropBlur {
+        BackdropBlur {
+            order: 0,
+            bounds: square(x),
+            content_mask: ContentMask { bounds: square(x) },
+            corner_radii: Corners::default(),
+            sigma: 4.,
+            opacity: 1.,
+        }
+    }
+
+    /// Astryx patch R2: a backdrop blur draws after what was painted behind it and
+    /// before the element's background painted over it, each blur on its own.
+    #[test]
+    fn a_backdrop_blur_draws_between_what_is_behind_and_what_is_in_front() {
+        let mut scene = Scene::default();
+        scene.insert_primitive(quad(0.));
+        scene.insert_primitive(blur(0.));
+        scene.insert_primitive(quad(0.));
+        scene.insert_primitive(blur(0.));
+        scene.finish();
+        let labels: Vec<String> = scene.batches_with_layers().map(|b| b.label()).collect();
+        assert_eq!(
+            labels,
+            [
+                "quads (1)",
+                "backdrop blurs (1)",
+                "quads (1)",
+                "backdrop blurs (1)"
+            ]
+        );
+        // Renderers without the effect skip it.
+        assert_eq!(
+            scene.batches().map(|b| b.label()).collect::<Vec<_>>(),
+            ["quads (1)", "quads (1)"]
+        );
     }
 
     #[test]
