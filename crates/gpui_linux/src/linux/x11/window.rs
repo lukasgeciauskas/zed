@@ -291,6 +291,10 @@ pub struct X11WindowState {
     pub handle: AnyWindowHandle,
     last_insets: [u32; 4],
     accesskit_adapter: Option<accesskit_unix::Adapter>,
+    /// The native pickers' display and the pickers open over this window,
+    /// closed with it (Astryx patch R16).
+    #[cfg(feature = "gtk-pickers")]
+    native_pickers: crate::linux::native_picker::PickerHost,
 }
 
 impl X11WindowState {
@@ -862,6 +866,8 @@ impl X11WindowState {
                 accesskit_adapter: None,
                 counter_id: sync_request_counter,
                 last_sync_counter: None,
+                #[cfg(feature = "gtk-pickers")]
+                native_pickers: Default::default(),
             })
         });
 
@@ -894,6 +900,9 @@ impl Drop for X11Window {
         // The renderer's GPU objects use the X connection, and a display mode switch closes the
         // connection once no window is left in the client's window map, so both go now.
         state.renderer.take();
+        // Its native pickers close with it.
+        #[cfg(feature = "gtk-pickers")]
+        drop(std::mem::take(&mut state.native_pickers));
 
         maybe!({
             check_reply(
@@ -995,6 +1004,16 @@ impl X11Window {
         )?;
         xcb_flush(&self.0.xcb);
         Ok(())
+    }
+
+    /// The X display this window is on, which the native pickers open too.
+    #[cfg(feature = "gtk-pickers")]
+    fn picker_display(&self) -> Option<crate::linux::native_picker::DisplayName> {
+        let mut state = self.0.state.borrow_mut();
+        let client = state.client.clone();
+        state.native_pickers.display(|| {
+            crate::linux::native_picker::DisplayName::x11(&client.graphical_environment()?)
+        })
     }
 
     fn get_root_position(
@@ -1555,6 +1574,39 @@ impl PlatformWindow for X11Window {
         _answers: &[PromptButton],
     ) -> Option<futures::channel::oneshot::Receiver<usize>> {
         None
+    }
+
+    #[cfg(feature = "gtk-pickers")]
+    fn native_picker_supported(&self, _kind: gpui::NativePickerKind) -> bool {
+        self.picker_display()
+            .is_some_and(|display| crate::linux::native_picker::supported(&display))
+    }
+
+    // Astryx patch R16: GTK 4's calendar and spin buttons in an undecorated
+    // window of their own, transient for this one and placed below the field.
+    #[cfg(feature = "gtk-pickers")]
+    fn show_native_picker(
+        &self,
+        request: gpui::NativePickerRequest,
+    ) -> Option<futures::channel::oneshot::Receiver<gpui::NativePickerOutcome>> {
+        use crate::linux::native_picker::{Placement, ScreenRect, show};
+
+        let display = self.picker_display()?;
+        let anchor = request.anchor;
+        let origin = self.get_root_position(anchor.origin).log_err()?;
+        let scale = self.0.state.borrow().scale_factor;
+        let anchor = ScreenRect {
+            x: i32::from(origin.dst_x),
+            y: i32::from(origin.dst_y),
+            width: (f32::from(anchor.size.width) * scale).round() as i32,
+            height: (f32::from(anchor.size.height) * scale).round() as i32,
+        };
+        let closed = self.0.state.borrow_mut().native_pickers.guard();
+        let placement = Placement::X11 {
+            window: self.0.x_window,
+            anchor,
+        };
+        show(request, display, placement, closed)
     }
 
     fn activate(&self) {

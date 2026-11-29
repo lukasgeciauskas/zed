@@ -25,6 +25,8 @@ screen-capture = ["gpui/screen-capture", "gpui_macos/screen-capture", "gpui_wind
 runtime_shaders = ["gpui_macos/runtime_shaders", "gpui_ios/runtime_shaders"]
 wayland = ["gpui_linux/wayland"]
 x11 = ["gpui_linux/x11"]
+# Astryx patch R16: native date and time pickers on Linux, with GTK 4.
+gtk-pickers = ["gpui_linux/gtk-pickers"]
 
 [[bench]]
 name = "atlas_upload"

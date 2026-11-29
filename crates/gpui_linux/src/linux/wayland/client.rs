@@ -64,6 +64,8 @@ use wayland_protocols::xdg::activation::v1::client::{xdg_activation_token_v1, xd
 use wayland_protocols::xdg::decoration::zv1::client::{
     zxdg_decoration_manager_v1, zxdg_toplevel_decoration_v1,
 };
+#[cfg(feature = "gtk-pickers")]
+use wayland_protocols::xdg::foreign::zv2::client::{zxdg_exported_v2, zxdg_exporter_v2};
 use wayland_protocols::xdg::shell::client::{
     xdg_popup, xdg_positioner, xdg_surface, xdg_toplevel, xdg_wm_base,
 };
@@ -262,6 +264,10 @@ pub struct Globals {
     pub gesture_manager: Option<zwp_pointer_gestures_v1::ZwpPointerGesturesV1>,
     pub dialog: Option<xdg_wm_dialog_v1::XdgWmDialogV1>,
     pub system_bell: Option<xdg_system_bell_v1::XdgSystemBellV1>,
+    /// Exports toplevels, so a native picker's dialog can name its window as
+    /// its parent (Astryx patch R16).
+    #[cfg(feature = "gtk-pickers")]
+    pub exporter: Option<zxdg_exporter_v2::ZxdgExporterV2>,
     pub executor: ForegroundExecutor,
     pub frame_ping: Ping,
 }
@@ -313,6 +319,8 @@ impl Globals {
             gesture_manager: globals.bind(&qh, 1..=3, ()).ok(),
             dialog: globals.bind(&qh, dialog_v..=dialog_v, ()).ok(),
             system_bell: globals.bind(&qh, 1..=1, ()).ok(),
+            #[cfg(feature = "gtk-pickers")]
+            exporter: globals.bind(&qh, 1..=1, ()).ok(),
             executor,
             qh,
             frame_ping,
@@ -580,6 +588,20 @@ impl WaylandClientStatePtr {
         self.0
             .upgrade()
             .expect("The pointer should always be valid when dispatching in wayland")
+    }
+
+    /// The environment the client connected in, unless it is gone or busy. The
+    /// native pickers open the same display (Astryx patch R16).
+    #[cfg(feature = "gtk-pickers")]
+    pub(crate) fn graphical_environment(&self) -> Option<GraphicalEnvironment> {
+        Some(
+            self.0
+                .upgrade()?
+                .try_borrow()
+                .ok()?
+                .graphical_environment
+                .clone(),
+        )
     }
 
     /// Reports that the outputs may have changed. The client state and
@@ -1699,6 +1721,32 @@ delegate_noop!(WaylandClientStatePtr: ignore zwp_text_input_manager_v3::ZwpTextI
 delegate_noop!(WaylandClientStatePtr: ignore org_kde_kwin_blur::OrgKdeKwinBlur);
 delegate_noop!(WaylandClientStatePtr: ignore wp_viewporter::WpViewporter);
 delegate_noop!(WaylandClientStatePtr: ignore wp_viewport::WpViewport);
+#[cfg(feature = "gtk-pickers")]
+delegate_noop!(WaylandClientStatePtr: ignore zxdg_exporter_v2::ZxdgExporterV2);
+
+/// A toplevel's xdg-foreign handle, for its native pickers (Astryx patch R16).
+#[cfg(feature = "gtk-pickers")]
+impl Dispatch<zxdg_exported_v2::ZxdgExportedV2, ObjectId> for WaylandClientStatePtr {
+    fn event(
+        this: &mut Self,
+        _: &zxdg_exported_v2::ZxdgExportedV2,
+        event: zxdg_exported_v2::Event,
+        surface_id: &ObjectId,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        let zxdg_exported_v2::Event::Handle { handle } = event else {
+            return;
+        };
+        let client = this.get_client();
+        let mut state = client.borrow_mut();
+        let Some(window) = get_window(&mut state, surface_id) else {
+            return;
+        };
+        drop(state);
+        window.set_picker_handle(handle);
+    }
+}
 
 impl Dispatch<WlCallback, ObjectId> for WaylandClientStatePtr {
     fn event(
