@@ -65,6 +65,12 @@ pub(crate) struct TestWindowState {
     decorations: Decorations,
     external_drag_files: Vec<(PathBuf, bool)>,
     start_external_drag_result: bool,
+    /// The accessibility adapter's callbacks and the last tree it was given, so a test can
+    /// connect a screen reader and read what it would hear (Astryx patch R26).
+    #[cfg(not(target_family = "wasm"))]
+    a11y_callbacks: Option<crate::A11yCallbacks>,
+    #[cfg(not(target_family = "wasm"))]
+    last_a11y_update: Option<accesskit::TreeUpdate>,
 }
 
 #[derive(Clone)]
@@ -147,8 +153,46 @@ impl TestWindow {
             decorations: Decorations::default(),
             external_drag_files: Vec::new(),
             start_external_drag_result: false,
+            #[cfg(not(target_family = "wasm"))]
+            a11y_callbacks: None,
+            #[cfg(not(target_family = "wasm"))]
+            last_a11y_update: None,
         })))
     }
+
+    /// Connects a screen reader: the window starts building its accessibility tree from the
+    /// next frame on (Astryx patch R26). False when the window has no accessibility.
+    #[cfg(not(target_family = "wasm"))]
+    pub fn simulate_a11y_activation(&self) -> bool {
+        let callbacks = self.0.lock().a11y_callbacks.take();
+        let Some(callbacks) = callbacks else {
+            return false;
+        };
+        if let Some(update) = (callbacks.activation)() {
+            self.0.lock().last_a11y_update = Some(update);
+        }
+        self.0.lock().a11y_callbacks = Some(callbacks);
+        true
+    }
+
+    /// Requests an accessibility action, as a screen reader does (Astryx patch R26).
+    #[cfg(not(target_family = "wasm"))]
+    pub fn simulate_a11y_action(&self, request: accesskit::ActionRequest) -> bool {
+        let callbacks = self.0.lock().a11y_callbacks.take();
+        let Some(callbacks) = callbacks else {
+            return false;
+        };
+        (callbacks.action)(request);
+        self.0.lock().a11y_callbacks = Some(callbacks);
+        true
+    }
+
+    /// The last accessibility tree the window gave its adapter (Astryx patch R26).
+    #[cfg(not(target_family = "wasm"))]
+    pub fn last_a11y_update(&self) -> Option<accesskit::TreeUpdate> {
+        self.0.lock().last_a11y_update.clone()
+    }
+
     pub fn simulate_close(&self) {
         let callback = self.0.lock().close_callback.take();
         if let Some(callback) = callback {
@@ -724,6 +768,16 @@ impl PlatformWindow for TestWindow {
         } else {
             anyhow::bail!("render_to_image not available: no HeadlessRenderer configured")
         }
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    fn a11y_init(&self, callbacks: crate::A11yCallbacks) {
+        self.0.lock().a11y_callbacks = Some(callbacks);
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    fn a11y_tree_update(&self, tree_update: accesskit::TreeUpdate) {
+        self.0.lock().last_a11y_update = Some(tree_update);
     }
 
     fn as_test(&mut self) -> Option<&mut TestWindow> {
