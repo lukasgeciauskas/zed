@@ -273,6 +273,14 @@ mod windows_headless_tests {
     };
     use std::sync::Arc;
 
+    /// The tests take turns: each makes its own Direct3D device, and devices made at once
+    /// on parallel threads under memory pressure have crashed the driver.
+    static TURN: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    fn turn() -> std::sync::MutexGuard<'static, ()> {
+        TURN.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
     struct Page;
 
     impl Render for Page {
@@ -286,6 +294,7 @@ mod windows_headless_tests {
 
     #[test]
     fn renders_a_scene_without_a_window() {
+        let _turn = turn();
         let mut cx = HeadlessAppContext::with_platform(
             headless_text_system(),
             Arc::new(()),
@@ -340,6 +349,7 @@ mod windows_headless_tests {
 
     #[test]
     fn finds_clicks_and_reads_an_element_without_a_window() {
+        let _turn = turn();
         use gpui::{Modifiers, MouseButton, MouseDownEvent, MouseUpEvent, PlatformInput};
         let mut cx = HeadlessAppContext::with_platform(
             headless_text_system(),
@@ -433,6 +443,7 @@ mod windows_headless_tests {
     /// Astryx patch R2: what is behind the panel blurs, inside its rounded rectangle only.
     #[test]
     fn blurs_what_is_behind_an_element() {
+        let _turn = turn();
         let mut cx = HeadlessAppContext::with_platform(
             headless_text_system(),
             Arc::new(()),
@@ -472,5 +483,69 @@ mod windows_headless_tests {
             "corner: {}",
             gray(8, 4)
         );
+    }
+
+    struct MaskedFrost;
+
+    impl Render for MaskedFrost {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div()
+                .size_full()
+                .relative()
+                .bg(rgb(0xffffff))
+                .children((0..32).map(|i| {
+                    div()
+                        .absolute()
+                        .left(px(i as f32 * 2.))
+                        .top_0()
+                        .w(px(1.))
+                        .h_full()
+                        .bg(rgb(0x000000))
+                }))
+                .child(
+                    div()
+                        .absolute()
+                        .left(px(8.))
+                        .top(px(0.))
+                        .w(px(48.))
+                        .h(px(32.))
+                        .backdrop_blur(px(4.))
+                        .mask_linear(
+                            gpui::LinearMask::new(180.)
+                                .stop(gpui::MaskStop::new(0.0, 0.0))
+                                .stop(gpui::MaskStop::new(1.0, 1.0)),
+                        ),
+                )
+        }
+    }
+
+    /// Astryx patch R2: an element with a mask blurs what is behind it, faded by the mask.
+    #[test]
+    fn a_masked_backdrop_blur_fades_with_its_mask() {
+        let _turn = turn();
+        let mut cx = HeadlessAppContext::with_platform(
+            headless_text_system(),
+            Arc::new(()),
+            current_headless_renderer,
+        );
+        let window = cx
+            .open_window(size(px(64.), px(32.)), |_, cx| cx.new(|_| MaskedFrost))
+            .unwrap();
+        cx.simulate_window_scale_factor_change(window.into(), 1.0);
+        cx.run_until_parked();
+        let image = cx.capture_screenshot(window.into()).unwrap();
+        // Contrast between neighboring columns: the stripes' at the top, little at the bottom.
+        let contrast = |y: u32| {
+            (24..40)
+                .map(|x| {
+                    (image.get_pixel(x, y).0[0] as i32 - image.get_pixel(x + 1, y).0[0] as i32)
+                        .abs()
+                })
+                .sum::<i32>()
+                / 16
+        };
+        let (top, bottom) = (contrast(1), contrast(30));
+        assert!(top > 180, "top contrast {top}");
+        assert!(bottom < 80, "bottom contrast {bottom}");
     }
 }
