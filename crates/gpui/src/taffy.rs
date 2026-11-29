@@ -339,18 +339,21 @@ impl TaffyLayoutEngine {
         let line_scope = scope.extend(&ElementId::Name(SharedString::new_static(
             "gpui::inline-line-box",
         )));
-        let line_style = Style {
-            display: Display::Flex,
-            flex_direction: FlexDirection::Row,
-            flex_wrap: FlexWrap::Wrap,
-            align_items: Some(AlignItems::Baseline),
-            justify_content: match style.text.text_align {
-                Some(TextAlign::Center) => Some(JustifyContent::Center),
-                Some(TextAlign::Right) => Some(JustifyContent::FlexEnd),
-                _ => None,
-            },
-            ..Style::default()
-        };
+        let line_style =
+            Style {
+                display: Display::Flex,
+                flex_direction: FlexDirection::Row,
+                flex_wrap: FlexWrap::Wrap,
+                align_items: Some(AlignItems::Baseline),
+                justify_content: match style.text.text_align.map(|align| {
+                    align.resolve(style.text_direction == Some(crate::TextDirection::Rtl))
+                }) {
+                    Some(TextAlign::Center) => Some(JustifyContent::Center),
+                    Some(TextAlign::Right) => Some(JustifyContent::FlexEnd),
+                    _ => None,
+                },
+                ..Style::default()
+            };
         let mut grouped = SmallVec::new();
         let mut run: SmallVec<[LayoutId; 8]> = SmallVec::new();
         let flush = |engine: &mut Self,

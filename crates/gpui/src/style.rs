@@ -531,6 +531,26 @@ pub enum TextAlign {
 
     /// Align the text to the right of the element
     Right,
+
+    /// Align the text to the start edge of its direction: the left, or the right when it
+    /// reads right to left, as CSS's `text-align: start` (Astryx patch R34).
+    Start,
+
+    /// Align the text to the end edge of its direction (CSS's `text-align: end`, Astryx
+    /// patch R34).
+    End,
+}
+
+impl TextAlign {
+    /// The physical alignment in a direction: `Start` and `End` become `Left` or
+    /// `Right` (Astryx patch R34).
+    pub fn resolve(self, rtl: bool) -> TextAlign {
+        match (self, rtl) {
+            (TextAlign::Start, false) | (TextAlign::End, true) => TextAlign::Left,
+            (TextAlign::Start, true) | (TextAlign::End, false) => TextAlign::Right,
+            (align, _) => align,
+        }
+    }
 }
 
 /// The properties that can be used to style text in GPUI
@@ -1858,5 +1878,22 @@ impl From<GridAutoFlow> for taffy::style::GridAutoFlow {
             GridAutoFlow::RowDense => Self::RowDense,
             GridAutoFlow::ColumnDense => Self::ColumnDense,
         }
+    }
+}
+
+#[cfg(test)]
+mod text_align_tests {
+    use super::TextAlign;
+
+    // Astryx patch R34: a logical alignment resolves by direction, as CSS's `start` and
+    // `end` do.
+    #[test]
+    fn start_and_end_follow_the_direction() {
+        assert_eq!(TextAlign::Start.resolve(false), TextAlign::Left);
+        assert_eq!(TextAlign::Start.resolve(true), TextAlign::Right);
+        assert_eq!(TextAlign::End.resolve(false), TextAlign::Right);
+        assert_eq!(TextAlign::End.resolve(true), TextAlign::Left);
+        assert_eq!(TextAlign::Center.resolve(true), TextAlign::Center);
+        assert_eq!(TextAlign::Left.resolve(true), TextAlign::Left);
     }
 }

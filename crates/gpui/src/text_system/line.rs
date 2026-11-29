@@ -954,9 +954,9 @@ fn aligned_origin_x(
     let line_width = end_of_line - last_glyph_x;
 
     match align {
-        TextAlign::Left => origin.x,
+        TextAlign::Left | TextAlign::Start => origin.x,
         TextAlign::Center => (origin.x * 2.0 + align_width - line_width) / 2.0,
-        TextAlign::Right => origin.x + align_width - line_width,
+        TextAlign::Right | TextAlign::End => origin.x + align_width - line_width,
     }
 }
 
