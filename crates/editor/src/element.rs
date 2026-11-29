@@ -8540,9 +8540,9 @@ impl LineWithInvisibles {
     pub fn alignment_offset(&self, text_align: TextAlign, content_width: Pixels) -> Pixels {
         let line_width = self.width;
         match text_align {
-            TextAlign::Left => px(0.0),
+            TextAlign::Left | TextAlign::Start => px(0.0),
             TextAlign::Center => (content_width - line_width) / 2.0,
-            TextAlign::Right => content_width - line_width,
+            TextAlign::Right | TextAlign::End => content_width - line_width,
         }
     }
 }

@@ -2142,6 +2142,8 @@ impl MarkdownElement {
             TextAlign::Center => paragraph.text_center(),
             TextAlign::Left => paragraph.text_left(),
             TextAlign::Right => paragraph.text_right(),
+            TextAlign::Start => paragraph.text_align_start(),
+            TextAlign::End => paragraph.text_align_end(),
         };
 
         builder.push_text_style(TextStyleRefinement {
@@ -2177,6 +2179,8 @@ impl MarkdownElement {
             TextAlign::Center => heading.text_center(),
             TextAlign::Left => heading.text_left(),
             TextAlign::Right => heading.text_right(),
+            TextAlign::Start => heading.text_align_start(),
+            TextAlign::End => heading.text_align_end(),
         };
 
         let mut heading_style = self.style.heading.clone();
@@ -4180,9 +4184,9 @@ impl MarkdownElementBuilder {
                 None => {
                     let el = el.items_start();
                     match text_align {
-                        TextAlign::Left => el.justify_start(),
+                        TextAlign::Left | TextAlign::Start => el.justify_start(),
                         TextAlign::Center => el.justify_center(),
-                        TextAlign::Right => el.justify_end(),
+                        TextAlign::Right | TextAlign::End => el.justify_end(),
                     }
                 }
             }
@@ -4473,9 +4477,9 @@ impl MarkdownElementBuilder {
 
         let mut checkbox_container = h_flex().w_full();
         checkbox_container = match self.text_style().text_align {
-            TextAlign::Left => checkbox_container.justify_start(),
+            TextAlign::Left | TextAlign::Start => checkbox_container.justify_start(),
             TextAlign::Center => checkbox_container.justify_center(),
-            TextAlign::Right => checkbox_container.justify_end(),
+            TextAlign::Right | TextAlign::End => checkbox_container.justify_end(),
         };
 
         self.append_child(checkbox_container.child(checkbox).into_any_element());
@@ -4924,9 +4928,9 @@ impl RenderedLine {
     ) -> Pixels {
         let segment_width = segment_end_x - segment_start_x;
         match self.text_align {
-            TextAlign::Left => px(0.),
+            TextAlign::Left | TextAlign::Start => px(0.),
             TextAlign::Center => ((available_width - segment_width) / 2.).max(px(0.)),
-            TextAlign::Right => (available_width - segment_width).max(px(0.)),
+            TextAlign::Right | TextAlign::End => (available_width - segment_width).max(px(0.)),
         }
     }
 

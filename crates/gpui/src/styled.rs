@@ -317,6 +317,18 @@ pub trait Styled: Sized {
         self.text_align(TextAlign::Right)
     }
 
+    /// Aligns text to the start edge of its direction, as CSS's `text-align: start`
+    /// (Astryx patch R34).
+    fn text_align_start(self) -> Self {
+        self.text_align(TextAlign::Start)
+    }
+
+    /// Aligns text to the end edge of its direction, as CSS's `text-align: end` (Astryx
+    /// patch R34).
+    fn text_align_end(self) -> Self {
+        self.text_align(TextAlign::End)
+    }
+
     /// Sets the truncate to prevent text from wrapping and truncate overflowing text with an ellipsis (…) if needed.
     /// [Docs](https://tailwindcss.com/docs/text-overflow#truncate)
     fn truncate(self) -> Self {
