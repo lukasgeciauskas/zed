@@ -720,6 +720,35 @@ impl TestAppContext {
         test_window(&self.app, window)
     }
 
+    /// Connects a screen reader to the window, so it builds its accessibility tree from the
+    /// next frame on (Astryx patch R29). False when the window has no accessibility.
+    #[cfg(not(target_family = "wasm"))]
+    pub fn activate_accessibility(&mut self, window: AnyWindowHandle) -> bool {
+        let active = self.test_window(window).simulate_a11y_activation();
+        self.run_until_parked();
+        active
+    }
+
+    /// The last accessibility tree the window gave its adapter, once a screen reader is
+    /// connected (Astryx patch R29).
+    #[cfg(not(target_family = "wasm"))]
+    pub fn accessibility_tree(&self, window: AnyWindowHandle) -> Option<accesskit::TreeUpdate> {
+        self.test_window(window).last_a11y_update()
+    }
+
+    /// Requests an accessibility action on a node, as a screen reader does (Astryx patch
+    /// R29).
+    #[cfg(not(target_family = "wasm"))]
+    pub fn simulate_accessibility_action(
+        &mut self,
+        window: AnyWindowHandle,
+        request: accesskit::ActionRequest,
+    ) -> bool {
+        let sent = self.test_window(window).simulate_a11y_action(request);
+        self.run_until_parked();
+        sent
+    }
+
     /// Returns a stream of notifications whenever the Entity is updated.
     pub fn notifications<T: 'static>(
         &mut self,
@@ -922,6 +951,27 @@ pub struct VisualTestContext {
 }
 
 impl VisualTestContext {
+    /// Connects a screen reader to this window (Astryx patch R29); see
+    /// [`TestAppContext::activate_accessibility`].
+    #[cfg(not(target_family = "wasm"))]
+    pub fn activate_accessibility(&mut self) -> bool {
+        let window = self.window;
+        self.cx.activate_accessibility(window)
+    }
+
+    /// This window's last accessibility tree (Astryx patch R29).
+    #[cfg(not(target_family = "wasm"))]
+    pub fn accessibility_tree(&self) -> Option<accesskit::TreeUpdate> {
+        self.cx.accessibility_tree(self.window)
+    }
+
+    /// Requests an accessibility action on a node of this window (Astryx patch R29).
+    #[cfg(not(target_family = "wasm"))]
+    pub fn simulate_accessibility_action(&mut self, request: accesskit::ActionRequest) -> bool {
+        let window = self.window;
+        self.cx.simulate_accessibility_action(window, request)
+    }
+
     /// Provides a `Window` and `App` for the duration of the closure.
     pub fn update<R>(&mut self, f: impl FnOnce(&mut Window, &mut App) -> R) -> R {
         self.cx
@@ -1597,5 +1647,42 @@ mod tests {
 
         let response = receiver.await.unwrap().unwrap();
         assert_eq!(response, None);
+    }
+}
+
+#[cfg(all(test, not(target_family = "wasm")))]
+mod accessibility_tests {
+    use crate::{
+        Context, InteractiveElement, IntoElement, Render, StatefulInteractiveElement,
+        TestAppContext, Window, div,
+    };
+
+    struct View;
+
+    impl Render for View {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div()
+                .id("save")
+                .role(accesskit::Role::Button)
+                .aria_label("Save")
+                .aria_description("Saves the draft")
+        }
+    }
+
+    // Astryx patch R29: a test reads the tree a screen reader gets.
+    #[gpui::test]
+    fn a_test_window_reports_its_accessibility_tree(cx: &mut TestAppContext) {
+        let (_, cx) = cx.add_window_view(|_, _| View);
+        assert!(cx.activate_accessibility());
+        cx.update(|window, _| window.refresh());
+        cx.run_until_parked();
+        let tree = cx.accessibility_tree().expect("a tree");
+        let (_, node) = tree
+            .nodes
+            .iter()
+            .find(|(_, node)| node.label() == Some("Save"))
+            .expect("the button's node");
+        assert_eq!(node.role(), accesskit::Role::Button);
+        assert_eq!(node.description(), Some("Saves the draft"));
     }
 }
