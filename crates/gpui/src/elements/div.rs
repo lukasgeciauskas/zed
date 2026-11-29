@@ -3093,10 +3093,12 @@ impl Interactivity {
                 };
                 #[cfg(any(test, feature = "test-support"))]
                 let own_backdrop_blur = style.backdrop_blur;
-                // Astryx patch R2: an element with a layer of its own (a mask, an opacity, a
-                // filter) blurs what is behind the layer, masked and faded as the layer is.
+                // Astryx patches R2 and R35: an element with a layer of its own (a mask, an
+                // opacity, a filter) filters what is behind the layer, masked and faded as
+                // the layer is.
                 let mut style = style;
-                if let (Some(radius), Some(effects)) = (style.backdrop_blur, layer_effects.as_ref())
+                if let (Some(filter), Some(effects)) =
+                    (style.backdrop_filter(), layer_effects.as_ref())
                 {
                     let corner_radii = style
                         .corner_radii
@@ -3108,16 +3110,19 @@ impl Interactivity {
                     };
                     window.with_element_transform(transform, |window| {
                         window.with_element_opacity(style.opacity, |window| {
-                            window.paint_backdrop_blur_masked(
+                            window.paint_backdrop_filter_masked(
                                 bounds,
                                 corner_radii,
-                                radius,
+                                filter,
                                 mask,
                                 effects.opacity,
                             )
                         })
                     });
                     style.backdrop_blur = None;
+                    style.backdrop_brightness = None;
+                    style.backdrop_contrast = None;
+                    style.backdrop_saturate = None;
                 }
                 let retain_layer = self.retain_layer.clone();
                 window.with_optional_offscreen_layer(

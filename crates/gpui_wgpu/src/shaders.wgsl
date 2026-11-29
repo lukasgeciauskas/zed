@@ -1542,22 +1542,36 @@ struct LayerParams {
     mask_gradient: vec4<f32>,
     // The gradient mask's (parameter, alpha) stops, two in each.
     mask_stops: array<vec4<f32>, 4>,
-    // The blur's step, (1, 0) or (0, 1), and its standard deviation.
+    // The blur's step, (1, 0) or (0, 1), and its standard deviation; zero for a
+    // copy, or a halving (Astryx patch R35).
     blur_direction: vec2<f32>,
     blur_sigma: f32,
-    // 1 when the blur reads the region's edge pixels beyond it, as a backdrop
-    // does (Astryx patch R2), rather than transparency.
-    blur_clamp: f32,
+    // 1 when the blur mirrors the region's pixels beyond its edges, as a
+    // backdrop's are (Astryx patches R2, R35), rather than reading transparency.
+    blur_mirror: f32,
     // The painted mask's texture size; it covers the same region.
     mask_texture_size: vec2<f32>,
-    pad2: vec2<f32>,
+    // How far before the region the texture starts, or a blur pass's
+    // destination: a reduced backdrop's mirrored border (Astryx patch R35).
+    padding: vec2<f32>,
     // The rounded rectangle the composite is clipped to, in its content's
     // device pixels: origin, size (a backdrop blur's element, Astryx patch
     // R2); none when its width is zero.
     shape: vec4<f32>,
     // The shape's corner radii, clockwise from the top left.
     corner_radii: vec4<f32>,
+    // How many source pixels a blur pass's destination pixel spans: 2 when it
+    // halves a backdrop's copy (Astryx patch R35).
+    blur_scale: f32,
+    // CSS saturate() and contrast() on the composite; 1 for none (Astryx patch
+    // R35).
+    saturation: f32,
+    contrast: f32,
+    pad3: f32,
 }
+
+// The Filter Effects saturate matrix's luminance weights (Astryx patch R35).
+const SATURATE_FACTORS: vec3<f32> = vec3<f32>(0.213, 0.715, 0.072);
 
 @group(1) @binding(0) var<uniform> layer_params: LayerParams;
 @group(1) @binding(1) var t_layer: texture_2d<f32>;
@@ -1630,7 +1644,7 @@ fn vs_layer_composite(@builtin(vertex_index) vertex_id: u32) -> LayerCompositeVa
 @fragment
 fn fs_layer_composite(input: LayerCompositeVarying) -> @location(0) vec4<f32> {
     let target_position = frag_position(input.position);
-    let uv = (input.layer_position - layer_params.region.xy) / layer_params.texture_size;
+    let uv = (input.layer_position - layer_params.region.xy + layer_params.padding) / layer_params.texture_size;
     let mask_uv = (input.layer_position - layer_params.region.xy) / layer_params.mask_texture_size;
     // Sampled before any branch, as WGSL's uniformity rules require.
     var color = textureSampleLevel(t_layer, s_layer, uv, 0.0);
@@ -1640,8 +1654,20 @@ fn fs_layer_composite(input: LayerCompositeVarying) -> @location(0) vec4<f32> {
     }
     // Premultiplied, as primitives blend into a transparent target.
     color = vec4<f32>(min(color.rgb * layer_params.brightness, vec3<f32>(color.a)), color.a);
+    // CSS contrast() about middle gray, on premultiplied colors (Astryx patch R35).
+    if (layer_params.contrast != 1.0) {
+        let contrasted = (color.rgb - vec3<f32>(0.5 * color.a)) * layer_params.contrast + vec3<f32>(0.5 * color.a);
+        color = vec4<f32>(clamp(contrasted, vec3<f32>(0.0), vec3<f32>(color.a)), color.a);
+    }
     let gray = dot(color.rgb, GRAYSCALE_FACTORS);
     color = vec4<f32>(mix(color.rgb, vec3<f32>(gray), layer_params.grayscale), color.a);
+    // CSS saturate(): the Filter Effects matrix, which moves each color away from
+    // (or towards) its luminance (Astryx patch R35).
+    if (layer_params.saturation != 1.0) {
+        let luminance = vec3<f32>(dot(color.rgb, SATURATE_FACTORS));
+        let saturated = mix(luminance, color.rgb, layer_params.saturation);
+        color = vec4<f32>(clamp(saturated, vec3<f32>(0.0), vec3<f32>(color.a)), color.a);
+    }
     var alpha = layer_params.opacity * layer_mask_alpha(input.layer_position);
     if (layer_params.shape.z > 0.0) {
         alpha *= layer_shape_alpha(input.layer_position);
@@ -1665,25 +1691,43 @@ fn vs_layer_blur(@builtin(vertex_index) vertex_id: u32) -> LayerBlurVarying {
     return out;
 }
 
+// A position mirrored into a region `size` pixels large, as SkTileMode::kMirror
+// repeats it (Astryx patch R35), kept half a pixel inside so a bilinear read
+// stays in it. Pixel centers, and the edges between pixels, land on their
+// mirror images exactly.
+fn layer_mirror(position: vec2<f32>, size: vec2<f32>) -> vec2<f32> {
+    let period = 2.0 * size;
+    var wrapped = position - period * floor(position / period);
+    wrapped = select(wrapped, period - wrapped, wrapped > size);
+    return clamp(wrapped, vec2<f32>(0.5), size - vec2<f32>(0.5));
+}
+
 // The source at a position in its region's pixels (the region starts at its
 // origin in the source: a backdrop's, Astryx patch R2); transparent outside it,
-// or the nearest edge pixel's color when the blur clamps, as a backdrop's does.
+// or the region's pixels mirrored there for a backdrop.
 fn layer_blur_sample(position: vec2<f32>) -> vec4<f32> {
     let size = layer_params.region.zw;
-    let clamps = layer_params.blur_clamp > 0.5;
+    let mirrors = layer_params.blur_mirror > 0.5;
     let inside = all(position >= vec2<f32>(0.0)) && all(position <= size);
-    let clamped = clamp(position, vec2<f32>(0.5), size - vec2<f32>(0.5));
-    let at = select(position, clamped, clamps);
+    let at = select(position, layer_mirror(position, size), mirrors);
     let color = textureSampleLevel(t_layer, s_layer, (layer_params.region.xy + at) / layer_params.texture_size, 0.0);
-    return select(vec4<f32>(0.0), color, inside || clamps);
+    return select(vec4<f32>(0.0), color, inside || mirrors);
 }
 
 // One direction of a separable Gaussian blur. Each pair of neighboring taps
 // is read with one bilinear sample between them.
 @fragment
 fn fs_layer_blur(input: LayerBlurVarying) -> @location(0) vec4<f32> {
-    let center = input.position.xy;
-    let sigma = max(layer_params.blur_sigma, 0.001);
+    // The destination pixel's center in the source region's pixels: the same
+    // pixel, or the center of a 2 by 2 block when the pass halves a backdrop's
+    // copy, whose first halving starts `padding` before the region (Astryx
+    // patch R35).
+    let center = input.position.xy * layer_params.blur_scale - layer_params.padding;
+    // No blur: a copy, or a halving's block average in one bilinear read.
+    if (layer_params.blur_sigma <= 0.0) {
+        return layer_blur_sample(center);
+    }
+    let sigma = layer_params.blur_sigma;
     let radius = min(i32(ceil(sigma * 3.0)), 192);
     let denominator = 2.0 * sigma * sigma;
     var sum = layer_blur_sample(center);
