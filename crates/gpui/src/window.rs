@@ -1102,6 +1102,13 @@ pub(crate) struct Frame {
     /// The bounds each element that tracks a focus handle painted at, in paint order
     /// (Astryx patch R30).
     pub(crate) focus_bounds: Vec<(FocusId, Bounds<Pixels>)>,
+    /// The click listeners of each element that tracks a focus handle, with its bounds,
+    /// for `Window::click` (Astryx patch R32).
+    pub(crate) programmatic_clicks: Vec<(
+        FocusId,
+        Bounds<Pixels>,
+        Rc<[Rc<dyn Fn(&crate::ClickEvent, &mut Window, &mut App) + 'static>]>,
+    )>,
 }
 
 #[derive(Clone, Default)]
@@ -1125,6 +1132,7 @@ pub(crate) struct PaintIndex {
     accessed_element_states_index: usize,
     tab_handle_index: usize,
     focus_bounds_index: usize,
+    programmatic_clicks_index: usize,
     line_layout_index: LineLayoutIndex,
     painted_images_index: usize,
 }
@@ -1169,6 +1177,7 @@ impl Frame {
             inspector_hitboxes: FxHashMap::default(),
             tab_stops: TabStopMap::default(),
             focus_bounds: Vec::new(),
+            programmatic_clicks: Vec::new(),
         }
     }
 
@@ -1198,6 +1207,7 @@ impl Frame {
         self.deferred_draws.clear();
         self.tab_stops.clear();
         self.focus_bounds.clear();
+        self.programmatic_clicks.clear();
         self.focus = None;
 
         #[cfg(any(test, feature = "test-support"))]
@@ -4315,6 +4325,30 @@ impl Window {
         self.default_prevented
     }
 
+    /// Clicks the element that tracks `focus`, as `HTMLElement.click()` does: its click
+    /// listeners run with a keyboard click at its bounds. False when no element tracking
+    /// the handle took clicks in the last frame (Astryx patch R32).
+    pub fn click(&mut self, focus: &FocusHandle, cx: &mut App) -> bool {
+        let Some((_, bounds, listeners)) = self
+            .rendered_frame
+            .programmatic_clicks
+            .iter()
+            .rev()
+            .find(|(id, _, _)| *id == focus.id)
+            .cloned()
+        else {
+            return false;
+        };
+        let event = crate::ClickEvent::Keyboard(crate::KeyboardClickEvent {
+            button: crate::KeyboardButton::Enter,
+            bounds,
+        });
+        for listener in listeners.iter() {
+            listener(&event, self, cx);
+        }
+        true
+    }
+
     /// Where the focused element painted in the last frame, in window coordinates (its
     /// layout bounds, before transforms), if an element tracks the focused handle
     /// (Astryx patch R30).
@@ -5129,18 +5163,26 @@ impl Window {
             accessed_element_states_index: self.next_frame.accessed_element_states.len(),
             tab_handle_index: self.next_frame.tab_stops.paint_index(),
             focus_bounds_index: self.next_frame.focus_bounds.len(),
+            programmatic_clicks_index: self.next_frame.programmatic_clicks.len(),
             line_layout_index: self.text_system.layout_index(),
             painted_images_index: self.next_frame.painted_images.len(),
         }
     }
 
     pub(crate) fn reuse_paint(&mut self, range: Range<PaintIndex>) {
-        // Cached elements keep the bounds they painted their focus handles at (R30).
+        // Cached elements keep the bounds they painted their focus handles at (R30) and
+        // their clicks from code (R32).
         self.next_frame.focus_bounds.extend(
             self.rendered_frame.focus_bounds
                 [range.start.focus_bounds_index..range.end.focus_bounds_index]
                 .iter()
                 .copied(),
+        );
+        self.next_frame.programmatic_clicks.extend(
+            self.rendered_frame.programmatic_clicks
+                [range.start.programmatic_clicks_index..range.end.programmatic_clicks_index]
+                .iter()
+                .cloned(),
         );
         // Cached elements still exist in the frame even when their paint methods don't run.
         #[cfg(any(test, feature = "test-support"))]
@@ -13028,6 +13070,59 @@ mod inspector_tests {
             }
         })
         .expect("closed inspector has no bookkeeping and no style overrides");
+    }
+}
+
+#[cfg(test)]
+mod programmatic_click_tests {
+    use std::cell::Cell;
+    use std::rc::Rc;
+
+    use crate::{
+        Context, FocusHandle, InteractiveElement, IntoElement, Render, StatefulInteractiveElement,
+        Styled, TestAppContext, Window, div, px,
+    };
+
+    struct View {
+        focus: FocusHandle,
+        clicks: Rc<Cell<usize>>,
+    }
+
+    impl Render for View {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            let clicks = self.clicks.clone();
+            div()
+                .id("button")
+                .track_focus(&self.focus)
+                .w(px(40.))
+                .h(px(20.))
+                .on_click(move |event, _, _| {
+                    assert!(event.is_keyboard());
+                    clicks.set(clicks.get() + 1);
+                })
+        }
+    }
+
+    // Astryx patch R32: a click from code reaches the element's click listeners.
+    #[crate::test]
+    fn an_element_is_clicked_from_code_by_its_focus_handle(cx: &mut TestAppContext) {
+        let clicks = Rc::new(Cell::new(0));
+        let (view, cx) = cx.add_window_view({
+            let clicks = clicks.clone();
+            move |_, cx| View {
+                focus: cx.focus_handle(),
+                clicks,
+            }
+        });
+        cx.run_until_parked();
+        let focus = view.read_with(cx, |view, _| view.focus.clone());
+        assert!(cx.update(|window, cx| window.click(&focus, cx)));
+        assert_eq!(clicks.get(), 1);
+        let other = cx.update(|_, cx| cx.focus_handle());
+        assert!(
+            !cx.update(|window, cx| window.click(&other, cx)),
+            "no element tracks it"
+        );
     }
 }
 

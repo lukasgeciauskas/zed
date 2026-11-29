@@ -3560,6 +3560,18 @@ impl Interactivity {
         let aux_click_listeners = mem::take(&mut self.aux_click_listeners);
         let can_drop_predicate = mem::take(&mut self.can_drop_predicate);
 
+        // Astryx patch R32: an element that tracks a focus handle and takes clicks can be
+        // clicked from code (`Window::click`), as `HTMLElement.click()` does.
+        if let Some(focus_handle) = &self.tracked_focus_handle
+            && !click_listeners.is_empty()
+        {
+            window.next_frame.programmatic_clicks.push((
+                focus_handle.id,
+                hitbox.bounds,
+                click_listeners.clone().into(),
+            ));
+        }
+
         if !drop_listeners.is_empty() {
             let hitbox = hitbox.clone();
             window.on_mouse_event({
