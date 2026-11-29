@@ -3010,6 +3010,14 @@ impl Interactivity {
                         .record_debug_bounds(debug_selector.clone(), bounds);
                 }
 
+                // Where this element's focus handle is (Astryx patch R30).
+                if let Some(focus_handle) = &self.tracked_focus_handle {
+                    window
+                        .next_frame
+                        .focus_bounds
+                        .push((focus_handle.id, bounds));
+                }
+
                 self.paint_hover_group_handler(window, cx);
 
                 if style.visibility == Visibility::Hidden {

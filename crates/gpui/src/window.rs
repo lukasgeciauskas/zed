@@ -617,6 +617,13 @@ impl FocusHandle {
         }
     }
 
+    /// Where the element tracking this handle painted in the window's last frame, in
+    /// window coordinates (its layout bounds, before transforms); `None` when no element
+    /// tracked it (Astryx patch R30).
+    pub fn bounds(&self, window: &Window) -> Option<Bounds<Pixels>> {
+        window.rendered_frame.focus_bounds(self.id)
+    }
+
     /// Moves the focus to the element associated with this handle.
     pub fn focus(&self, window: &mut Window, cx: &mut App) {
         window.focus(self, cx)
@@ -1092,6 +1099,9 @@ pub(crate) struct Frame {
     #[cfg(any(feature = "inspector", debug_assertions))]
     pub(crate) inspector_hitboxes: FxHashMap<HitboxId, crate::InspectorElementId>,
     pub(crate) tab_stops: TabStopMap,
+    /// The bounds each element that tracks a focus handle painted at, in paint order
+    /// (Astryx patch R30).
+    pub(crate) focus_bounds: Vec<(FocusId, Bounds<Pixels>)>,
 }
 
 #[derive(Clone, Default)]
@@ -1114,6 +1124,7 @@ pub(crate) struct PaintIndex {
     cursor_styles_index: usize,
     accessed_element_states_index: usize,
     tab_handle_index: usize,
+    focus_bounds_index: usize,
     line_layout_index: LineLayoutIndex,
     painted_images_index: usize,
 }
@@ -1157,7 +1168,17 @@ impl Frame {
             #[cfg(any(feature = "inspector", debug_assertions))]
             inspector_hitboxes: FxHashMap::default(),
             tab_stops: TabStopMap::default(),
+            focus_bounds: Vec::new(),
         }
+    }
+
+    /// Where the element tracking `focus` painted in this frame (Astryx patch R30).
+    pub(crate) fn focus_bounds(&self, focus: FocusId) -> Option<Bounds<Pixels>> {
+        self.focus_bounds
+            .iter()
+            .rev()
+            .find(|(id, _)| *id == focus)
+            .map(|(_, bounds)| *bounds)
     }
 
     pub(crate) fn clear(&mut self) {
@@ -1176,6 +1197,7 @@ impl Frame {
         self.window_control_hitboxes.clear();
         self.deferred_draws.clear();
         self.tab_stops.clear();
+        self.focus_bounds.clear();
         self.focus = None;
 
         #[cfg(any(test, feature = "test-support"))]
@@ -4293,6 +4315,14 @@ impl Window {
         self.default_prevented
     }
 
+    /// Where the focused element painted in the last frame, in window coordinates (its
+    /// layout bounds, before transforms), if an element tracks the focused handle
+    /// (Astryx patch R30).
+    pub fn focused_element_bounds(&self) -> Option<Bounds<Pixels>> {
+        let focus = self.focus?;
+        self.rendered_frame.focus_bounds(focus)
+    }
+
     /// Determine whether the given action is available along the dispatch path to the currently
     /// focused element, or is handled by a global action listener.
     pub fn is_action_available(&self, action: &dyn Action, cx: &App) -> bool {
@@ -5098,12 +5128,20 @@ impl Window {
             cursor_styles_index: self.next_frame.cursor_styles.len(),
             accessed_element_states_index: self.next_frame.accessed_element_states.len(),
             tab_handle_index: self.next_frame.tab_stops.paint_index(),
+            focus_bounds_index: self.next_frame.focus_bounds.len(),
             line_layout_index: self.text_system.layout_index(),
             painted_images_index: self.next_frame.painted_images.len(),
         }
     }
 
     pub(crate) fn reuse_paint(&mut self, range: Range<PaintIndex>) {
+        // Cached elements keep the bounds they painted their focus handles at (R30).
+        self.next_frame.focus_bounds.extend(
+            self.rendered_frame.focus_bounds
+                [range.start.focus_bounds_index..range.end.focus_bounds_index]
+                .iter()
+                .copied(),
+        );
         // Cached elements still exist in the frame even when their paint methods don't run.
         #[cfg(any(test, feature = "test-support"))]
         for (selector, bounds) in &self.rendered_frame.debug_bounds_records
@@ -12990,5 +13028,69 @@ mod inspector_tests {
             }
         })
         .expect("closed inspector has no bookkeeping and no style overrides");
+    }
+}
+
+#[cfg(test)]
+mod focus_bounds_tests {
+    use crate::{
+        AppContext as _, Context, FocusHandle, InteractiveElement, IntoElement, ParentElement,
+        Render, StyleRefinement, Styled, TestAppContext, Window, div, point, px, size,
+    };
+
+    struct Inner {
+        focus: FocusHandle,
+    }
+
+    impl Render for Inner {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div().pl(px(30.)).pt(px(10.)).child(
+                div()
+                    .id("target")
+                    .track_focus(&self.focus)
+                    .w(px(40.))
+                    .h(px(20.)),
+            )
+        }
+    }
+
+    struct Outer {
+        inner: crate::Entity<Inner>,
+    }
+
+    impl Render for Outer {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div().p(px(5.)).child(
+                crate::AnyView::from(self.inner.clone())
+                    .cached(StyleRefinement::default().size_full()),
+            )
+        }
+    }
+
+    // Astryx patch R30: an element's bounds by its focus handle, kept for a cached view
+    // whose paint is reused.
+    #[crate::test]
+    fn a_focus_handle_knows_where_its_element_painted(cx: &mut TestAppContext) {
+        let (outer, cx) = cx.add_window_view(|window, cx| {
+            let focus = cx.focus_handle();
+            let _ = window;
+            Outer {
+                inner: cx.new(|_| Inner { focus }),
+            }
+        });
+        cx.run_until_parked();
+        let focus = outer.read_with(cx, |outer, cx| outer.inner.read(cx).focus.clone());
+        let expected = crate::Bounds::new(point(px(35.), px(15.)), size(px(40.), px(20.)));
+        assert_eq!(cx.update(|window, _| focus.bounds(window)), Some(expected));
+        assert_eq!(cx.update(|window, _| window.focused_element_bounds()), None);
+        cx.update(|window, cx| window.focus(&focus, cx));
+        cx.run_until_parked();
+        // A redraw that reuses the cached inner view keeps the record.
+        cx.update(|window, _| window.refresh());
+        cx.run_until_parked();
+        assert_eq!(
+            cx.update(|window, _| window.focused_element_bounds()),
+            Some(expected)
+        );
     }
 }
