@@ -147,6 +147,15 @@ impl Element for Svg {
     ) where
         Self: Sized,
     {
+        // Astryx patch R26: headless tools list it as an SVG, with its path.
+        #[cfg(any(test, feature = "test-support"))]
+        window.name_next_painted_element(Some((
+            "svg",
+            self.path
+                .clone()
+                .or_else(|| self.external_path.clone())
+                .or_else(|| self.data_path.clone()),
+        )));
         self.interactivity.paint(
             global_id,
             inspector_id,

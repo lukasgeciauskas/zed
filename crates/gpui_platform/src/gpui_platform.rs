@@ -144,7 +144,12 @@ pub fn headless_text_system() -> std::sync::Arc<dyn gpui::PlatformTextSystem> {
             {
                 gpui_windows::headless_text_system().expect("creating the DirectWrite text system")
             }
-            #[cfg(not(target_os = "windows"))]
+            // Off the main thread too: a MacPlatform may only be made on the main thread.
+            #[cfg(target_os = "macos")]
+            {
+                gpui_macos::headless_text_system()
+            }
+            #[cfg(not(any(target_os = "windows", target_os = "macos")))]
             {
                 current_platform(true).text_system()
             }
@@ -519,6 +524,65 @@ mod windows_headless_tests {
         }
     }
 
+    struct CutFrost;
+
+    impl Render for CutFrost {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div()
+                .size_full()
+                .relative()
+                .bg(rgb(0xffffff))
+                .children((0..32).map(|i| {
+                    div()
+                        .absolute()
+                        .left(px(i as f32 * 2.))
+                        .top_0()
+                        .w(px(1.))
+                        .h_full()
+                        .bg(rgb(0x000000))
+                }))
+                .child(
+                    div()
+                        .absolute()
+                        .left(px(-10.))
+                        .top(px(4.))
+                        .w(px(40.))
+                        .h(px(20.))
+                        .rounded(px(8.))
+                        .backdrop_blur(px(4.)),
+                )
+        }
+    }
+
+    /// Astryx patch R2: where the window cuts a blurred element, the cut edge is not
+    /// rounded; only the element's own corners are.
+    #[test]
+    fn a_blur_cut_by_the_window_rounds_only_its_own_corners() {
+        let _turn = turn();
+        let mut cx = HeadlessAppContext::with_platform(
+            headless_text_system(),
+            Arc::new(()),
+            current_headless_renderer,
+        );
+        let window = cx
+            .open_window(size(px(64.), px(32.)), |_, cx| cx.new(|_| CutFrost))
+            .unwrap();
+        cx.simulate_window_scale_factor_change(window.into(), 1.0);
+        cx.run_until_parked();
+        let image = cx.capture_screenshot(window.into()).unwrap();
+        let gray = |x: u32, y: u32| image.get_pixel(x, y).0[0] as i32;
+        // Column 0 is a black stripe; at the cut edge's top it is blurred (darker than the
+        // middle, as the clamped edge repeats the stripe), not left sharp by a corner that
+        // isn't there.
+        assert!((20..235).contains(&gray(0, 5)), "cut edge {}", gray(0, 5));
+        // The element's own top-right corner still rounds: its very corner stays sharp.
+        assert!(
+            gray(29, 4) < 20 || gray(29, 4) > 235,
+            "corner {}",
+            gray(29, 4)
+        );
+    }
+
     /// Astryx patch R2: an element with a mask blurs what is behind it, faded by the mask.
     #[test]
     fn a_masked_backdrop_blur_fades_with_its_mask() {
@@ -528,6 +592,160 @@ mod windows_headless_tests {
             Arc::new(()),
             current_headless_renderer,
         );
+        let window = cx
+            .open_window(size(px(64.), px(32.)), |_, cx| cx.new(|_| MaskedFrost))
+            .unwrap();
+        cx.simulate_window_scale_factor_change(window.into(), 1.0);
+        cx.run_until_parked();
+        let image = cx.capture_screenshot(window.into()).unwrap();
+        // Contrast between neighboring columns: the stripes' at the top, little at the bottom.
+        let contrast = |y: u32| {
+            (24..40)
+                .map(|x| {
+                    (image.get_pixel(x, y).0[0] as i32 - image.get_pixel(x + 1, y).0[0] as i32)
+                        .abs()
+                })
+                .sum::<i32>()
+                / 16
+        };
+        let (top, bottom) = (contrast(1), contrast(30));
+        assert!(top > 180, "top contrast {top}");
+        assert!(bottom < 80, "bottom contrast {bottom}");
+    }
+}
+
+/// Backdrop blurs (Astryx patch R2) drawn by Metal's headless renderer on macOS and
+/// wgpu's on Linux: the cases of `windows_headless_tests`.
+#[cfg(all(
+    test,
+    feature = "test-support",
+    any(target_os = "macos", target_os = "linux")
+))]
+mod backdrop_blur_headless_tests {
+    use super::*;
+    use gpui::{
+        AppContext as _, Context, HeadlessAppContext, IntoElement, ParentElement as _, Render,
+        Styled as _, Window, div, px, rgb, size,
+    };
+    use std::sync::Arc;
+
+    fn headless_context() -> HeadlessAppContext {
+        HeadlessAppContext::with_platform(
+            headless_text_system(),
+            Arc::new(()),
+            current_headless_renderer,
+        )
+    }
+
+    /// Black one-pixel stripes every other column on white.
+    fn stripes() -> gpui::Div {
+        div()
+            .size_full()
+            .relative()
+            .bg(rgb(0xffffff))
+            .children((0..32).map(|i| {
+                div()
+                    .absolute()
+                    .left(px(i as f32 * 2.))
+                    .top_0()
+                    .w(px(1.))
+                    .h_full()
+                    .bg(rgb(0x000000))
+            }))
+    }
+
+    struct Frosted;
+
+    impl Render for Frosted {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            stripes().child(
+                div()
+                    .absolute()
+                    .left(px(8.))
+                    .top(px(4.))
+                    .w(px(40.))
+                    .h(px(20.))
+                    .rounded(px(8.))
+                    .backdrop_blur(px(4.))
+                    // An opaque square in front of the blur, which mustn't be in it.
+                    .child(
+                        div()
+                            .absolute()
+                            .left(px(17.))
+                            .top(px(7.))
+                            .w(px(6.))
+                            .h(px(6.))
+                            .bg(rgb(0xff0000)),
+                    ),
+            )
+        }
+    }
+
+    /// What is behind the panel blurs, inside its rounded rectangle only.
+    #[test]
+    fn blurs_what_is_behind_an_element() {
+        let mut cx = headless_context();
+        let window = cx
+            .open_window(size(px(64.), px(32.)), |_, cx| cx.new(|_| Frosted))
+            .unwrap();
+        cx.simulate_window_scale_factor_change(window.into(), 1.0);
+        cx.run_until_parked();
+        let image = cx.capture_screenshot(window.into()).unwrap();
+        let gray = |x: u32, y: u32| image.get_pixel(x, y).0[0] as i32;
+        // Inside: the stripes average out.
+        for x in (12..22).chain(34..44) {
+            assert!(
+                (gray(x, 14) - 128).abs() < 40,
+                "inside at {x}: {}",
+                gray(x, 14)
+            );
+        }
+        // Outside: the stripes stay sharp.
+        assert!(gray(56, 14) < 20 || gray(56, 14) > 235);
+        assert!(gray(57, 14) < 20 || gray(57, 14) > 235);
+        assert_ne!(gray(56, 14) > 128, gray(57, 14) > 128);
+        // The square is in front, and none of its red is in the blur around it.
+        assert_eq!(image.get_pixel(28, 14).0, [255, 0, 0, 255]);
+        for (x, y) in [(22, 14), (35, 14), (28, 9), (28, 20)] {
+            let [r, g, b, _] = image.get_pixel(x, y).0;
+            assert!(
+                (r as i32 - g as i32).abs() < 12 && (r as i32 - b as i32).abs() < 12,
+                "red in the blur at {x},{y}: {r},{g},{b}"
+            );
+        }
+        // The panel's rounded corner leaves the stripes sharp there too.
+        assert!(
+            gray(8, 4) < 20 || gray(8, 4) > 235,
+            "corner: {}",
+            gray(8, 4)
+        );
+    }
+
+    struct MaskedFrost;
+
+    impl Render for MaskedFrost {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            stripes().child(
+                div()
+                    .absolute()
+                    .left(px(8.))
+                    .top(px(0.))
+                    .w(px(48.))
+                    .h(px(32.))
+                    .backdrop_blur(px(4.))
+                    .mask_linear(
+                        gpui::LinearMask::new(180.)
+                            .stop(gpui::MaskStop::new(0.0, 0.0))
+                            .stop(gpui::MaskStop::new(1.0, 1.0)),
+                    ),
+            )
+        }
+    }
+
+    /// An element with a mask blurs what is behind it, faded by the mask.
+    #[test]
+    fn a_masked_backdrop_blur_fades_with_its_mask() {
+        let mut cx = headless_context();
         let window = cx
             .open_window(size(px(64.), px(32.)), |_, cx| cx.new(|_| MaskedFrost))
             .unwrap();

@@ -46,6 +46,8 @@ mod interactive;
 mod key_dispatch;
 mod keymap;
 mod offscreen_layer;
+#[cfg(any(test, feature = "test-support"))]
+mod painted;
 mod path_builder;
 mod path_winding;
 mod platform;
@@ -146,6 +148,8 @@ pub use inspector::*;
 pub use interactive::*;
 pub use keymap::*;
 pub use offscreen_layer::*;
+#[cfg(any(test, feature = "test-support"))]
+pub use painted::PaintedElement;
 pub use path_builder::*;
 pub(crate) use path_winding::*;
 pub use platform::*;

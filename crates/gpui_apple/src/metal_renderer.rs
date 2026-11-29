@@ -2,9 +2,9 @@ use crate::metal_atlas::MetalAtlas;
 use anyhow::{Context as _, Result};
 use block2::RcBlock;
 use gpui::{
-    AtlasTextureId, Bounds, ContentMask, DevicePixels, LayerComposite, MAX_LAYER_MASK_STOPS,
-    OffscreenLayer, PaintSurface, PaintedPath, PrimitiveBatch, ScaledPixels, Scene, SceneBatch,
-    Size, quad_depth, quad_depth_scale, size,
+    AtlasTextureId, BackdropBlur, Bounds, ContentMask, DevicePixels, LayerComposite,
+    MAX_LAYER_MASK_STOPS, OffscreenLayer, PaintSurface, PaintedPath, PrimitiveBatch, ScaledPixels,
+    Scene, SceneBatch, Size, quad_depth, quad_depth_scale, size,
 };
 #[cfg(any(test, feature = "bench-support", feature = "test-support"))]
 use image::RgbaImage;
@@ -632,25 +632,77 @@ impl MetalRenderer {
         })?;
         let depth_texture = self.depth_texture_matching(texture)?;
         let alpha = if self.opaque { 1. } else { 0. };
+        let clear_color = MTLClearColor {
+            red: 0.,
+            green: 0.,
+            blue: 0.,
+            alpha,
+        };
         let target = PassTarget {
             texture,
             depth_texture: &depth_texture,
             size: viewport_size,
             origin: [0.0, 0.0],
         };
-        self.encode_scene(
-            scene,
-            &instance_bindings,
-            frame,
-            &target,
-            MTLClearColor {
-                red: 0.,
-                green: 0.,
-                blue: 0.,
-                alpha,
-            },
-            layers,
-        )
+        // A backdrop blur reads the target, which a window's drawable doesn't allow
+        // when it is framebuffer-only: such a frame draws into a texture of its own,
+        // drawn onto the drawable at the end (Astryx patch R2).
+        let readable =
+            !texture.isFramebufferOnly() && texture.usage().contains(MTLTextureUsage::ShaderRead);
+        if scene.backdrop_blurs.is_empty() || readable {
+            return self.encode_scene(
+                scene,
+                &instance_bindings,
+                frame,
+                &target,
+                clear_color,
+                layers,
+            );
+        }
+        let width = viewport_size.width.0.max(1) as u32;
+        let height = viewport_size.height.0.max(1) as u32;
+        let frame_texture =
+            self.layer_pool
+                .acquire(&self.device, width, height, self.is_apple_gpu)?;
+        let result = self
+            .encode_scene(
+                scene,
+                &instance_bindings,
+                frame,
+                &PassTarget {
+                    texture: &frame_texture.texture,
+                    depth_texture: &frame_texture.depth_texture,
+                    size: viewport_size,
+                    origin: [0.0, 0.0],
+                },
+                clear_color,
+                layers,
+            )
+            .and_then(|()| {
+                let command_encoder = begin_scene_pass(
+                    frame.command_buffer,
+                    &target,
+                    Some(MTLClearColor {
+                        red: 0.,
+                        green: 0.,
+                        blue: 0.,
+                        alpha: 0.,
+                    }),
+                    0.0,
+                )?;
+                let whole = [0.0, 0.0, width as f32, height as f32];
+                let uniforms = LayerUniforms {
+                    region: whole,
+                    texture_size: [frame_texture.width as f32, frame_texture.height as f32],
+                    clip: whole,
+                    ..LayerUniforms::default()
+                };
+                self.draw_layer_texture(&uniforms, &frame_texture.texture, None, &command_encoder);
+                command_encoder.endEncoding();
+                Ok(())
+            });
+        self.layer_pool.release(frame_texture);
+        result
     }
 
     /// Draws each offscreen layer of `scene` (and the layers inside them)
@@ -792,15 +844,15 @@ impl MetalRenderer {
         let result = self
             .blur_pass(
                 command_buffer,
-                texture,
-                &scratch,
+                &texture.texture,
+                &scratch.texture,
                 &uniforms(texture, [1.0, 0.0]),
             )
             .and_then(|()| {
                 self.blur_pass(
                     command_buffer,
-                    &scratch,
-                    texture,
+                    &scratch.texture,
+                    &texture.texture,
                     &uniforms(&scratch, [0.0, 1.0]),
                 )
             });
@@ -808,12 +860,14 @@ impl MetalRenderer {
         result
     }
 
-    /// One direction of a layer's blur, from `source` into `destination`.
+    /// One direction of a layer's blur, from `source` into `destination`:
+    /// `uniforms.region` is read from the source and written at the
+    /// destination's top-left.
     fn blur_pass(
         &self,
         command_buffer: &ProtocolObject<dyn MTLCommandBuffer>,
-        source: &LayerTexture,
-        destination: &LayerTexture,
+        source: &ProtocolObject<dyn MTLTexture>,
+        destination: &ProtocolObject<dyn MTLTexture>,
         uniforms: &LayerUniforms,
     ) -> Result<()> {
         let render_pass_descriptor = MTLRenderPassDescriptor::new();
@@ -823,7 +877,7 @@ impl MetalRenderer {
                 .colorAttachments()
                 .objectAtIndexedSubscript(0)
         };
-        color_attachment.setTexture(Some(&destination.texture));
+        color_attachment.setTexture(Some(destination));
         color_attachment.setStoreAction(MTLStoreAction::Store);
         color_attachment.setLoadAction(MTLLoadAction::Clear);
         color_attachment.setClearColor(MTLClearColor {
@@ -853,10 +907,8 @@ impl MetalRenderer {
                 mem::size_of::<LayerUniforms>(),
                 LayerInputIndex::Uniforms as usize,
             );
-            command_encoder.setFragmentTexture_atIndex(
-                Some(&source.texture),
-                LayerInputIndex::Texture as usize,
-            );
+            command_encoder
+                .setFragmentTexture_atIndex(Some(source), LayerInputIndex::Texture as usize);
             command_encoder.drawPrimitives_vertexStart_vertexCount_instanceCount_baseInstance(
                 MTLPrimitiveType::TriangleStrip,
                 0,
@@ -869,6 +921,83 @@ impl MetalRenderer {
         Ok(())
     }
 
+    /// Blurs what `target` holds behind a backdrop blur (Astryx patch R2) into a
+    /// pooled texture: horizontally from the target's `region` into a scratch
+    /// texture, reading the region's edge pixels beyond it, so the edges don't
+    /// darken, then vertically into the result. Returns it with the uniforms
+    /// that draw it back over the blur's rounded rectangle.
+    fn blur_backdrop(
+        &mut self,
+        blur: &BackdropBlur,
+        region: [u32; 4],
+        target: &PassTarget<'_>,
+        command_buffer: &ProtocolObject<dyn MTLCommandBuffer>,
+    ) -> Result<(LayerTexture, LayerUniforms)> {
+        let [x, y, width, height] = region;
+        let scratch = self
+            .layer_pool
+            .acquire(&self.device, width, height, self.is_apple_gpu)?;
+        let blurred = match self
+            .layer_pool
+            .acquire(&self.device, width, height, self.is_apple_gpu)
+        {
+            Ok(blurred) => blurred,
+            Err(error) => {
+                self.layer_pool.release(scratch);
+                return Err(error);
+            }
+        };
+        let pass = |origin: [u32; 2], texture_size: [f32; 2], direction: [f32; 2]| LayerUniforms {
+            region: [
+                origin[0] as f32,
+                origin[1] as f32,
+                width as f32,
+                height as f32,
+            ],
+            texture_size,
+            blur_direction: direction,
+            blur_sigma: blur.sigma,
+            blur_clamp: 1.0,
+            ..LayerUniforms::default()
+        };
+        let target_size = [
+            target.texture.width() as f32,
+            target.texture.height() as f32,
+        ];
+        let scratch_size = [scratch.width as f32, scratch.height as f32];
+        let result = self
+            .blur_pass(
+                command_buffer,
+                target.texture,
+                &scratch.texture,
+                &pass([x, y], target_size, [1.0, 0.0]),
+            )
+            .and_then(|()| {
+                self.blur_pass(
+                    command_buffer,
+                    &scratch.texture,
+                    &blurred.texture,
+                    &pass([0, 0], scratch_size, [0.0, 1.0]),
+                )
+            });
+        self.layer_pool.release(scratch);
+        if let Err(error) = result {
+            self.layer_pool.release(blurred);
+            return Err(error);
+        }
+        let uniforms = LayerUniforms::for_backdrop(
+            blur,
+            [
+                x as f32 + target.origin[0],
+                y as f32 + target.origin[1],
+                width as f32,
+                height as f32,
+            ],
+            &blurred,
+        );
+        Ok((blurred, uniforms))
+    }
+
     /// Composites a rendered layer where `composite` places it.
     fn draw_layer_composite(
         &self,
@@ -879,28 +1008,40 @@ impl MetalRenderer {
     ) {
         let uniforms =
             LayerUniforms::for_composite(composite, layer, &rendered.color, rendered.mask.as_ref());
-        let mask = rendered
-            .mask
-            .as_ref()
-            .map_or(&self.layer_mask_placeholder, |mask| &mask.texture);
+        self.draw_layer_texture(
+            &uniforms,
+            &rendered.color.texture,
+            rendered.mask.as_ref().map(|mask| &*mask.texture),
+            command_encoder,
+        );
+    }
+
+    /// Draws a texture with the layer composite's pipeline: an offscreen layer,
+    /// a blurred backdrop or a frame drawn aside.
+    fn draw_layer_texture(
+        &self,
+        uniforms: &LayerUniforms,
+        texture: &ProtocolObject<dyn MTLTexture>,
+        mask: Option<&ProtocolObject<dyn MTLTexture>>,
+        command_encoder: &ProtocolObject<dyn MTLRenderCommandEncoder>,
+    ) {
+        let mask = mask.unwrap_or(&*self.layer_mask_placeholder);
         command_encoder.setRenderPipelineState(&self.layer_composite_pipeline_state);
         // SAFETY: Metal copies the uniforms, which match the shaders'
         // `LayerUniforms`, and retains the encoded textures.
         unsafe {
             command_encoder.setVertexBytes_length_atIndex(
-                ptr::NonNull::from(&uniforms).cast(),
-                mem::size_of_val(&uniforms),
+                ptr::NonNull::from(uniforms).cast(),
+                mem::size_of_val(uniforms),
                 LayerInputIndex::Uniforms as usize,
             );
             command_encoder.setFragmentBytes_length_atIndex(
-                ptr::NonNull::from(&uniforms).cast(),
-                mem::size_of_val(&uniforms),
+                ptr::NonNull::from(uniforms).cast(),
+                mem::size_of_val(uniforms),
                 LayerInputIndex::Uniforms as usize,
             );
-            command_encoder.setFragmentTexture_atIndex(
-                Some(&rendered.color.texture),
-                LayerInputIndex::Texture as usize,
-            );
+            command_encoder
+                .setFragmentTexture_atIndex(Some(texture), LayerInputIndex::Texture as usize);
             command_encoder
                 .setFragmentTexture_atIndex(Some(mask), LayerInputIndex::MaskTexture as usize);
             command_encoder.drawPrimitives_vertexStart_vertexCount_instanceCount_baseInstance(
@@ -1072,41 +1213,17 @@ impl MetalRenderer {
         layers: &[Option<RenderedLayer>],
     ) -> Result<()> {
         let viewport_size = target.size;
-        let command_encoder = new_command_encoder_for_texture(
-            frame.command_buffer,
-            target.texture,
-            target.depth_texture,
-            viewport_size,
-            clear_color,
-        )?;
         let depth_scale = quad_depth_scale(scene.quads.len());
-        // SAFETY: Metal copies the values, which match every shader's
-        // `GlobalInputIndex_ViewportSize`, `GlobalInputIndex_DepthScale` and
-        // `GlobalInputIndex_Origin` arguments.
-        unsafe {
-            command_encoder.setVertexBytes_length_atIndex(
-                ptr::NonNull::from(&viewport_size).cast(),
-                mem::size_of_val(&viewport_size),
-                GlobalInputIndex::ViewportSize as usize,
-            );
-            command_encoder.setVertexBytes_length_atIndex(
-                ptr::NonNull::from(&depth_scale).cast(),
-                mem::size_of_val(&depth_scale),
-                GlobalInputIndex::DepthScale as usize,
-            );
-            command_encoder.setVertexBytes_length_atIndex(
-                ptr::NonNull::from(&target.origin).cast(),
-                mem::size_of_val(&target.origin),
-                GlobalInputIndex::Origin as usize,
-            );
-            command_encoder.setFragmentBytes_length_atIndex(
-                ptr::NonNull::from(&target.origin).cast(),
-                mem::size_of_val(&target.origin),
-                GlobalInputIndex::Origin as usize,
-            );
-        }
+        let mut command_encoder =
+            begin_scene_pass(frame.command_buffer, target, Some(clear_color), depth_scale)?;
 
-        self.draw_opaque_quads(scene.quads.len(), instance_bindings, &command_encoder);
+        // A backdrop blur reads what is drawn before it, so in a pass with one,
+        // opaque rectangles are drawn in order rather than ahead of everything
+        // (Astryx patch R2).
+        let opaque_prepass = scene.backdrop_blurs.is_empty();
+        if opaque_prepass {
+            self.draw_opaque_quads(scene.quads.len(), instance_bindings, &command_encoder);
+        }
         command_encoder.setDepthStencilState(Some(&self.depth_test_state));
 
         let mut quad_cursor: u32 = 0;
@@ -1121,14 +1238,15 @@ impl MetalRenderer {
                     let depth = quad_depth(quad_cursor, depth_scale) as f64;
                     (depth, depth)
                 };
-            command_encoder.setViewport(MTLViewport {
+            let viewport = MTLViewport {
                 originX: 0.0,
                 originY: 0.0,
                 width: i32::from(viewport_size.width) as f64,
                 height: i32::from(viewport_size.height) as f64,
                 znear,
                 zfar,
-            });
+            };
+            command_encoder.setViewport(viewport);
 
             let batch = match batch {
                 SceneBatch::Primitives(batch) => batch,
@@ -1143,8 +1261,37 @@ impl MetalRenderer {
                     }
                     continue;
                 }
-                // Astryx patch R2: not drawn by this renderer yet.
-                SceneBatch::BackdropBlurs(_) => continue,
+                // Astryx patch R2: the pass ends so the blur can read what it
+                // drew, and the next one loads it.
+                SceneBatch::BackdropBlurs(range) => {
+                    for blur in &scene.backdrop_blurs[range] {
+                        let Some(region) = backdrop_region(blur, target) else {
+                            continue;
+                        };
+                        command_encoder.endEncoding();
+                        let (blurred, uniforms) =
+                            self.blur_backdrop(blur, region, target, frame.command_buffer)?;
+                        command_encoder =
+                            match begin_scene_pass(frame.command_buffer, target, None, depth_scale)
+                            {
+                                Ok(command_encoder) => command_encoder,
+                                Err(error) => {
+                                    self.layer_pool.release(blurred);
+                                    return Err(error);
+                                }
+                            };
+                        command_encoder.setDepthStencilState(Some(&self.depth_test_state));
+                        command_encoder.setViewport(viewport);
+                        self.draw_layer_texture(
+                            &uniforms,
+                            &blurred.texture,
+                            None,
+                            &command_encoder,
+                        );
+                        self.layer_pool.release(blurred);
+                    }
+                    continue;
+                }
             };
 
             match batch {
@@ -1153,7 +1300,7 @@ impl MetalRenderer {
                 }
                 PrimitiveBatch::Quads(range) => {
                     quad_cursor += range.len() as u32;
-                    self.draw_quads(range, instance_bindings, &command_encoder)
+                    self.draw_quads(range, opaque_prepass, instance_bindings, &command_encoder)
                 }
                 PrimitiveBatch::Paths(range) => {
                     let tiles_start = path_tile_cursor;
@@ -1389,15 +1536,19 @@ impl MetalRenderer {
         }
     }
 
+    /// Draws quads in order; opaque rectangles only when no opaque pass drew
+    /// them ahead (`opaque_prepass` false: a pass with a backdrop blur).
     fn draw_quads(
         &self,
         quads: Range<usize>,
+        opaque_prepass: bool,
         instance_bindings: &InstanceBindings,
         command_encoder: &ProtocolObject<dyn MTLRenderCommandEncoder>,
     ) {
         if quads.is_empty() {
             return;
         }
+        let opaque_prepass = opaque_prepass as u32;
 
         command_encoder.setRenderPipelineState(&self.quads_pipeline_state);
         // SAFETY: The scene's quad range matches the uploaded shader layouts and slots.
@@ -1412,6 +1563,11 @@ impl MetalRenderer {
                 Some(&instance_bindings.quads.buffer),
                 instance_bindings.quads.offset,
                 QuadInputIndex::Quads as usize,
+            );
+            command_encoder.setVertexBytes_length_atIndex(
+                ptr::NonNull::from(&opaque_prepass).cast(),
+                mem::size_of_val(&opaque_prepass),
+                QuadInputIndex::OpaquePrepass as usize,
             );
             command_encoder.drawPrimitives_vertexStart_vertexCount_instanceCount_baseInstance(
                 MTLPrimitiveType::TriangleStrip,
@@ -1663,12 +1819,85 @@ impl MetalRenderer {
     }
 }
 
+/// Starts a scene's render pass into `target`, clearing it to `clear_color`, or
+/// keeping what it holds when `None` (a pass after a backdrop blur, Astryx patch
+/// R2), and binds the values every pipeline reads.
+fn begin_scene_pass(
+    command_buffer: &ProtocolObject<dyn MTLCommandBuffer>,
+    target: &PassTarget<'_>,
+    clear_color: Option<MTLClearColor>,
+    depth_scale: f32,
+) -> Result<Retained<ProtocolObject<dyn MTLRenderCommandEncoder>>> {
+    let viewport_size = target.size;
+    let command_encoder = new_command_encoder_for_texture(
+        command_buffer,
+        target.texture,
+        target.depth_texture,
+        viewport_size,
+        clear_color,
+    )?;
+    // SAFETY: Metal copies the values, which match every shader's
+    // `GlobalInputIndex_ViewportSize`, `GlobalInputIndex_DepthScale` and
+    // `GlobalInputIndex_Origin` arguments.
+    unsafe {
+        command_encoder.setVertexBytes_length_atIndex(
+            ptr::NonNull::from(&viewport_size).cast(),
+            mem::size_of_val(&viewport_size),
+            GlobalInputIndex::ViewportSize as usize,
+        );
+        command_encoder.setVertexBytes_length_atIndex(
+            ptr::NonNull::from(&depth_scale).cast(),
+            mem::size_of_val(&depth_scale),
+            GlobalInputIndex::DepthScale as usize,
+        );
+        command_encoder.setVertexBytes_length_atIndex(
+            ptr::NonNull::from(&target.origin).cast(),
+            mem::size_of_val(&target.origin),
+            GlobalInputIndex::Origin as usize,
+        );
+        command_encoder.setFragmentBytes_length_atIndex(
+            ptr::NonNull::from(&target.origin).cast(),
+            mem::size_of_val(&target.origin),
+            GlobalInputIndex::Origin as usize,
+        );
+    }
+    Ok(command_encoder)
+}
+
+/// The region of `target` behind a backdrop blur, in the target's pixels: its
+/// bounds widened to whole pixels and clamped to the target, as origin and size.
+/// `None` when nothing of it would show (Astryx patch R2).
+fn backdrop_region(blur: &BackdropBlur, target: &PassTarget<'_>) -> Option<[u32; 4]> {
+    let bounds = blur.bounds;
+    let clip = blur.content_mask.bounds;
+    let visible = bounds.origin.x.0.max(clip.origin.x.0)
+        < (bounds.origin.x.0 + bounds.size.width.0).min(clip.origin.x.0 + clip.size.width.0)
+        && bounds.origin.y.0.max(clip.origin.y.0)
+            < (bounds.origin.y.0 + bounds.size.height.0).min(clip.origin.y.0 + clip.size.height.0);
+    if !visible || blur.sigma <= 0.0 || blur.opacity <= 0.0 {
+        return None;
+    }
+    let [origin_x, origin_y] = target.origin;
+    let x0 = (bounds.origin.x.0 - origin_x).floor().max(0.0);
+    let y0 = (bounds.origin.y.0 - origin_y).floor().max(0.0);
+    let x1 = (bounds.origin.x.0 + bounds.size.width.0 - origin_x)
+        .ceil()
+        .min(target.size.width.0 as f32);
+    let y1 = (bounds.origin.y.0 + bounds.size.height.0 - origin_y)
+        .ceil()
+        .min(target.size.height.0 as f32);
+    if x1 - x0 < 1.0 || y1 - y0 < 1.0 {
+        return None;
+    }
+    Some([x0 as u32, y0 as u32, (x1 - x0) as u32, (y1 - y0) as u32])
+}
+
 fn new_command_encoder_for_texture(
     command_buffer: &ProtocolObject<dyn MTLCommandBuffer>,
     texture: &ProtocolObject<dyn MTLTexture>,
     depth_texture: &ProtocolObject<dyn MTLTexture>,
     viewport_size: Size<DevicePixels>,
-    clear_color: MTLClearColor,
+    clear_color: Option<MTLClearColor>,
 ) -> Result<Retained<ProtocolObject<dyn MTLRenderCommandEncoder>>> {
     let render_pass_descriptor = MTLRenderPassDescriptor::new();
     // SAFETY: Index zero is within the render pass's color attachment array.
@@ -1679,8 +1908,13 @@ fn new_command_encoder_for_texture(
     };
     color_attachment.setTexture(Some(texture));
     color_attachment.setStoreAction(MTLStoreAction::Store);
-    color_attachment.setLoadAction(MTLLoadAction::Clear);
-    color_attachment.setClearColor(clear_color);
+    match clear_color {
+        Some(clear_color) => {
+            color_attachment.setLoadAction(MTLLoadAction::Clear);
+            color_attachment.setClearColor(clear_color);
+        }
+        None => color_attachment.setLoadAction(MTLLoadAction::Load),
+    }
 
     let depth_attachment = render_pass_descriptor.depthAttachment();
     depth_attachment.setTexture(Some(depth_texture));
@@ -1991,6 +2225,9 @@ enum ShadowInputIndex {
 enum QuadInputIndex {
     Quads = 3,
     QuadCount = 4,
+    /// Whether the opaque pass drew the opaque rectangles, so the quad pass
+    /// skips them; not in a pass with a backdrop blur (Astryx patch R2).
+    OpaquePrepass = 5,
 }
 
 #[repr(C)]
@@ -2205,9 +2442,17 @@ pub struct LayerUniforms {
     /// The blur's step, (1, 0) or (0, 1), and its standard deviation.
     pub blur_direction: [f32; 2],
     pub blur_sigma: f32,
-    pub _pad: f32,
+    /// 1 when the blur reads the region's edge pixels beyond it, as a backdrop
+    /// does (Astryx patch R2), rather than transparency.
+    pub blur_clamp: f32,
     /// The painted mask's texture size; it covers the same region.
     pub mask_texture_size: [f32; 2],
+    /// The rounded rectangle the composite is clipped to, in its content's
+    /// device pixels (origin, then size; a backdrop blur's element, Astryx
+    /// patch R2); none when its width is zero.
+    pub shape: [f32; 4],
+    /// The shape's corner radii, clockwise from the top left.
+    pub corner_radii: [f32; 4],
 }
 
 impl Default for LayerUniforms {
@@ -2226,10 +2471,22 @@ impl Default for LayerUniforms {
             mask_stops: [0.0; 16],
             blur_direction: [0.0; 2],
             blur_sigma: 0.0,
-            _pad: 0.0,
+            blur_clamp: 0.0,
             mask_texture_size: [1.0; 2],
+            shape: [0.0; 4],
+            corner_radii: [0.0; 4],
         }
     }
+}
+
+/// A gradient mask's stops as the shaders read them: `(parameter, alpha)` pairs.
+fn flat_mask_stops(stops: &[[f32; 2]; MAX_LAYER_MASK_STOPS]) -> [f32; 16] {
+    let mut flat = [0.0; 16];
+    for (index, stop) in stops.iter().enumerate() {
+        flat[index * 2] = stop[0];
+        flat[index * 2 + 1] = stop[1];
+    }
+    flat
 }
 
 impl LayerUniforms {
@@ -2241,11 +2498,7 @@ impl LayerUniforms {
     ) -> Self {
         let filter = &layer.filter;
         let [[a, b], [c, d]] = composite.transformation.rotation_scale;
-        let mut mask_stops = [0.0; 16];
-        for (index, stop) in filter.mask_stops.iter().enumerate() {
-            mask_stops[index * 2] = stop[0];
-            mask_stops[index * 2 + 1] = stop[1];
-        }
+        let mask_stops = flat_mask_stops(&filter.mask_stops);
         let clip = composite.content_mask.bounds;
         Self {
             region: [
@@ -2276,6 +2529,47 @@ impl LayerUniforms {
             mask_stops,
             mask_texture_size: mask
                 .map_or([1.0; 2], |mask| [mask.width as f32, mask.height as f32]),
+            ..Self::default()
+        }
+    }
+
+    /// Draws a blurred backdrop (Astryx patch R2) from `texture` over `region`
+    /// (in the content's device pixels), clipped to the blur's content mask and
+    /// rounded rectangle, faded by its opacity and its linear mask.
+    fn for_backdrop(blur: &BackdropBlur, region: [f32; 4], texture: &LayerTexture) -> Self {
+        let clip = blur.content_mask.bounds;
+        let bounds = blur.bounds;
+        let radii = blur.corner_radii;
+        Self {
+            region,
+            texture_size: [texture.width as f32, texture.height as f32],
+            opacity: blur.opacity,
+            mask_stop_count: blur.mask_stop_count,
+            clip: [
+                clip.origin.x.0,
+                clip.origin.y.0,
+                clip.size.width.0,
+                clip.size.height.0,
+            ],
+            mask_gradient: [
+                blur.mask_gradient[0],
+                blur.mask_gradient[1],
+                blur.mask_gradient[2],
+                0.0,
+            ],
+            mask_stops: flat_mask_stops(&blur.mask_stops),
+            shape: [
+                bounds.origin.x.0,
+                bounds.origin.y.0,
+                bounds.size.width.0,
+                bounds.size.height.0,
+            ],
+            corner_radii: [
+                radii.top_left.0,
+                radii.top_right.0,
+                radii.bottom_right.0,
+                radii.bottom_left.0,
+            ],
             ..Self::default()
         }
     }
@@ -2733,5 +3027,211 @@ mod layer_tests {
         }
         // The layer's texture and the blur's scratch one.
         assert_eq!(renderer.renderer.layer_pool.free.len(), 2);
+    }
+
+    // --- backdrop blurs (Astryx patch R2) --- //
+
+    const WIDE: i32 = 64;
+
+    fn wide_window() -> Bounds<ScaledPixels> {
+        bounds(0., 0., WIDE as f32, SIZE as f32)
+    }
+
+    fn render_wide(scene: &mut Scene) -> image::RgbaImage {
+        scene.finish();
+        let mut renderer = MetalHeadlessRenderer::new().expect("a Metal device");
+        renderer
+            .render_scene_to_image(scene, size(DevicePixels(WIDE), DevicePixels(SIZE)))
+            .expect("the scene renders")
+    }
+
+    fn backdrop_blur(
+        x: f32,
+        y: f32,
+        width: f32,
+        height: f32,
+        radius: f32,
+        sigma: f32,
+    ) -> gpui::BackdropBlur {
+        gpui::BackdropBlur {
+            order: 0,
+            bounds: bounds(x, y, width, height),
+            content_mask: ContentMask {
+                bounds: wide_window(),
+            },
+            corner_radii: Corners::all(ScaledPixels(radius)),
+            sigma,
+            opacity: 1.0,
+            mask_gradient: [0.0; 3],
+            mask_stops: [[0.0; 2]; gpui::MAX_LAYER_MASK_STOPS],
+            mask_stop_count: 0,
+        }
+    }
+
+    /// White, with black one-pixel stripes every other column.
+    fn insert_stripes(scene: &mut Scene) {
+        scene.insert_primitive(quad(0., 0., WIDE as f32, SIZE as f32, gpui::white()));
+        for i in 0..WIDE / 2 {
+            scene.insert_primitive(quad(i as f32 * 2., 0., 1., SIZE as f32, gpui::black()));
+        }
+    }
+
+    /// A rounded panel blurring the stripes, with an opaque red square in front of it.
+    fn frosted_scene() -> Scene {
+        let mut scene = Scene::default();
+        insert_stripes(&mut scene);
+        scene.insert_primitive(backdrop_blur(8., 4., 40., 20., 8., 4.));
+        scene.insert_primitive(quad(25., 11., 6., 6., gpui::red()));
+        scene
+    }
+
+    #[test]
+    fn a_backdrop_blur_blurs_what_is_behind_it() {
+        let image = render_wide(&mut frosted_scene());
+        let gray = |x: u32, y: u32| image.get_pixel(x, y).0[0] as i32;
+        // Inside: the stripes average out.
+        for x in (12..22).chain(34..44) {
+            assert!(
+                (gray(x, 14) - 128).abs() < 40,
+                "inside at {x}: {}",
+                gray(x, 14)
+            );
+        }
+        // Outside: the stripes stay sharp.
+        assert!(gray(56, 14) < 20 || gray(56, 14) > 235);
+        assert!(gray(57, 14) < 20 || gray(57, 14) > 235);
+        assert_ne!(gray(56, 14) > 128, gray(57, 14) > 128);
+        // The square is in front, and none of its red is in the blur around it:
+        // the opaque pass didn't draw it ahead.
+        assert_pixel(&image, 28, 14, [255, 0, 0, 255]);
+        for (x, y) in [(22, 14), (35, 14), (28, 9), (28, 20)] {
+            let [r, g, b, _] = image.get_pixel(x, y).0;
+            assert!(
+                (r as i32 - g as i32).abs() < 12 && (r as i32 - b as i32).abs() < 12,
+                "red in the blur at {x},{y}: {r},{g},{b}"
+            );
+        }
+        // The panel's rounded corner leaves the stripes sharp there too.
+        assert!(
+            gray(8, 4) < 20 || gray(8, 4) > 235,
+            "corner: {}",
+            gray(8, 4)
+        );
+        // The blur reads the edge's pixels beyond it, so its edges don't darken.
+        assert!((gray(20, 5) - 128).abs() < 40, "top edge: {}", gray(20, 5));
+    }
+
+    #[test]
+    fn a_backdrop_blur_fades_with_its_mask() {
+        let mut scene = Scene::default();
+        insert_stripes(&mut scene);
+        // Alpha from 0 at the top to 1 at the bottom.
+        let mut blur = backdrop_blur(8., 0., 48., 32., 0., 4.);
+        blur.mask_gradient = [0., 1. / 32., 0.];
+        blur.mask_stops[0] = [0., 0.];
+        blur.mask_stops[1] = [1., 1.];
+        blur.mask_stop_count = 2;
+        scene.insert_primitive(blur);
+        let image = render_wide(&mut scene);
+        // Contrast between neighboring columns: the stripes' at the top, little at the bottom.
+        let contrast = |y: u32| {
+            (24..40)
+                .map(|x| {
+                    (image.get_pixel(x, y).0[0] as i32 - image.get_pixel(x + 1, y).0[0] as i32)
+                        .abs()
+                })
+                .sum::<i32>()
+                / 16
+        };
+        let (top, bottom) = (contrast(1), contrast(30));
+        assert!(top > 180, "top contrast {top}");
+        assert!(bottom < 80, "bottom contrast {bottom}");
+    }
+
+    #[test]
+    fn a_backdrop_blur_in_a_layer_reads_the_layers_texture() {
+        let mut scene = Scene::default();
+        scene.insert_primitive(quad(0., 0., WIDE as f32, SIZE as f32, gpui::white()));
+        let window = wide_window();
+        scene.push_offscreen(LayerParams::new(ContentMask { bounds: window }, window));
+        // Black on the left, white on the right, the edge at x = 32; the layer's
+        // texture starts left of and above the window's corner.
+        scene.insert_primitive(quad(16., 4., 16., 24., gpui::black()));
+        scene.insert_primitive(quad(32., 4., 16., 24., gpui::white()));
+        scene.insert_primitive(backdrop_blur(24., 8., 16., 16., 0., 2.));
+        scene.pop_offscreen();
+        let image = render_wide(&mut scene);
+        let gray = |x: u32| image.get_pixel(x, 16).0[0] as i32;
+        assert!(gray(25) < 40, "left: {}", gray(25));
+        assert!(gray(38) > 215, "right: {}", gray(38));
+        assert!((64..192).contains(&gray(32)), "edge: {}", gray(32));
+        // Outside the blur, the layer's content is sharp.
+        assert_pixel(&image, 20, 16, [0, 0, 0, 255]);
+        assert_pixel(&image, 44, 16, [255, 255, 255, 255]);
+    }
+
+    /// A target the blur can't read, as a window's framebuffer-only drawable: the
+    /// frame is drawn into a texture of its own, then onto it, and looks the same.
+    #[test]
+    fn a_frame_with_a_blur_draws_alike_into_a_target_it_cannot_read() {
+        let mut scene = frosted_scene();
+        scene.finish();
+        let viewport = size(DevicePixels(WIDE), DevicePixels(SIZE));
+        let mut renderer =
+            MetalRenderer::new_headless(Arc::new(Mutex::new(InstanceBufferPool::default())))
+                .expect("a Metal device");
+        let readable = renderer
+            .render_scene_to_image(&scene, viewport)
+            .expect("the scene renders");
+
+        let descriptor = MTLTextureDescriptor::new();
+        // SAFETY: The size is positive and within every device's limits.
+        unsafe {
+            descriptor.setWidth(WIDE as usize);
+            descriptor.setHeight(SIZE as usize);
+        }
+        descriptor.setPixelFormat(MTLPixelFormat::BGRA8Unorm);
+        descriptor.setUsage(MTLTextureUsage::RenderTarget);
+        let uses_shared_storage = cfg!(target_os = "ios") || renderer.is_apple_gpu;
+        descriptor.setStorageMode(if uses_shared_storage {
+            MTLStorageMode::Shared
+        } else {
+            MTLStorageMode::Managed
+        });
+        let target = renderer
+            .device
+            .newTextureWithDescriptor(&descriptor)
+            .expect("a render target");
+        let command_buffer = objc2::rc::autoreleasepool(|_| {
+            renderer
+                .render_frame(&scene, &target, viewport)
+                .expect("the scene renders")
+        });
+        if !uses_shared_storage {
+            let blit = command_buffer.blitCommandEncoder().expect("a blit encoder");
+            blit.synchronizeResource(ProtocolObject::from_ref(&*target));
+            blit.endEncoding();
+        }
+        command_buffer.commit();
+        command_buffer.waitUntilCompleted();
+        assert_eq!(
+            command_buffer.status(),
+            objc2_metal::MTLCommandBufferStatus::Completed
+        );
+        let image = read_texture_to_image(&target).expect("the pixels");
+        for (x, y, pixel) in image.enumerate_pixels() {
+            let expected = readable.get_pixel(x, y).0;
+            assert!(
+                pixel
+                    .0
+                    .iter()
+                    .zip(expected)
+                    .all(|(a, b)| a.abs_diff(b) <= 1),
+                "pixel ({x}, {y}) was {:?}, expected {expected:?}",
+                pixel.0
+            );
+        }
+        // The frame's own texture went back to the pool, with the blur's two.
+        assert_eq!(renderer.layer_pool.free.len(), 3);
     }
 }

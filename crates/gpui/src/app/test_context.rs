@@ -712,7 +712,11 @@ impl TestAppContext {
 
     /// Simulates the platform reporting new insets for a window: the regions obscured by
     /// system UI and the keyboard (Astryx patch R24).
-    pub fn simulate_window_insets_change(&self, window: AnyWindowHandle, insets: crate::WindowInsets) {
+    pub fn simulate_window_insets_change(
+        &self,
+        window: AnyWindowHandle,
+        insets: crate::WindowInsets,
+    ) {
         self.test_window(window).simulate_insets_change(insets);
     }
 
