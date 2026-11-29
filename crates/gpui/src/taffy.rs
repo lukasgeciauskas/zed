@@ -991,9 +991,14 @@ impl LayoutStyle {
     /// Taffy's `direction` (Astryx patch R27): right to left, a block's or a flex
     /// column's inline axis starts on the right, so a child narrower than the box sits at
     /// its right edge, as in a browser. Rows and grids stay left to right: Rustryx mirrors
-    /// them itself (`flex_row_reverse`, its grid placement).
+    /// them itself (`flex_row_reverse`, its grid placement). So does a box that scrolls
+    /// sideways: a browser lets it scroll to content overflowing on the left, but GPUI
+    /// scrolls only towards content past the right edge.
     fn direction(&self) -> taffy::style::Direction {
         use crate::{Display, FlexDirection};
+        if self.overflow.x == crate::Overflow::Scroll {
+            return taffy::style::Direction::Ltr;
+        }
         let inline_axis_follows = match self.display {
             Display::Block | Display::InlineBlock => true,
             Display::Flex | Display::InlineFlex => matches!(

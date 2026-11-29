@@ -2,8 +2,9 @@
 //! patch R27).
 
 use crate::{
-    AnyElement, Context, Div, Hsla, IntoElement, ParentElement, Render, Styled, TestAppContext,
-    TextDirection, VisualTestContext, Window, div, hsla, px, util::FluentBuilder as _,
+    AnyElement, Context, Div, Hsla, InteractiveElement as _, IntoElement, ParentElement, Render,
+    StatefulInteractiveElement as _, Styled, TestAppContext, TextDirection, VisualTestContext,
+    Window, div, hsla, px, util::FluentBuilder as _,
 };
 
 /// The probe's color: the one quad each test looks for.
@@ -226,4 +227,56 @@ fn right_to_left_truncation_keeps_the_end_of_left_to_right_text(cx: &mut TestApp
             assert!(shown.ends_with("of text"), "{shown}");
         }
     }
+}
+
+#[crate::test]
+fn a_box_that_scrolls_sideways_keeps_its_content_at_the_left(cx: &mut TestAppContext) {
+    let build = || {
+        div()
+            .w(px(200.))
+            .text_direction(TextDirection::Rtl)
+            .child(
+                div()
+                    .id("scroller")
+                    .w(px(100.))
+                    .overflow_x_scroll()
+                    .child(div().w(px(300.)).h(px(10.)).bg(probe())),
+            )
+            .into_any_element()
+    };
+    // The scroller sits at the right of its block; its wide content starts at its left.
+    assert_eq!(probe_x(cx, build), (100., 300.));
+}
+
+#[crate::test]
+fn a_clamped_paragraph_keeps_its_first_lines_right_to_left(cx: &mut TestAppContext) {
+    use crate::{StyledText, TextLayout};
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    struct Clamped {
+        layout: Rc<RefCell<Option<TextLayout>>>,
+    }
+    impl Render for Clamped {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            let text = StyledText::new(
+                "A longer paragraph that is clamped to two lines. Everything after the second \
+                 line is cut, and an ellipsis shows that more text follows",
+            );
+            *self.layout.borrow_mut() = Some(text.layout().clone());
+            div()
+                .w(px(120.))
+                .text_direction(TextDirection::Rtl)
+                .child(div().line_clamp(2).text_ellipsis().child(text))
+        }
+    }
+    let layout = Rc::new(RefCell::new(None));
+    let (_, vcx): (_, &mut VisualTestContext) = cx.add_window_view({
+        let layout = layout.clone();
+        move |_, _| Clamped { layout }
+    });
+    vcx.run_until_parked();
+    let shown = layout.borrow().as_ref().unwrap().text();
+    assert!(shown.starts_with("A longer"), "{shown}");
+    assert!(shown.ends_with('…'), "{shown}");
 }
