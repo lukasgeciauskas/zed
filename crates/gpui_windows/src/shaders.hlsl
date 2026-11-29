@@ -1421,6 +1421,9 @@ cbuffer LayerParams: register(b2) {
     // The composite's corner radii, clockwise from the top left; zero for none (a
     // backdrop blur's, Astryx patch R2).
     float4 layer_corner_radii;
+    // The rectangle the radii round, in the target's device pixels: the element's own
+    // bounds, which the region may cut.
+    float4 layer_rounded_bounds;
 };
 
 Texture2D<float4> t_layer: register(t0);
@@ -1479,8 +1482,8 @@ LayerCompositeFragmentInput layer_composite_vertex(uint vertex_id: SV_VertexID) 
 // Coverage of the region's rounded rectangle at a position in its content's pixels
 // (Astryx patch R2).
 float layer_rounded_alpha(float2 position) {
-    float2 half_size = layer_region.zw * 0.5;
-    float2 q = position - (layer_region.xy + half_size);
+    float2 half_size = layer_rounded_bounds.zw * 0.5;
+    float2 q = position - (layer_rounded_bounds.xy + half_size);
     float radius = q.x < 0.0
         ? (q.y < 0.0 ? layer_corner_radii.x : layer_corner_radii.w)
         : (q.y < 0.0 ? layer_corner_radii.y : layer_corner_radii.z);

@@ -694,7 +694,8 @@ impl From<LayerComposite> for Primitive {
 /// A blurred copy of what is already drawn behind an element, clipped to the element's
 /// rounded rectangle: CSS `backdrop-filter: blur()` (Astryx patch R2). Renderers copy the
 /// region behind `bounds` from the target they are drawing into, blur it (reading only
-/// inside `bounds`, mirrored at its edges, as Chromium does) and draw it back.
+/// inside `bounds`, its edge pixels repeated beyond it, where Chromium mirrors them) and
+/// draw it back.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct BackdropBlur {
     #[expect(missing_docs)]

@@ -3001,6 +3001,9 @@ impl Interactivity {
                 self.paint_hover_group_handler(window, cx);
 
                 if style.visibility == Visibility::Hidden {
+                    // A hidden image or SVG records nothing (Astryx patch R26).
+                    #[cfg(any(test, feature = "test-support"))]
+                    window.name_next_painted_element(None);
                     return ((), element_state);
                 }
 
@@ -3016,6 +3019,8 @@ impl Interactivity {
                 } else {
                     style.element_transform(bounds, window.rem_size())
                 };
+                #[cfg(any(test, feature = "test-support"))]
+                let own_backdrop_blur = style.backdrop_blur;
                 // Astryx patch R2: an element with a layer of its own (a mask, an opacity, a
                 // filter) blurs what is behind the layer, masked and faded as the layer is.
                 let mut style = style;
@@ -3134,7 +3139,49 @@ impl Interactivity {
                                                 }
                                             }
 
+                                            // Astryx patch R26: what headless tools read.
+                                            #[cfg(any(test, feature = "test-support"))]
+                                            let recording = window.records_painted_elements();
+                                            #[cfg(any(test, feature = "test-support"))]
+                                            if recording {
+                                                let mut element =
+                                                    window.painted_element("div", bounds);
+                                                window.painted_style(&mut element, &style);
+                                                element.backdrop_blur = own_backdrop_blur;
+                                                element.role = self
+                                                    .override_role
+                                                    .filter(|role| {
+                                                        *role != accesskit::Role::GenericContainer
+                                                    })
+                                                    .map(|role| format!("{role:?}").into());
+                                                element.label = self.aria.label.clone();
+                                                #[cfg(debug_assertions)]
+                                                {
+                                                    element.selector = self
+                                                        .debug_selector
+                                                        .clone()
+                                                        .map(Into::into);
+                                                }
+                                                element.hovered = self.hovered.unwrap_or(false);
+                                                element.active = element_state
+                                                    .as_ref()
+                                                    .and_then(|state| state.clicked_state.as_ref())
+                                                    .is_some_and(|clicked| {
+                                                        clicked.borrow().element
+                                                    });
+                                                element.focused = self
+                                                    .tracked_focus_handle
+                                                    .as_ref()
+                                                    .is_some_and(|handle| {
+                                                        handle.is_focused(window)
+                                                    });
+                                                window.record_painted_element(element, true);
+                                            }
                                             f(&style, window, cx);
+                                            #[cfg(any(test, feature = "test-support"))]
+                                            if recording {
+                                                window.leave_painted_element();
+                                            }
                                             self.paint_scrollbars(
                                                 bounds, hitbox, &style, window, cx,
                                             );

@@ -3,9 +3,9 @@ use anyhow::{Context as _, Result};
 use bytemuck::{Pod, Zeroable};
 use collections::FxHashMap;
 use gpui::{
-    AtlasTextureId, Bounds, DevicePixels, GpuSpecs, LayerComposite, OffscreenLayer, PaintedPath,
-    PrimitiveBatch, ScaledPixels, Scene, SceneBatch, Size, get_gamma_correction_ratios, quad_depth,
-    quad_depth_scale,
+    AtlasTextureId, BackdropBlur, Bounds, DevicePixels, GpuSpecs, LayerComposite,
+    MAX_LAYER_MASK_STOPS, OffscreenLayer, PaintedPath, PrimitiveBatch, ScaledPixels, Scene,
+    SceneBatch, Size, get_gamma_correction_ratios, quad_depth, quad_depth_scale,
 };
 use log::warn;
 #[cfg(not(target_family = "wasm"))]
@@ -68,7 +68,9 @@ struct GlobalParams {
     depth_scale: f32,
     quad_count: u32,
     premultiplied_alpha: u32,
-    pad: u32,
+    /// Whether the opaque pass drew the opaque rectangles, so the quad pass skips
+    /// them; not in a pass with a backdrop blur (Astryx patch R2).
+    opaque_prepass: u32,
     /// Where the target's top-left pixel is in the window's device pixels.
     origin: [f32; 2],
     pad2: [u32; 2],
@@ -1529,9 +1531,78 @@ impl WgpuRendererCore {
             depth_view: &depth_view,
             size,
             origin: [0.0, 0.0],
+            sampled_size: None,
         };
-        let result = self.record_frame(scene, &target, clear_color, &layers);
+        let result = if scene.backdrop_blurs.is_empty() {
+            self.record_frame(scene, &target, clear_color, &layers)
+        } else {
+            self.record_frame_aside(scene, &target, clear_color, &layers)
+        };
         self.release_layers(layers);
+        result
+    }
+
+    /// Draws a frame with backdrop blurs (Astryx patch R2). They read the target,
+    /// which a surface's texture can't be (it is only a render attachment, and
+    /// WebGL2 can't read the canvas at all), so the frame is drawn into a texture
+    /// of its own, then drawn onto `target`.
+    fn record_frame_aside(
+        &mut self,
+        scene: &Scene,
+        target: &PassTarget<'_>,
+        clear_color: wgpu::Color,
+        layers: &[Option<RenderedLayer>],
+    ) -> Result<wgpu::SubmissionIndex> {
+        let width = target.size.width.0 as u32;
+        let height = target.size.height.0 as u32;
+        let frame_texture = self.layer_pool.acquire(
+            &self.resources.device,
+            self.layer_format,
+            width,
+            height,
+            self.max_texture_size,
+        );
+        let aside = PassTarget {
+            view: &frame_texture.view,
+            depth_view: &frame_texture.depth_view,
+            size: target.size,
+            origin: [0.0, 0.0],
+            sampled_size: Some([frame_texture.width as f32, frame_texture.height as f32]),
+        };
+        let result = self
+            .record_frame(scene, &aside, clear_color, layers)
+            .map(|_| {
+                let whole = [0.0, 0.0, width as f32, height as f32];
+                let params = LayerParams {
+                    region: whole,
+                    texture_size: [frame_texture.width as f32, frame_texture.height as f32],
+                    clip: whole,
+                    ..LayerParams::default()
+                };
+                let bind_group = self.layer_bind_group(&params, &frame_texture.view, None);
+                let resources = self.resources();
+                let mut encoder =
+                    resources
+                        .device
+                        .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                            label: Some("frame_aside_encoder"),
+                        });
+                {
+                    let mut pass = begin_scene_pass(
+                        &mut encoder,
+                        target,
+                        wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                        &resources.globals_bind_group,
+                    );
+                    // In front of the cleared depth, which the composite tests against.
+                    pass.set_viewport(0.0, 0.0, width as f32, height as f32, 1.0, 1.0);
+                    pass.set_pipeline(&resources.pipelines.layer_composite);
+                    pass.set_bind_group(1, &bind_group, &[]);
+                    pass.draw(0..4, 0..1);
+                }
+                resources.queue.submit(std::iter::once(encoder.finish()))
+            });
+        self.layer_pool.release(frame_texture);
         result
     }
 
@@ -1611,6 +1682,7 @@ impl WgpuRendererCore {
                 layer.region.origin.x.0 as f32,
                 layer.region.origin.y.0 as f32,
             ],
+            sampled_size: Some([texture.width as f32, texture.height as f32]),
         };
         let result = self.record_frame(scene, &target, wgpu::Color::TRANSPARENT, &children);
         self.release_layers(children);
@@ -1656,7 +1728,29 @@ impl WgpuRendererCore {
                 .create_command_encoder(&wgpu::CommandEncoderDescriptor {
                     label: Some("layer_blur_encoder"),
                 });
-        for (destination, bind_group) in [(&scratch, &horizontal), (texture, &vertical)] {
+        self.encode_blur_passes(
+            &mut encoder,
+            [(&scratch, &horizontal), (texture, &vertical)],
+            width,
+            height,
+        );
+        self.resources
+            .queue
+            .submit(std::iter::once(encoder.finish()));
+        self.layer_pool.release(scratch);
+        Ok(())
+    }
+
+    /// Encodes a blur's two passes, each drawing its bind group's source into a
+    /// destination's top-left `width` by `height` pixels.
+    fn encode_blur_passes(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        passes: [(&LayerTexture, &wgpu::BindGroup); 2],
+        width: u32,
+        height: u32,
+    ) {
+        for (destination, bind_group) in passes {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("layer_blur_pass"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
@@ -1676,11 +1770,74 @@ impl WgpuRendererCore {
             pass.set_bind_group(1, bind_group, &[]);
             pass.draw(0..4, 0..1);
         }
-        self.resources
-            .queue
-            .submit(std::iter::once(encoder.finish()));
+    }
+
+    /// Blurs what `target` holds behind a backdrop blur (Astryx patch R2) into a
+    /// pooled texture, encoded into `encoder` after what is drawn so far:
+    /// horizontally from the target's `region` into a scratch texture, reading the
+    /// region's edge pixels beyond it, so the edges don't darken, then vertically
+    /// into the result. Returns it with the bind group that draws it back over the
+    /// blur's rounded rectangle.
+    fn encode_backdrop_blur(
+        &mut self,
+        encoder: &mut wgpu::CommandEncoder,
+        blur: &BackdropBlur,
+        region: [u32; 4],
+        target: &PassTarget<'_>,
+        target_size: [f32; 2],
+    ) -> (LayerTexture, wgpu::BindGroup) {
+        let [x, y, width, height] = region;
+        let device = &self.resources.device;
+        let (format, max_size) = (self.layer_format, self.max_texture_size);
+        let scratch = self
+            .layer_pool
+            .acquire(device, format, width, height, max_size);
+        let blurred = self
+            .layer_pool
+            .acquire(device, format, width, height, max_size);
+        let pass = |origin: [u32; 2], texture_size: [f32; 2], direction: [f32; 2]| LayerParams {
+            region: [
+                origin[0] as f32,
+                origin[1] as f32,
+                width as f32,
+                height as f32,
+            ],
+            texture_size,
+            blur_direction: direction,
+            blur_sigma: blur.sigma,
+            blur_clamp: 1.0,
+            ..LayerParams::default()
+        };
+        let horizontal =
+            self.layer_bind_group(&pass([x, y], target_size, [1.0, 0.0]), target.view, None);
+        let vertical = self.layer_bind_group(
+            &pass(
+                [0, 0],
+                [scratch.width as f32, scratch.height as f32],
+                [0.0, 1.0],
+            ),
+            &scratch.view,
+            None,
+        );
+        self.encode_blur_passes(
+            encoder,
+            [(&scratch, &horizontal), (&blurred, &vertical)],
+            width,
+            height,
+        );
+        let params = LayerParams::for_backdrop(
+            blur,
+            [
+                x as f32 + target.origin[0],
+                y as f32 + target.origin[1],
+                width as f32,
+                height as f32,
+            ],
+            &blurred,
+        );
+        let bind_group = self.layer_bind_group(&params, &blurred.view, None);
         self.layer_pool.release(scratch);
-        Ok(())
+        (blurred, bind_group)
     }
 
     /// A bind group for one layer draw: its parameters, its texture and its
@@ -1747,7 +1904,6 @@ impl WgpuRendererCore {
         clear_color: wgpu::Color,
         layers: &[Option<RenderedLayer>],
     ) -> Result<wgpu::SubmissionIndex> {
-        let frame_view = target.view;
         let size = target.size;
         let mut instance_offset = 0;
         let instance_bindings = self
@@ -1765,6 +1921,10 @@ impl WgpuRendererCore {
                 )
             })?;
         let depth_scale = quad_depth_scale(scene.quads.len());
+        // A backdrop blur reads what is drawn before it, so in a pass with one,
+        // opaque rectangles are drawn in order rather than ahead of everything
+        // (Astryx patch R2).
+        let opaque_prepass = scene.backdrop_blurs.is_empty();
         let globals = GlobalParams {
             viewport_size: [size.width.0 as f32, size.height.0 as f32],
             path_paint_base: instance_bindings.path_tiles.paint_base,
@@ -1772,7 +1932,7 @@ impl WgpuRendererCore {
             depth_scale,
             quad_count: scene.quads.len() as u32,
             premultiplied_alpha: self.resources().pipelines.premultiplied_alpha as u32,
-            pad: 0,
+            opaque_prepass: opaque_prepass as u32,
             origin: target.origin,
             pad2: [0; 2],
         };
@@ -1781,7 +1941,6 @@ impl WgpuRendererCore {
             0,
             bytemuck::bytes_of(&globals),
         );
-        let depth_view = target.depth_view;
         // Each composite's parameters and textures, made before the pass.
         let composite_bind_groups = scene
             .layer_composites
@@ -1819,44 +1978,21 @@ impl WgpuRendererCore {
                 });
 
         {
-            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("main_pass"),
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: frame_view,
-                    resolve_target: None,
-                    ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(clear_color),
-                        store: wgpu::StoreOp::Store,
-                    },
-                    depth_slice: None,
-                })],
-                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
-                    view: depth_view,
-                    depth_ops: Some(wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(0.0),
-                        store: wgpu::StoreOp::Discard,
-                    }),
-                    stencil_ops: None,
-                }),
-                ..Default::default()
-            });
-            pass.set_bind_group(0, &self.resources().globals_bind_group, &[]);
-            // A layer's texture can be larger than the region it covers.
-            pass.set_viewport(
-                0.0,
-                0.0,
-                size.width.0 as f32,
-                size.height.0 as f32,
-                0.0,
-                1.0,
+            let mut pass = begin_scene_pass(
+                &mut encoder,
+                target,
+                wgpu::LoadOp::Clear(clear_color),
+                &self.resources().globals_bind_group,
             );
 
-            self.draw_instances(
-                &instance_bindings.quads,
-                &self.resources().pipelines.opaque_quads,
-                instance_range(0..scene.quads.len()),
-                &mut pass,
-            );
+            if opaque_prepass {
+                self.draw_instances(
+                    &instance_bindings.quads,
+                    &self.resources().pipelines.opaque_quads,
+                    instance_range(0..scene.quads.len()),
+                    &mut pass,
+                );
+            }
 
             let viewport_width = size.width.0 as f32;
             let viewport_height = size.height.0 as f32;
@@ -1891,8 +2027,45 @@ impl WgpuRendererCore {
                         }
                         continue;
                     }
-                    // Astryx patch R2: not drawn by this renderer yet.
-                    SceneBatch::BackdropBlurs(_) => continue,
+                    // Astryx patch R2: the pass ends so the blur can read what it
+                    // drew, and the next one loads it. Frames with blurs are drawn
+                    // into a texture that can be read (`record_frame_aside`).
+                    SceneBatch::BackdropBlurs(range) => {
+                        for blur in &scene.backdrop_blurs[range] {
+                            let (Some(target_size), Some(region)) =
+                                (target.sampled_size, backdrop_region(blur, target))
+                            else {
+                                continue;
+                            };
+                            drop(pass);
+                            let (blurred, bind_group) = self.encode_backdrop_blur(
+                                &mut encoder,
+                                blur,
+                                region,
+                                target,
+                                target_size,
+                            );
+                            pass = begin_scene_pass(
+                                &mut encoder,
+                                target,
+                                wgpu::LoadOp::Load,
+                                &self.resources().globals_bind_group,
+                            );
+                            pass.set_viewport(
+                                0.0,
+                                0.0,
+                                viewport_width,
+                                viewport_height,
+                                minimum_depth,
+                                maximum_depth,
+                            );
+                            pass.set_pipeline(&self.resources().pipelines.layer_composite);
+                            pass.set_bind_group(1, &bind_group, &[]);
+                            pass.draw(0..4, 0..1);
+                            self.layer_pool.release(blurred);
+                        }
+                        continue;
+                    }
                 };
 
                 match batch {
@@ -2953,6 +3126,80 @@ struct PassTarget<'a> {
     size: Size<DevicePixels>,
     /// Where the target's top-left pixel is in the window's device pixels.
     origin: [f32; 2],
+    /// The size of the whole texture when `view` can also be sampled, as a
+    /// backdrop blur reads it (Astryx patch R2): a layer's or a frame drawn aside.
+    sampled_size: Option<[f32; 2]>,
+}
+
+/// Starts a scene's render pass into `target`, clearing it or loading what it
+/// holds (a pass after a backdrop blur, Astryx patch R2), with a fresh depth
+/// buffer and the globals bound.
+fn begin_scene_pass<'e>(
+    encoder: &'e mut wgpu::CommandEncoder,
+    target: &PassTarget<'_>,
+    load: wgpu::LoadOp<wgpu::Color>,
+    globals: &wgpu::BindGroup,
+) -> wgpu::RenderPass<'e> {
+    let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+        label: Some("main_pass"),
+        color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+            view: target.view,
+            resolve_target: None,
+            ops: wgpu::Operations {
+                load,
+                store: wgpu::StoreOp::Store,
+            },
+            depth_slice: None,
+        })],
+        depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+            view: target.depth_view,
+            depth_ops: Some(wgpu::Operations {
+                load: wgpu::LoadOp::Clear(0.0),
+                store: wgpu::StoreOp::Discard,
+            }),
+            stencil_ops: None,
+        }),
+        ..Default::default()
+    });
+    pass.set_bind_group(0, globals, &[]);
+    // A layer's texture can be larger than the region it covers.
+    pass.set_viewport(
+        0.0,
+        0.0,
+        target.size.width.0 as f32,
+        target.size.height.0 as f32,
+        0.0,
+        1.0,
+    );
+    pass
+}
+
+/// The region of `target` behind a backdrop blur, in the target's pixels: its
+/// bounds widened to whole pixels and clamped to the target, as origin and size.
+/// `None` when nothing of it would show (Astryx patch R2).
+fn backdrop_region(blur: &BackdropBlur, target: &PassTarget<'_>) -> Option<[u32; 4]> {
+    let bounds = blur.bounds;
+    let clip = blur.content_mask.bounds;
+    let visible = bounds.origin.x.0.max(clip.origin.x.0)
+        < (bounds.origin.x.0 + bounds.size.width.0).min(clip.origin.x.0 + clip.size.width.0)
+        && bounds.origin.y.0.max(clip.origin.y.0)
+            < (bounds.origin.y.0 + bounds.size.height.0).min(clip.origin.y.0 + clip.size.height.0);
+    if !visible || blur.sigma <= 0.0 || blur.opacity <= 0.0 {
+        return None;
+    }
+    let [origin_x, origin_y] = target.origin;
+    let x0 = (bounds.origin.x.0 - origin_x).floor().max(0.0);
+    let y0 = (bounds.origin.y.0 - origin_y).floor().max(0.0);
+    let x1 = (bounds.origin.x.0 + bounds.size.width.0 - origin_x)
+        .ceil()
+        .min(target.size.width.0 as f32);
+    let y1 = (bounds.origin.y.0 + bounds.size.height.0 - origin_y)
+        .ceil()
+        .min(target.size.height.0 as f32);
+    if x1 - x0 < 1.0 || y1 - y0 < 1.0 {
+        return None;
+    }
+    Some([x0 as u32, y0 as u32, (x1 - x0) as u32, (y1 - y0) as u32])
 }
 
 /// A texture an offscreen layer is drawn into, with its depth buffer.
@@ -3095,9 +3342,17 @@ struct LayerParams {
     mask_stops: [[f32; 4]; 4],
     blur_direction: [f32; 2],
     blur_sigma: f32,
-    pad: f32,
+    /// 1 when the blur reads the region's edge pixels beyond it, as a backdrop
+    /// does (Astryx patch R2), rather than transparency.
+    blur_clamp: f32,
     mask_texture_size: [f32; 2],
     pad2: [f32; 2],
+    /// The rounded rectangle the composite is clipped to, in its content's
+    /// device pixels (a backdrop blur's element, Astryx patch R2); none when its
+    /// width is zero.
+    shape: [f32; 4],
+    /// The shape's corner radii, clockwise from the top left.
+    corner_radii: [f32; 4],
 }
 
 impl Default for LayerParams {
@@ -3116,11 +3371,25 @@ impl Default for LayerParams {
             mask_stops: [[0.0; 4]; 4],
             blur_direction: [0.0; 2],
             blur_sigma: 0.0,
-            pad: 0.0,
+            blur_clamp: 0.0,
             mask_texture_size: [1.0; 2],
             pad2: [0.0; 2],
+            shape: [0.0; 4],
+            corner_radii: [0.0; 4],
         }
     }
+}
+
+/// A gradient mask's stops as the shader reads them: two `(parameter, alpha)`
+/// pairs in each vector.
+fn paired_mask_stops(stops: &[[f32; 2]; MAX_LAYER_MASK_STOPS]) -> [[f32; 4]; 4] {
+    let mut paired = [[0.0; 4]; 4];
+    for (index, stop) in stops.iter().enumerate() {
+        let pair = &mut paired[index / 2];
+        pair[(index % 2) * 2] = stop[0];
+        pair[(index % 2) * 2 + 1] = stop[1];
+    }
+    paired
 }
 
 impl LayerParams {
@@ -3132,12 +3401,7 @@ impl LayerParams {
     ) -> Self {
         let filter = &layer.filter;
         let [[a, b], [c, d]] = composite.transformation.rotation_scale;
-        let mut mask_stops = [[0.0; 4]; 4];
-        for (index, stop) in filter.mask_stops.iter().enumerate() {
-            let pair = &mut mask_stops[index / 2];
-            pair[(index % 2) * 2] = stop[0];
-            pair[(index % 2) * 2 + 1] = stop[1];
-        }
+        let mask_stops = paired_mask_stops(&filter.mask_stops);
         let clip = composite.content_mask.bounds;
         Self {
             region: [
@@ -3168,6 +3432,47 @@ impl LayerParams {
             mask_stops,
             mask_texture_size: mask
                 .map_or([1.0; 2], |mask| [mask.width as f32, mask.height as f32]),
+            ..Self::default()
+        }
+    }
+
+    /// Draws a blurred backdrop (Astryx patch R2) from `texture` over `region`
+    /// (in the content's device pixels), clipped to the blur's content mask and
+    /// rounded rectangle, faded by its opacity and its linear mask.
+    fn for_backdrop(blur: &BackdropBlur, region: [f32; 4], texture: &LayerTexture) -> Self {
+        let clip = blur.content_mask.bounds;
+        let bounds = blur.bounds;
+        let radii = blur.corner_radii;
+        Self {
+            region,
+            texture_size: [texture.width as f32, texture.height as f32],
+            opacity: blur.opacity,
+            mask_stop_count: blur.mask_stop_count,
+            clip: [
+                clip.origin.x.0,
+                clip.origin.y.0,
+                clip.size.width.0,
+                clip.size.height.0,
+            ],
+            mask_gradient: [
+                blur.mask_gradient[0],
+                blur.mask_gradient[1],
+                blur.mask_gradient[2],
+                0.0,
+            ],
+            mask_stops: paired_mask_stops(&blur.mask_stops),
+            shape: [
+                bounds.origin.x.0,
+                bounds.origin.y.0,
+                bounds.size.width.0,
+                bounds.size.height.0,
+            ],
+            corner_radii: [
+                radii.top_left.0,
+                radii.top_right.0,
+                radii.bottom_right.0,
+                radii.bottom_left.0,
+            ],
             ..Self::default()
         }
     }
@@ -3793,5 +4098,152 @@ mod layer_tests {
         }
         // The layer's texture and the blur's scratch one.
         assert_eq!(renderer.core.layer_pool.free.len(), 2);
+    }
+
+    // --- backdrop blurs (Astryx patch R2) --- //
+
+    const WIDE: i32 = 64;
+
+    fn wide_window() -> Bounds<ScaledPixels> {
+        bounds(0., 0., WIDE as f32, SIZE as f32)
+    }
+
+    fn render_wide(scene: &mut Scene) -> image::RgbaImage {
+        scene.finish();
+        let mut renderer = WgpuHeadlessRenderer::new().expect("a headless GPU adapter");
+        renderer
+            .render_scene_to_image(
+                scene,
+                Size {
+                    width: DevicePixels(WIDE),
+                    height: DevicePixels(SIZE),
+                },
+            )
+            .expect("the scene renders")
+    }
+
+    fn backdrop_blur(
+        x: f32,
+        y: f32,
+        width: f32,
+        height: f32,
+        radius: f32,
+        sigma: f32,
+    ) -> gpui::BackdropBlur {
+        gpui::BackdropBlur {
+            order: 0,
+            bounds: bounds(x, y, width, height),
+            content_mask: ContentMask {
+                bounds: wide_window(),
+            },
+            corner_radii: Corners::all(ScaledPixels(radius)),
+            sigma,
+            opacity: 1.0,
+            mask_gradient: [0.0; 3],
+            mask_stops: [[0.0; 2]; gpui::MAX_LAYER_MASK_STOPS],
+            mask_stop_count: 0,
+        }
+    }
+
+    /// White, with black one-pixel stripes every other column.
+    fn insert_stripes(scene: &mut Scene) {
+        scene.insert_primitive(quad(0., 0., WIDE as f32, SIZE as f32, gpui::white()));
+        for i in 0..WIDE / 2 {
+            scene.insert_primitive(quad(i as f32 * 2., 0., 1., SIZE as f32, gpui::black()));
+        }
+    }
+
+    /// A rounded panel blurring the stripes, with an opaque red square in front of it.
+    fn frosted_scene() -> Scene {
+        let mut scene = Scene::default();
+        insert_stripes(&mut scene);
+        scene.insert_primitive(backdrop_blur(8., 4., 40., 20., 8., 4.));
+        scene.insert_primitive(quad(25., 11., 6., 6., gpui::red()));
+        scene
+    }
+
+    #[test]
+    fn a_backdrop_blur_blurs_what_is_behind_it() {
+        let image = render_wide(&mut frosted_scene());
+        let gray = |x: u32, y: u32| image.get_pixel(x, y).0[0] as i32;
+        // Inside: the stripes average out.
+        for x in (12..22).chain(34..44) {
+            assert!(
+                (gray(x, 14) - 128).abs() < 40,
+                "inside at {x}: {}",
+                gray(x, 14)
+            );
+        }
+        // Outside: the stripes stay sharp.
+        assert!(gray(56, 14) < 20 || gray(56, 14) > 235);
+        assert!(gray(57, 14) < 20 || gray(57, 14) > 235);
+        assert_ne!(gray(56, 14) > 128, gray(57, 14) > 128);
+        // The square is in front, and none of its red is in the blur around it:
+        // the opaque pass didn't draw it ahead.
+        assert_pixel(&image, 28, 14, [255, 0, 0, 255]);
+        for (x, y) in [(22, 14), (35, 14), (28, 9), (28, 20)] {
+            let [r, g, b, _] = image.get_pixel(x, y).0;
+            assert!(
+                (r as i32 - g as i32).abs() < 12 && (r as i32 - b as i32).abs() < 12,
+                "red in the blur at {x},{y}: {r},{g},{b}"
+            );
+        }
+        // The panel's rounded corner leaves the stripes sharp there too.
+        assert!(
+            gray(8, 4) < 20 || gray(8, 4) > 235,
+            "corner: {}",
+            gray(8, 4)
+        );
+        // The blur reads the edge's pixels beyond it, so its edges don't darken.
+        assert!((gray(20, 5) - 128).abs() < 40, "top edge: {}", gray(20, 5));
+    }
+
+    #[test]
+    fn a_backdrop_blur_fades_with_its_mask() {
+        let mut scene = Scene::default();
+        insert_stripes(&mut scene);
+        // Alpha from 0 at the top to 1 at the bottom.
+        let mut blur = backdrop_blur(8., 0., 48., 32., 0., 4.);
+        blur.mask_gradient = [0., 1. / 32., 0.];
+        blur.mask_stops[0] = [0., 0.];
+        blur.mask_stops[1] = [1., 1.];
+        blur.mask_stop_count = 2;
+        scene.insert_primitive(blur);
+        let image = render_wide(&mut scene);
+        // Contrast between neighboring columns: the stripes' at the top, little at the bottom.
+        let contrast = |y: u32| {
+            (24..40)
+                .map(|x| {
+                    (image.get_pixel(x, y).0[0] as i32 - image.get_pixel(x + 1, y).0[0] as i32)
+                        .abs()
+                })
+                .sum::<i32>()
+                / 16
+        };
+        let (top, bottom) = (contrast(1), contrast(30));
+        assert!(top > 180, "top contrast {top}");
+        assert!(bottom < 80, "bottom contrast {bottom}");
+    }
+
+    #[test]
+    fn a_backdrop_blur_in_a_layer_reads_the_layers_texture() {
+        let mut scene = Scene::default();
+        scene.insert_primitive(quad(0., 0., WIDE as f32, SIZE as f32, gpui::white()));
+        let window = wide_window();
+        scene.push_offscreen(LayerParams::new(ContentMask { bounds: window }, window));
+        // Black on the left, white on the right, the edge at x = 32; the layer's
+        // texture starts left of and above the window's corner.
+        scene.insert_primitive(quad(16., 4., 16., 24., gpui::black()));
+        scene.insert_primitive(quad(32., 4., 16., 24., gpui::white()));
+        scene.insert_primitive(backdrop_blur(24., 8., 16., 16., 0., 2.));
+        scene.pop_offscreen();
+        let image = render_wide(&mut scene);
+        let gray = |x: u32| image.get_pixel(x, 16).0[0] as i32;
+        assert!(gray(25) < 40, "left: {}", gray(25));
+        assert!(gray(38) > 215, "right: {}", gray(38));
+        assert!((64..192).contains(&gray(32)), "edge: {}", gray(32));
+        // Outside the blur, the layer's content is sharp.
+        assert_pixel(&image, 20, 16, [0, 0, 0, 255]);
+        assert_pixel(&image, 44, 16, [255, 255, 255, 255]);
     }
 }

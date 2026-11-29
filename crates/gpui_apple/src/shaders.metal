@@ -73,7 +73,8 @@ float quad_depth(uint quad_id, float depth_scale) {
   return saturate(float(quad_id + 1u) * depth_scale);
 }
 
-// Opaque rectangles are drawn by the opaque pass instead of the quad pass.
+// Opaque rectangles are drawn by the opaque pass instead of the quad pass,
+// unless the pass has none (one with a backdrop blur, Astryx patch R2).
 bool is_opaque_rectangle(Quad quad) {
   return quad.background.tag == 0u && quad.background.solid.a >= 1.0 &&
          !has_rounded_corners(quad.corner_radii) &&
@@ -86,9 +87,10 @@ vertex QuadFragmentInput quad_vertex(
     constant Size_DevicePixels *viewport_size
     [[buffer(GlobalInputIndex_ViewportSize)]],
     constant float2 *target_origin [[buffer(GlobalInputIndex_Origin)]],
-    constant float *depth_scale [[buffer(GlobalInputIndex_DepthScale)]]) {
+    constant float *depth_scale [[buffer(GlobalInputIndex_DepthScale)]],
+    constant uint *opaque_prepass [[buffer(QuadInputIndex_OpaquePrepass)]]) {
   Quad quad = quads[quad_id];
-  if (is_opaque_rectangle(quad)) {
+  if (*opaque_prepass != 0u && is_opaque_rectangle(quad)) {
     QuadFragmentInput culled = {};
     culled.position = CULLED_POSITION;
     return culled;
@@ -1425,6 +1427,20 @@ float layer_mask_alpha(float2 position, constant LayerUniforms *layer) {
   return previous.y;
 }
 
+// Coverage of the rounded rectangle `layer->shape` (a backdrop blur's element,
+// Astryx patch R2) at a position in the content's device pixels.
+float layer_shape_alpha(float2 position, constant LayerUniforms *layer) {
+  float2 half_size = float2(layer->shape[2], layer->shape[3]) * 0.5;
+  float2 q = position - (float2(layer->shape[0], layer->shape[1]) + half_size);
+  float radius = q.x < 0.0
+                     ? (q.y < 0.0 ? layer->corner_radii[0] : layer->corner_radii[3])
+                     : (q.y < 0.0 ? layer->corner_radii[1] : layer->corner_radii[2]);
+  radius = min(radius, min(half_size.x, half_size.y));
+  float2 d = abs(q) - (half_size - radius);
+  float distance = length(max(d, float2(0.0))) + min(max(d.x, d.y), 0.0) - radius;
+  return saturate(0.5 - distance);
+}
+
 struct LayerCompositeFragmentInput {
   float4 position [[position]];
   // The fragment in the layer's content's device pixels.
@@ -1470,6 +1486,9 @@ fragment float4 layer_composite_fragment(
   float gray = dot(color.rgb, LAYER_GRAYSCALE_FACTORS);
   color.rgb = mix(color.rgb, float3(gray), layer->grayscale);
   float alpha = layer->opacity * layer_mask_alpha(input.layer_position, layer);
+  if (layer->shape[2] > 0.0) {
+    alpha *= layer_shape_alpha(input.layer_position, layer);
+  }
   if (layer->mask_gradient[3] > 0.5) {
     float2 mask_size = float2(layer->mask_texture_size[0], layer->mask_texture_size[1]);
     alpha *= mask_texture.sample(layer_sampler, offset / mask_size).a;
@@ -1490,13 +1509,21 @@ vertex LayerBlurFragmentInput layer_blur_vertex(uint vertex_id [[vertex_id]]) {
   return output;
 }
 
-// The source at a position in its region's pixels; transparent outside it.
+// The source at a position in its region's pixels (the region starts at its
+// origin in the source: a backdrop's, Astryx patch R2); transparent outside it,
+// or the nearest edge pixel's color when the blur clamps, as a backdrop's does.
 float4 layer_blur_sample(texture2d<float> source, float2 position,
                          constant LayerUniforms *layer) {
+  float2 size = layer_region_size(layer);
+  bool clamps = layer->blur_clamp > 0.5;
+  bool inside = all(position >= float2(0.0)) && all(position <= size);
+  if (clamps) {
+    position = clamp(position, float2(0.5), size - float2(0.5));
+  }
   float4 color = source.sample(
-      layer_sampler, position / float2(layer->texture_size[0], layer->texture_size[1]));
-  bool inside = all(position >= float2(0.0)) && all(position <= layer_region_size(layer));
-  return inside ? color : float4(0.0);
+      layer_sampler, (layer_region_origin(layer) + position) /
+                         float2(layer->texture_size[0], layer->texture_size[1]));
+  return (inside || clamps) ? color : float4(0.0);
 }
 
 // One direction of a separable Gaussian blur. Each pair of neighboring taps

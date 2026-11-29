@@ -46,6 +46,21 @@ pub enum ImageSource {
     Custom(Arc<dyn Fn(&mut Window, &mut App) -> Option<Result<Arc<RenderImage>, ImageCacheError>>>),
 }
 
+#[cfg(any(test, feature = "test-support"))]
+impl ImageSource {
+    /// Where the image comes from, for headless tools (Astryx patch R26).
+    pub(crate) fn painted_name(&self) -> Option<SharedString> {
+        match self {
+            ImageSource::Resource(Resource::Uri(uri)) => Some(SharedString::from(uri.to_string())),
+            ImageSource::Resource(Resource::Path(path)) => {
+                Some(SharedString::from(path.to_string_lossy().into_owned()))
+            }
+            ImageSource::Resource(Resource::Embedded(path)) => Some(path.clone()),
+            _ => None,
+        }
+    }
+}
+
 fn is_uri(uri: &str) -> bool {
     url::Url::from_str(uri).is_ok()
 }
@@ -465,6 +480,9 @@ impl Element for Img {
         cx: &mut App,
     ) {
         let source = self.source.clone();
+        // Astryx patch R26: headless tools list it as an image.
+        #[cfg(any(test, feature = "test-support"))]
+        window.name_next_painted_element(Some(("img", source.painted_name())));
         self.interactivity.paint(
             global_id,
             inspector_id,

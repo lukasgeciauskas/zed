@@ -45,6 +45,20 @@ pub(crate) use window::*;
 
 pub use platform::MacPlatform;
 
+/// The text system a headless app measures and draws text with: Core Text through
+/// font-kit, or none without the `font-kit` feature. Unlike [`MacPlatform::new`], it can
+/// be made on any thread, as test harnesses do (Astryx patch R26).
+pub fn headless_text_system() -> std::sync::Arc<dyn gpui::PlatformTextSystem> {
+    #[cfg(feature = "font-kit")]
+    {
+        std::sync::Arc::new(gpui_apple::AppleTextSystem::new())
+    }
+    #[cfg(not(feature = "font-kit"))]
+    {
+        std::sync::Arc::new(gpui::NoopTextSystem::new())
+    }
+}
+
 trait BoolExt {
     fn to_objc(self) -> Bool;
 }

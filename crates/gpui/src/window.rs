@@ -1081,6 +1081,9 @@ pub(crate) struct Frame {
     pub(crate) debug_bounds: FxHashMap<String, Bounds<Pixels>>,
     #[cfg(any(test, feature = "test-support"))]
     debug_bounds_records: Vec<(String, Bounds<Pixels>)>,
+    /// The elements this frame painted, while the window records them (Astryx patch R26).
+    #[cfg(any(test, feature = "test-support"))]
+    pub(crate) painted_elements: Vec<crate::PaintedElement>,
     #[cfg(any(feature = "inspector", debug_assertions))]
     pub(crate) next_inspector_instance_ids: FxHashMap<Rc<crate::InspectorElementPath>, usize>,
     #[cfg(any(feature = "inspector", debug_assertions))]
@@ -1140,6 +1143,8 @@ impl Frame {
             debug_bounds: FxHashMap::default(),
             #[cfg(any(test, feature = "test-support"))]
             debug_bounds_records: Vec::new(),
+            #[cfg(any(test, feature = "test-support"))]
+            painted_elements: Vec::new(),
 
             #[cfg(any(feature = "inspector", debug_assertions))]
             next_inspector_instance_ids: FxHashMap::default(),
@@ -1171,6 +1176,7 @@ impl Frame {
         {
             self.debug_bounds.clear();
             self.debug_bounds_records.clear();
+            self.painted_elements.clear();
         }
 
         #[cfg(any(feature = "inspector", debug_assertions))]
@@ -1368,6 +1374,10 @@ pub struct Window {
     long_press_timer: Option<Task<()>>,
     long_press_capture: Option<EntityId>,
     pub(crate) refreshing: bool,
+    /// Whether frames record their painted elements, and the element painting now
+    /// (Astryx patch R26).
+    #[cfg(any(test, feature = "test-support"))]
+    pub(crate) painted_recorder: crate::painted::PaintedElementRecorder,
     pub(crate) activation_observers: SingleSubscriberSet<AnyObserver>,
     pub(crate) focus: Option<FocusId>,
     focus_enabled: bool,
@@ -2582,6 +2592,8 @@ impl Window {
             long_press_timer: None,
             long_press_capture: None,
             refreshing: false,
+            #[cfg(any(test, feature = "test-support"))]
+            painted_recorder: Default::default(),
             activation_observers: SingleSubscriberSet::new(),
             focus: None,
             focus_enabled: true,
@@ -4226,6 +4238,11 @@ impl Window {
         self.scene_animation_interval
             .set(self.rendered_frame.scene.animation_frame_interval());
         self.next_frame.clear();
+        #[cfg(any(test, feature = "test-support"))]
+        {
+            self.painted_recorder.stack.clear();
+            self.painted_recorder.next_kind = None;
+        }
         let current_focus_path = self.rendered_frame.focus_path();
         let current_window_active = self.rendered_frame.window_active;
         let mut focus_before_listeners = self.focus;
