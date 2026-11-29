@@ -249,6 +249,20 @@ impl X11ClientStatePtr {
         self.0.upgrade().map(X11Client)
     }
 
+    /// The environment the client connected in, unless it is gone or busy. The
+    /// native pickers open the same display (Astryx patch R16).
+    #[cfg(feature = "gtk-pickers")]
+    pub(crate) fn graphical_environment(&self) -> Option<GraphicalEnvironment> {
+        Some(
+            self.0
+                .upgrade()?
+                .try_borrow()
+                .ok()?
+                .graphical_environment
+                .clone(),
+        )
+    }
+
     pub fn drop_window(&self, x_window: u32) {
         let Some(client) = self.get_client() else {
             return;

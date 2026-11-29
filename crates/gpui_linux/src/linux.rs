@@ -2,6 +2,8 @@ mod dispatcher;
 mod display_connection;
 mod headless;
 mod keyboard;
+#[cfg(all(feature = "gtk-pickers", any(feature = "wayland", feature = "x11")))]
+mod native_picker;
 mod platform;
 #[cfg(any(feature = "wayland", feature = "x11"))]
 mod power;

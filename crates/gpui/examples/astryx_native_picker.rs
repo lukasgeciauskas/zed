@@ -3,8 +3,12 @@
 //! answers through a channel: a picked ISO value, a clear, or a dismissal.
 //! Windows shows the Common Controls month calendar or date-time picker in a
 //! popup; macOS an `NSDatePicker` in a popover; the browser its
-//! `<input type=date|time|datetime-local>` picker. Elsewhere
-//! `native_picker_supported` is false and nothing opens.
+//! `<input type=date|time|datetime-local>` picker; Linux GTK 4's calendar and
+//! spin buttons in a window of their own (below the field on X11, a dialog the
+//! compositor places on Wayland), with `gpui_platform`'s `gtk-pickers` feature:
+//! `cargo run -p gpui --example astryx_native_picker --features
+//! gpui_platform/gtk-pickers`. Elsewhere `native_picker_supported` is false
+//! and nothing opens.
 //!
 //! `ASTRYX_NATIVE_PICKER_OPEN=date` (or `time`, `datetime`) opens that picker
 //! once the window has drawn, for screenshots.

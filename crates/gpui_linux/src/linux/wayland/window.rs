@@ -143,6 +143,22 @@ pub struct WaylandWindowState {
     client_inset: Option<Pixels>,
     client_corner_radii: Corners<Pixels>,
     accesskit_adapter: Option<accesskit_unix::Adapter>,
+    #[cfg(feature = "gtk-pickers")]
+    pickers: WaylandPickers,
+}
+
+/// A window's side of the native pickers (Astryx patch R16).
+#[cfg(feature = "gtk-pickers")]
+#[derive(Default)]
+struct WaylandPickers {
+    /// The toplevel, exported with xdg-foreign so a picker's dialog can name
+    /// it as its parent.
+    exported:
+        Option<wayland_protocols::xdg::foreign::zv2::client::zxdg_exported_v2::ZxdgExportedV2>,
+    /// The handle the compositor gave the export.
+    handle: Option<String>,
+    /// The window's display, and its open pickers, closed with it.
+    host: crate::linux::native_picker::PickerHost,
 }
 
 pub enum WaylandSurfaceState {
@@ -644,6 +660,8 @@ impl WaylandWindowState {
             client_inset: None,
             client_corner_radii: Corners::default(),
             accesskit_adapter: None,
+            #[cfg(feature = "gtk-pickers")]
+            pickers: WaylandPickers::default(),
         })
     }
 
@@ -796,6 +814,12 @@ impl Drop for WaylandWindow {
             background_effects.destroy();
         }
 
+        // Its native pickers close with it, and its export goes before its surface.
+        #[cfg(feature = "gtk-pickers")]
+        if let Some(exported) = std::mem::take(&mut state.pickers).exported {
+            exported.destroy();
+        }
+
         // Decorations must be destroyed before the xdg state.
         // See https://wayland.app/protocols/xdg-decoration-unstable-v1#zxdg_toplevel_decoration_v1
         if let Some(decoration) = &state.surface_state.decoration() {
@@ -835,6 +859,32 @@ impl WaylandWindow {
 
     fn borrow_mut(&self) -> RefMut<'_, WaylandWindowState> {
         self.0.state.borrow_mut()
+    }
+
+    /// The Wayland display this window is on, which the native pickers open too.
+    #[cfg(feature = "gtk-pickers")]
+    fn picker_display(&self) -> Option<crate::linux::native_picker::DisplayName> {
+        let mut state = self.borrow_mut();
+        let client = state.client.clone();
+        state.pickers.host.display(|| {
+            crate::linux::native_picker::DisplayName::wayland(&client.graphical_environment()?)
+        })
+    }
+
+    /// Exports the toplevel with xdg-foreign, once, so a picker can name it as
+    /// its parent; the compositor's handle arrives in a later event.
+    #[cfg(feature = "gtk-pickers")]
+    fn export_for_pickers(&self) {
+        let mut state = self.borrow_mut();
+        if state.pickers.exported.is_some() || state.surface_state.toplevel().is_none() {
+            return;
+        }
+        let Some(exporter) = state.globals.exporter.clone() else {
+            return;
+        };
+        let exported =
+            exporter.export_toplevel(&state.surface, &state.globals.qh, state.surface.id());
+        state.pickers.exported = Some(exported);
     }
 
     pub fn new(
@@ -906,6 +956,12 @@ impl WaylandWindowStatePtr {
 
     pub fn toplevel(&self) -> Option<xdg_toplevel::XdgToplevel> {
         self.state.borrow().surface_state.toplevel().cloned()
+    }
+
+    /// The compositor's handle for this toplevel's export (Astryx patch R16).
+    #[cfg(feature = "gtk-pickers")]
+    pub fn set_picker_handle(&self, handle: String) {
+        self.state.borrow_mut().pickers.handle = Some(handle);
     }
 
     /// The `xdg_surface` backing this window, if it has one. Used to anchor child popups.
@@ -1888,6 +1944,37 @@ impl PlatformWindow for WaylandWindow {
         _answers: &[PromptButton],
     ) -> Option<Receiver<usize>> {
         None
+    }
+
+    #[cfg(feature = "gtk-pickers")]
+    fn native_picker_supported(&self, _kind: gpui::NativePickerKind) -> bool {
+        let supported = self
+            .picker_display()
+            .is_some_and(|display| crate::linux::native_picker::supported(&display));
+        if supported {
+            // Asked as the field draws: the handle is in by the time it opens one.
+            self.export_for_pickers();
+        }
+        supported
+    }
+
+    // Astryx patch R16: GTK 4's calendar and spin buttons in a dialog the
+    // compositor places, transient for this window through xdg-foreign when
+    // the compositor has given its export a handle. Wayland clients can't
+    // place their toplevels, so it can't open below the field.
+    #[cfg(feature = "gtk-pickers")]
+    fn show_native_picker(
+        &self,
+        request: gpui::NativePickerRequest,
+    ) -> Option<Receiver<gpui::NativePickerOutcome>> {
+        let display = self.picker_display()?;
+        self.export_for_pickers();
+        let (handle, closed) = {
+            let mut state = self.borrow_mut();
+            (state.pickers.handle.clone(), state.pickers.host.guard())
+        };
+        let placement = crate::linux::native_picker::Placement::Wayland { handle };
+        crate::linux::native_picker::show(request, display, placement, closed)
     }
 
     fn activate(&self) {

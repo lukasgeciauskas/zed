@@ -50,6 +50,8 @@ screen-capture = [
     "gpui/screen-capture",
     "scap",
 ]
+# Astryx patch R16: the native date and time pickers, with GTK 4 (needs libgtk-4-dev to build).
+gtk-pickers = ["dep:gtk4"]
 
 
 [target.'cfg(any(target_os = "linux", target_os = "freebsd"))'.dependencies]
@@ -89,6 +91,9 @@ xkbcommon = { workspace = true, optional = true }
 
 # Screen capture
 scap = { workspace = true, optional = true }
+
+# Native pickers (Astryx patch R16). gtk4 0.11 is on glib 0.22, as gstreamer 0.25 is.
+gtk4 = { version = "0.11", optional = true }
 
 # Wayland
 calloop-wayland-source = { version = "0.4.1", optional = true }
