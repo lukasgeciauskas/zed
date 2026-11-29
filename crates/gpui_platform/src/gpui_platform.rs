@@ -382,4 +382,88 @@ mod windows_headless_tests {
         let image = cx.capture_screenshot(any).unwrap();
         assert_eq!(image.get_pixel(6, 6).0, [0, 255, 0, 255]);
     }
+
+    struct Frosted;
+
+    impl Render for Frosted {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div()
+                .size_full()
+                .relative()
+                .bg(rgb(0xffffff))
+                .children((0..32).map(|i| {
+                    div()
+                        .absolute()
+                        .left(px(i as f32 * 2.))
+                        .top_0()
+                        .w(px(1.))
+                        .h_full()
+                        .bg(rgb(0x000000))
+                }))
+                .child(
+                    div()
+                        .absolute()
+                        .left(px(8.))
+                        .top(px(4.))
+                        .w(px(40.))
+                        .h(px(20.))
+                        .rounded(px(8.))
+                        .backdrop_blur(px(4.))
+                        // An opaque square in front of the blur, which mustn't be in it.
+                        .child(
+                            div()
+                                .absolute()
+                                .left(px(17.))
+                                .top(px(7.))
+                                .w(px(6.))
+                                .h(px(6.))
+                                .bg(rgb(0xff0000)),
+                        ),
+                )
+        }
+    }
+
+    /// Astryx patch R2: what is behind the panel blurs, inside its rounded rectangle only.
+    #[test]
+    fn blurs_what_is_behind_an_element() {
+        let mut cx = HeadlessAppContext::with_platform(
+            headless_text_system(),
+            Arc::new(()),
+            current_headless_renderer,
+        );
+        let window = cx
+            .open_window(size(px(64.), px(32.)), |_, cx| cx.new(|_| Frosted))
+            .unwrap();
+        cx.simulate_window_scale_factor_change(window.into(), 1.0);
+        cx.run_until_parked();
+        let image = cx.capture_screenshot(window.into()).unwrap();
+        let gray = |x: u32, y: u32| image.get_pixel(x, y).0[0] as i32;
+        // Inside: the stripes average out.
+        for x in (12..22).chain(34..44) {
+            assert!(
+                (gray(x, 14) - 128).abs() < 40,
+                "inside at {x}: {}",
+                gray(x, 14)
+            );
+        }
+        // Outside: the stripes stay sharp.
+        assert!(gray(56, 14) < 20 || gray(56, 14) > 235);
+        assert!(gray(57, 14) < 20 || gray(57, 14) > 235);
+        assert_ne!(gray(56, 14) > 128, gray(57, 14) > 128);
+        // The square is in front, and none of its red is in the blur around it.
+        assert_eq!(image.get_pixel(28, 14).0, [255, 0, 0, 255]);
+        for (x, y) in [(22, 14), (35, 14), (28, 9), (28, 20)] {
+            let [r, g, b, _] = image.get_pixel(x, y).0;
+            assert!(
+                (r as i32 - g as i32).abs() < 12 && (r as i32 - b as i32).abs() < 12,
+                "red in the blur at {x},{y}: {r},{g},{b}"
+            );
+        }
+        // The panel's rounded corner leaves the stripes sharp there too.
+        assert!(
+            gray(8, 4) < 20 || gray(8, 4) > 235,
+            "corner: {}",
+            gray(8, 4)
+        );
+    }
 }

@@ -1891,6 +1891,8 @@ impl WgpuRendererCore {
                         }
                         continue;
                     }
+                    // Astryx patch R2: not drawn by this renderer yet.
+                    SceneBatch::BackdropBlurs(_) => continue,
                 };
 
                 match batch {

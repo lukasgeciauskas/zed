@@ -1003,6 +1003,14 @@ pub trait Styled: Sized {
         self
     }
 
+    /// Blurs what is drawn behind this element, inside its rounded rectangle, with a
+    /// Gaussian of standard deviation `radius`, like CSS `backdrop-filter: blur()`; give it
+    /// a translucent background to frost it (Astryx patch R2).
+    fn backdrop_blur(mut self, radius: impl Into<crate::Pixels>) -> Self {
+        self.style().backdrop_blur = Some(radius.into());
+        self
+    }
+
     /// Multiplies the colors of this element and its children, like CSS
     /// `filter: brightness()` (Astryx patch R3).
     fn filter_brightness(mut self, brightness: f32) -> Self {
