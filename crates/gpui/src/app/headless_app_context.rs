@@ -10,9 +10,9 @@
 
 use crate::{
     AnyView, AnyWindowHandle, App, AppCell, AppContext, AssetSource, BackgroundExecutor, Bounds,
-    Context, Entity, EntityId, ForegroundExecutor, Global, Pixels, PlatformHeadlessRenderer,
-    PlatformTextSystem, Render, Reservation, Size, Task, TestDispatcher, TestPlatform, TextSystem,
-    Window, WindowBounds, WindowHandle, WindowOptions,
+    Context, Entity, EntityId, ForegroundExecutor, Global, Keystroke, Pixels,
+    PlatformHeadlessRenderer, PlatformInput, PlatformTextSystem, Render, Reservation, Size, Task,
+    TestDispatcher, TestPlatform, TextSystem, Window, WindowBounds, WindowHandle, WindowOptions,
     app::{GpuiBorrow, GpuiMode, test_context::test_window},
 };
 use anyhow::Result;
@@ -168,6 +168,115 @@ impl HeadlessAppContext {
     ) -> Result<R> {
         let mut app = self.app.borrow_mut();
         app.update_window(window, f)
+    }
+
+    /// Resizes the window as the platform would, as when a person drags its corner (Astryx
+    /// patch R26).
+    pub fn simulate_window_resize(&mut self, window: AnyWindowHandle, size: Size<Pixels>) {
+        test_window(&self.app, window).simulate_resize(size);
+    }
+
+    /// Delivers a frame to the window if one is scheduled, as the platform's frame source
+    /// would, so it draws (Astryx patch R26). Returns whether a frame was delivered.
+    pub fn simulate_scheduled_frame(&mut self, window: AnyWindowHandle) -> bool {
+        test_window(&self.app, window).simulate_scheduled_frame()
+    }
+
+    /// Sends `event` to the window as the platform would, through its input callback (hit
+    /// testing, focus, then the element tree), and returns whether it was handled (Astryx
+    /// patch R26).
+    pub fn simulate_event(&mut self, window: AnyWindowHandle, event: PlatformInput) -> bool {
+        test_window(&self.app, window).simulate_input(event)
+    }
+
+    /// Types a space-separated list of keystrokes (`"cmd-shift-p down enter"`) into the
+    /// window (Astryx patch R26).
+    pub fn simulate_keystrokes(&mut self, window: AnyWindowHandle, keystrokes: &str) {
+        let os = self.app.borrow().platform_info().os;
+        for keystroke in keystrokes.split(' ').filter(|source| !source.is_empty()) {
+            if let Ok(keystroke) = Keystroke::parse_with_os(keystroke, os) {
+                self.update_window(window, |_, window, cx| {
+                    window.dispatch_keystroke(keystroke, cx)
+                })
+                .ok();
+            }
+        }
+        self.run_until_parked();
+    }
+
+    /// Types `text`, one character at a time (Astryx patch R26).
+    pub fn simulate_input(&mut self, window: AnyWindowHandle, text: &str) {
+        let os = self.app.borrow().platform_info().os;
+        for character in text.chars() {
+            let source = character.to_string();
+            let keystroke = Keystroke::parse_with_os(&source, os).unwrap_or_else(|_| Keystroke {
+                key: source.clone(),
+                key_char: Some(source.clone()),
+                ..Default::default()
+            });
+            self.update_window(window, |_, window, cx| {
+                window.dispatch_keystroke(keystroke, cx)
+            })
+            .ok();
+        }
+        self.run_until_parked();
+    }
+
+    /// Connects a screen reader to the window, so it builds its accessibility tree from the
+    /// next frame on (Astryx patch R26).
+    #[cfg(not(target_family = "wasm"))]
+    pub fn activate_accessibility(&mut self, window: AnyWindowHandle) -> bool {
+        let active = test_window(&self.app, window).simulate_a11y_activation();
+        self.run_until_parked();
+        active
+    }
+
+    /// The last accessibility tree the window built (Astryx patch R26).
+    #[cfg(not(target_family = "wasm"))]
+    pub fn accessibility_tree(&self, window: AnyWindowHandle) -> Option<accesskit::TreeUpdate> {
+        test_window(&self.app, window).last_a11y_update()
+    }
+
+    /// Requests an accessibility action on a node, as a screen reader does (Astryx patch
+    /// R26).
+    #[cfg(not(target_family = "wasm"))]
+    pub fn simulate_accessibility_action(
+        &mut self,
+        window: AnyWindowHandle,
+        request: accesskit::ActionRequest,
+    ) -> bool {
+        let sent = test_window(&self.app, window).simulate_a11y_action(request);
+        self.run_until_parked();
+        sent
+    }
+
+    /// The bounds of the element with this debug selector in the last frame (Astryx patch
+    /// R26); `None` in builds without `debug_assertions`, which record no selectors.
+    pub fn debug_bounds(
+        &mut self,
+        window: AnyWindowHandle,
+        selector: &str,
+    ) -> Option<Bounds<Pixels>> {
+        self.update_window(window, |_, window, _| {
+            window.rendered_frame.debug_bounds.get(selector).copied()
+        })
+        .ok()
+        .flatten()
+    }
+
+    /// Every debug selector of the last frame with its bounds (Astryx patch R26).
+    pub fn all_debug_bounds(&mut self, window: AnyWindowHandle) -> Vec<(String, Bounds<Pixels>)> {
+        self.update_window(window, |_, window, _| {
+            let mut all: Vec<_> = window
+                .rendered_frame
+                .debug_bounds
+                .iter()
+                .map(|(selector, bounds)| (selector.clone(), *bounds))
+                .collect();
+            all.sort_by(|a, b| a.0.cmp(&b.0));
+            all
+        })
+        .unwrap_or_default()
     }
 
     /// Captures a screenshot from a window.

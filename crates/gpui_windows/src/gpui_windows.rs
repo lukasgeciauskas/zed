@@ -41,4 +41,16 @@ pub(crate) use wrapper::*;
 
 pub use platform::WindowsPlatform;
 
+#[cfg(feature = "test-support")]
+pub use directx_renderer::DirectXHeadlessRenderer;
+
+/// The Windows text system (DirectWrite) on its own, for a headless app that renders with
+/// [`DirectXHeadlessRenderer`] (Astryx patch R26).
+#[cfg(feature = "test-support")]
+pub fn headless_text_system() -> anyhow::Result<std::sync::Arc<dyn gpui::PlatformTextSystem>> {
+    Ok(std::sync::Arc::new(
+        direct_write::DirectWriteTextSystem::new()?,
+    ))
+}
+
 pub(crate) use windows::Win32::Foundation::HWND;

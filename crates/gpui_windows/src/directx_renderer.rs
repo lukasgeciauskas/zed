@@ -53,6 +53,9 @@ pub(crate) struct DirectXRenderer {
     /// The viewport of the pass being drawn: the window's, or a layer's.
     pass_viewport: D3D11_VIEWPORT,
 
+    /// Whether it draws into an offscreen texture with no window (Astryx patch R26).
+    headless: bool,
+
     /// Whether we want to skip drwaing due to device lost events.
     ///
     /// In that case we want to discard the first frame that we draw as we got reset in the middle of a frame
@@ -74,7 +77,9 @@ pub(crate) struct DirectXRendererDevices {
 
 struct DirectXResources {
     // Direct3D rendering objects
-    swap_chain: IDXGISwapChain1,
+    /// None for a headless renderer, which draws into an offscreen texture (Astryx patch
+    /// R26).
+    swap_chain: Option<IDXGISwapChain1>,
     render_target: Option<ID3D11Texture2D>,
     render_target_view: Option<ID3D11RenderTargetView>,
     depth_stencil_texture: ID3D11Texture2D,
@@ -187,7 +192,12 @@ impl DirectXRenderer {
             let composition = DirectComposition::new(devices.dxgi_device.as_ref().unwrap(), hwnd)
                 .context("Creating DirectComposition")?;
             composition
-                .set_swap_chain(&resources.swap_chain)
+                .set_swap_chain(
+                    resources
+                        .swap_chain
+                        .as_ref()
+                        .context("a windowed renderer has a swap chain")?,
+                )
                 .context("Setting swap chain for DirectComposition")?;
             Some(composition)
         };
@@ -205,6 +215,38 @@ impl DirectXRenderer {
             height: 1,
             layer_pool: LayerTexturePool::default(),
             pass_viewport: D3D11_VIEWPORT::default(),
+            headless: false,
+            skip_draws: false,
+        })
+    }
+
+    /// A renderer with no window that draws into an offscreen texture, for headless
+    /// rendering and screenshots (Astryx patch R26).
+    #[cfg(feature = "test-support")]
+    pub(crate) fn new_headless(directx_devices: &DirectXDevices) -> Result<Self> {
+        let devices = DirectXRendererDevices::new(directx_devices, true)
+            .context("Creating DirectX devices")?;
+        let atlas = Arc::new(DirectXAtlas::new(&devices.device, &devices.device_context));
+        let resources =
+            DirectXResources::new_headless(&devices, 1, 1).context("Creating DirectX resources")?;
+        let globals = DirectXGlobalElements::new(&devices.device)
+            .context("Creating DirectX global elements")?;
+        let pipelines = DirectXRenderPipelines::new(&devices.device)
+            .context("Creating DirectX render pipelines")?;
+        Ok(DirectXRenderer {
+            hwnd: HWND::default(),
+            atlas,
+            devices: Some(devices),
+            resources: Some(resources),
+            globals,
+            pipelines,
+            direct_composition: None,
+            font_info: Self::get_font_info(),
+            width: 1,
+            height: 1,
+            layer_pool: LayerTexturePool::default(),
+            pass_viewport: D3D11_VIEWPORT::default(),
+            headless: true,
             skip_draws: false,
         })
     }
@@ -283,13 +325,17 @@ impl DirectXRenderer {
 
     #[inline]
     fn present(&mut self) -> Result<()> {
-        let result = unsafe {
-            self.resources
-                .as_ref()
-                .expect("resources missing")
-                .swap_chain
-                .Present(0, DXGI_PRESENT(0))
+        // A headless renderer has nothing to present (Astryx patch R26).
+        let Some(swap_chain) = self
+            .resources
+            .as_ref()
+            .expect("resources missing")
+            .swap_chain
+            .as_ref()
+        else {
+            return Ok(());
         };
+        let result = unsafe { swap_chain.Present(0, DXGI_PRESENT(0)) };
         result.ok().context("Presenting swap chain failed")
     }
 
@@ -330,13 +376,17 @@ impl DirectXRenderer {
 
         let devices = DirectXRendererDevices::new(directx_devices, disable_direct_composition)
             .context("Recreating DirectX devices")?;
-        let resources = DirectXResources::new(
-            &devices,
-            self.width,
-            self.height,
-            self.hwnd,
-            disable_direct_composition,
-        )
+        let resources = if self.headless {
+            DirectXResources::new_headless(&devices, self.width, self.height)
+        } else {
+            DirectXResources::new(
+                &devices,
+                self.width,
+                self.height,
+                self.hwnd,
+                disable_direct_composition,
+            )
+        }
         .context("Creating DirectX resources")?;
         let globals = DirectXGlobalElements::new(&devices.device)
             .context("Creating DirectXGlobalElements")?;
@@ -348,7 +398,12 @@ impl DirectXRenderer {
         } else {
             let composition =
                 DirectComposition::new(devices.dxgi_device.as_ref().unwrap(), self.hwnd)?;
-            composition.set_swap_chain(&resources.swap_chain)?;
+            composition.set_swap_chain(
+                resources
+                    .swap_chain
+                    .as_ref()
+                    .context("a windowed renderer has a swap chain")?,
+            )?;
             Some(composition)
         };
 
@@ -864,17 +919,18 @@ impl DirectXRenderer {
         // The app might have moved to a monitor that's attached to a different graphics device.
         // When a graphics device is removed or reset, the desktop resolution often changes, resulting in a window size change.
         // But here we just return the error, because we are handling device lost scenarios elsewhere.
-        unsafe {
-            resources
-                .swap_chain
-                .ResizeBuffers(
-                    BUFFER_COUNT as u32,
-                    width,
-                    height,
-                    RENDER_TARGET_FORMAT,
-                    DXGI_SWAP_CHAIN_FLAG(0),
-                )
-                .context("Failed to resize swap chain")?;
+        if let Some(swap_chain) = resources.swap_chain.as_ref() {
+            unsafe {
+                swap_chain
+                    .ResizeBuffers(
+                        BUFFER_COUNT as u32,
+                        width,
+                        height,
+                        RENDER_TARGET_FORMAT,
+                        DXGI_SWAP_CHAIN_FLAG(0),
+                    )
+                    .context("Failed to resize swap chain")?;
+            }
         }
 
         resources.recreate_resources(devices, width, height)?;
@@ -1204,11 +1260,32 @@ impl DirectXResources {
             depth_stencil_texture,
             depth_stencil_view,
             viewport,
-        ) = create_resources(devices, &swap_chain, width, height)?;
+        ) = create_resources(devices, Some(&swap_chain), width, height)?;
         set_rasterizer_state(&devices.device, &devices.device_context)?;
 
         Ok(Self {
-            swap_chain,
+            swap_chain: Some(swap_chain),
+            render_target: Some(render_target),
+            render_target_view,
+            depth_stencil_texture,
+            depth_stencil_view,
+            viewport,
+        })
+    }
+
+    /// Resources that draw into an offscreen texture, with no swap chain (Astryx patch
+    /// R26).
+    pub fn new_headless(devices: &DirectXRendererDevices, width: u32, height: u32) -> Result<Self> {
+        let (
+            render_target,
+            render_target_view,
+            depth_stencil_texture,
+            depth_stencil_view,
+            viewport,
+        ) = create_resources(devices, None, width, height)?;
+        set_rasterizer_state(&devices.device, &devices.device_context)?;
+        Ok(Self {
+            swap_chain: None,
             render_target: Some(render_target),
             render_target_view,
             depth_stencil_texture,
@@ -1230,7 +1307,7 @@ impl DirectXResources {
             depth_stencil_texture,
             depth_stencil_view,
             viewport,
-        ) = create_resources(devices, &self.swap_chain, width, height)?;
+        ) = create_resources(devices, self.swap_chain.as_ref(), width, height)?;
         self.render_target = Some(render_target);
         self.render_target_view = render_target_view;
         self.depth_stencil_texture = depth_stencil_texture;
@@ -2001,7 +2078,7 @@ fn create_swap_chain(
 #[inline]
 fn create_resources(
     devices: &DirectXRendererDevices,
-    swap_chain: &IDXGISwapChain1,
+    swap_chain: Option<&IDXGISwapChain1>,
     width: u32,
     height: u32,
 ) -> Result<(
@@ -2011,8 +2088,10 @@ fn create_resources(
     Option<ID3D11DepthStencilView>,
     D3D11_VIEWPORT,
 )> {
-    let (render_target, render_target_view) =
-        create_render_target_and_its_view(swap_chain, &devices.device)?;
+    let (render_target, render_target_view) = match swap_chain {
+        Some(swap_chain) => create_render_target_and_its_view(swap_chain, &devices.device)?,
+        None => create_offscreen_render_target(&devices.device, width, height)?,
+    };
     let (depth_stencil_texture, depth_stencil_view) =
         create_depth_stencil_texture_and_view(&devices.device, width, height)?;
     let viewport = set_viewport(&devices.device_context, width as f32, height as f32);
@@ -2023,6 +2102,36 @@ fn create_resources(
         depth_stencil_view,
         viewport,
     ))
+}
+
+/// A texture to draw into instead of a swap chain's buffer, in the swap chain's format
+/// (Astryx patch R26).
+fn create_offscreen_render_target(
+    device: &ID3D11Device,
+    width: u32,
+    height: u32,
+) -> Result<(ID3D11Texture2D, Option<ID3D11RenderTargetView>)> {
+    let desc = D3D11_TEXTURE2D_DESC {
+        Width: width,
+        Height: height,
+        MipLevels: 1,
+        ArraySize: 1,
+        Format: RENDER_TARGET_FORMAT,
+        SampleDesc: DXGI_SAMPLE_DESC {
+            Count: 1,
+            Quality: 0,
+        },
+        Usage: D3D11_USAGE_DEFAULT,
+        BindFlags: (D3D11_BIND_RENDER_TARGET.0 | D3D11_BIND_SHADER_RESOURCE.0) as u32,
+        CPUAccessFlags: 0,
+        MiscFlags: 0,
+    };
+    let mut texture = None;
+    unsafe { device.CreateTexture2D(&desc, None, Some(&mut texture))? };
+    let texture = texture.context("creating the offscreen render target")?;
+    let mut render_target_view = None;
+    unsafe { device.CreateRenderTargetView(&texture, None, Some(&mut render_target_view))? };
+    Ok((texture, render_target_view))
 }
 
 #[inline]
@@ -2542,5 +2651,56 @@ pub(crate) mod shader_resources {
                 ShaderModule::LayerBlur => "layer_blur",
             }
         }
+    }
+}
+
+/// A DirectX renderer with no window: it draws scenes into an offscreen texture and reads
+/// them back as images, for headless rendering and screenshots (Astryx patch R26). The
+/// Windows counterpart of macOS's `MetalHeadlessRenderer` and Linux's
+/// `WgpuHeadlessRenderer`.
+#[cfg(feature = "test-support")]
+pub struct DirectXHeadlessRenderer {
+    renderer: DirectXRenderer,
+}
+
+#[cfg(feature = "test-support")]
+impl DirectXHeadlessRenderer {
+    /// A renderer on the system's default adapter.
+    pub fn new() -> Result<Self> {
+        let devices = DirectXDevices::new().context("Creating DirectX devices")?;
+        Ok(Self {
+            renderer: DirectXRenderer::new_headless(&devices)?,
+        })
+    }
+}
+
+#[cfg(feature = "test-support")]
+impl gpui::PlatformHeadlessRenderer for DirectXHeadlessRenderer {
+    fn render_scene_to_image(
+        &mut self,
+        scene: &Scene,
+        size: Size<DevicePixels>,
+    ) -> Result<image::RgbaImage> {
+        anyhow::ensure!(
+            size.width.0 > 0 && size.height.0 > 0,
+            "invalid headless render target size: {size:?}"
+        );
+        self.renderer.resize(size)?;
+        self.renderer
+            .render_to_image(scene, WindowBackgroundAppearance::Opaque)
+    }
+
+    fn render_scene(&mut self, scene: &Scene, size: Size<DevicePixels>) -> Result<()> {
+        anyhow::ensure!(
+            size.width.0 > 0 && size.height.0 > 0,
+            "invalid headless render target size: {size:?}"
+        );
+        self.renderer.resize(size)?;
+        self.renderer
+            .render(scene, WindowBackgroundAppearance::Opaque)
+    }
+
+    fn sprite_atlas(&self) -> Arc<dyn PlatformAtlas> {
+        self.renderer.sprite_atlas()
     }
 }
