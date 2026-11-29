@@ -47,6 +47,9 @@ pub(crate) struct TestPlatform {
     screen_capture_sources: RefCell<Vec<TestScreenCaptureSource>>,
     /// Whether test windows draw offscreen layers (Astryx patch R3).
     offscreen_layers: Cell<bool>,
+    /// Whether scrollbars hide until their element scrolls (Astryx patch R26); tests see
+    /// them always, as before.
+    auto_hide_scrollbars: Cell<bool>,
     pub opened_url: RefCell<Option<String>>,
     pub opened_path: RefCell<Option<PathBuf>>,
     pub(crate) system_notifications: RefCell<TestSystemNotifications>,
@@ -264,6 +267,7 @@ impl TestPlatform {
             native_pickers: Default::default(),
             screen_capture_sources: Default::default(),
             offscreen_layers: Cell::new(true),
+            auto_hide_scrollbars: Cell::new(false),
             active_cursor: Default::default(),
             displays: RefCell::new(vec![TestDisplay::new()]),
             displays_changed_callback: Default::default(),
@@ -393,6 +397,12 @@ impl TestPlatform {
 
     /// Whether test windows draw offscreen layers (Astryx patch R3). On by
     /// default, so scenes hold layers as on DirectX and wgpu.
+    /// Whether scrollbars hide until their element scrolls, as on most desktops, or show
+    /// always (Astryx patch R26).
+    pub(crate) fn set_auto_hide_scrollbars(&self, auto_hide: bool) {
+        self.auto_hide_scrollbars.set(auto_hide);
+    }
+
     pub(crate) fn set_offscreen_layers_supported(&self, supported: bool) {
         self.offscreen_layers.set(supported);
     }
@@ -858,7 +868,7 @@ impl Platform for TestPlatform {
     }
 
     fn should_auto_hide_scrollbars(&self) -> bool {
-        false
+        self.auto_hide_scrollbars.get()
     }
 
     fn read_from_clipboard(&self) -> Option<ClipboardItem> {
