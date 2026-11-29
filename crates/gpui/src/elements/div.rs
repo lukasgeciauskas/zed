@@ -3016,6 +3016,32 @@ impl Interactivity {
                 } else {
                     style.element_transform(bounds, window.rem_size())
                 };
+                // Astryx patch R2: an element with a layer of its own (a mask, an opacity, a
+                // filter) blurs what is behind the layer, masked and faded as the layer is.
+                let mut style = style;
+                if let (Some(radius), Some(effects)) = (style.backdrop_blur, layer_effects.as_ref())
+                {
+                    let corner_radii = style
+                        .corner_radii
+                        .to_pixels(window.rem_size())
+                        .clamp_radii_for_quad_size(bounds.size);
+                    let mask = match &effects.mask {
+                        Some(crate::LayerMask::Linear(mask)) => Some(mask),
+                        _ => None,
+                    };
+                    window.with_element_transform(transform, |window| {
+                        window.with_element_opacity(style.opacity, |window| {
+                            window.paint_backdrop_blur_masked(
+                                bounds,
+                                corner_radii,
+                                radius,
+                                mask,
+                                effects.opacity,
+                            )
+                        })
+                    });
+                    style.backdrop_blur = None;
+                }
                 let retain_layer = self.retain_layer.clone();
                 window.with_optional_offscreen_layer(
                     retain_layer,

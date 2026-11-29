@@ -848,6 +848,14 @@ impl DirectXRenderer {
                         radii.bottom_right.0,
                         radii.bottom_left.0,
                     ],
+                    mask_gradient: [
+                        blur.mask_gradient[0],
+                        blur.mask_gradient[1],
+                        blur.mask_gradient[2],
+                        0.0,
+                    ],
+                    mask_stops: pair_mask_stops(&blur.mask_stops),
+                    mask_stop_count: blur.mask_stop_count,
                     ..LayerParams::default()
                 };
                 update_buffer(
@@ -1813,12 +1821,7 @@ impl LayerParams {
         let has_mask = mask.is_some();
         let filter = &layer.filter;
         let [[a, b], [c, d]] = composite.transformation.rotation_scale;
-        let mut mask_stops = [[0.0; 4]; 4];
-        for (index, stop) in filter.mask_stops.iter().enumerate() {
-            let pair = &mut mask_stops[index / 2];
-            pair[(index % 2) * 2] = stop[0];
-            pair[(index % 2) * 2 + 1] = stop[1];
-        }
+        let mask_stops = pair_mask_stops(&filter.mask_stops);
         let clip = composite.content_mask.bounds;
         Self {
             region: [
@@ -1852,6 +1855,17 @@ impl LayerParams {
             ..Self::default()
         }
     }
+}
+
+/// A mask's `(parameter, alpha)` stops two to a `float4`, as the shader reads them.
+fn pair_mask_stops(stops: &[[f32; 2]; gpui::MAX_LAYER_MASK_STOPS]) -> [[f32; 4]; 4] {
+    let mut paired = [[0.0; 4]; 4];
+    for (index, stop) in stops.iter().enumerate() {
+        let pair = &mut paired[index / 2];
+        pair[(index % 2) * 2] = stop[0];
+        pair[(index % 2) * 2 + 1] = stop[1];
+    }
+    paired
 }
 
 /// The shaders and fixed state of an offscreen layer pass: compositing or

@@ -5617,9 +5617,32 @@ impl Window {
         corner_radii: Corners<Pixels>,
         radius: Pixels,
     ) {
+        self.paint_backdrop_blur_masked(bounds, corner_radii, radius, None, 1.0);
+    }
+
+    /// [`Self::paint_backdrop_blur`] for an element whose own offscreen layer would hide
+    /// what is behind it: painted before the layer, with the layer's linear mask and
+    /// opacity (Astryx patch R2).
+    pub(crate) fn paint_backdrop_blur_masked(
+        &mut self,
+        bounds: Bounds<Pixels>,
+        corner_radii: Corners<Pixels>,
+        radius: Pixels,
+        mask: Option<&crate::LinearMask>,
+        opacity: f32,
+    ) {
         self.invalidator.debug_assert_paint();
         if radius <= px(0.) || bounds.is_empty() {
             return;
+        }
+        let mut filter = crate::LayerFilter::default();
+        if let Some(mask) = mask {
+            mask.resolve(
+                bounds,
+                self.element_transform(),
+                self.scale_factor(),
+                &mut filter,
+            );
         }
         let transform = self.element_transform();
         let (bounds, corner_radii) = if transform.is_identity() {
@@ -5637,7 +5660,10 @@ impl Window {
             content_mask: self.snapped_content_mask(),
             corner_radii: corner_radii.scale(scale),
             sigma: radius.0 * scale,
-            opacity: self.element_opacity(),
+            opacity: self.element_opacity() * opacity,
+            mask_gradient: filter.mask_gradient,
+            mask_stops: filter.mask_stops,
+            mask_stop_count: filter.mask_stop_count,
         };
         self.next_frame.scene.insert_primitive(blur);
     }
