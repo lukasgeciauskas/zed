@@ -608,6 +608,9 @@ pub(crate) struct TextMeasure {
     line_height: Pixels,
     scale_factor: f32,
     font_generation: usize,
+    /// Whether the text lays out right to left, where `Truncate` cuts the start
+    /// (Astryx patch R27).
+    rtl: bool,
     element_state: TextLayout,
 }
 
@@ -622,6 +625,7 @@ impl TextMeasure {
             || self.font_generation != previous.font_generation
             || self.runs != previous.runs
             || self.text_style != previous.text_style
+            || self.rtl != previous.rtl
         {
             return false;
         }
@@ -666,6 +670,7 @@ impl TextMeasure {
             text_style,
             font_size,
             line_height,
+            rtl,
             element_state,
             ..
         } = self;
@@ -691,6 +696,10 @@ impl TextMeasure {
                 });
 
                 match text_overflow {
+                    // Right to left the ellipsis takes the line's end edge, the left, as
+                    // Chrome's `text-overflow: ellipsis` does there: a run laid out left to
+                    // right keeps its end (Astryx patch R27).
+                    TextOverflow::Truncate(s) if *rtl => (width, s, TruncateFrom::Start),
                     TextOverflow::Truncate(s) => (width, s, TruncateFrom::End),
                     TextOverflow::TruncateStart(s) => (width, s, TruncateFrom::Start),
                     TextOverflow::TruncateMiddle(s) => (width, s, TruncateFrom::Middle),
@@ -867,6 +876,7 @@ impl TextLayout {
             line_height,
             scale_factor: window.scale_factor(),
             font_generation: window.text_system().font_generation(),
+            rtl: window.layout_direction() == crate::TextDirection::Rtl,
             element_state: self.clone(),
         }
     }

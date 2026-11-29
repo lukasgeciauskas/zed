@@ -2676,7 +2676,13 @@ impl Interactivity {
                 }
 
                 let style = self.compute_style_internal(None, element_state.as_mut(), window, cx);
-                let layout_id = f(style, window, cx);
+                // The element's children lay out in the direction it sets (Astryx patch R27).
+                let layout_id = match style.text_direction {
+                    Some(direction) => {
+                        window.with_layout_direction(direction, |window| f(style, window, cx))
+                    }
+                    None => f(style, window, cx),
+                };
                 (layout_id, element_state)
             },
         )
