@@ -709,6 +709,14 @@ pub struct BackdropBlur {
     pub sigma: f32,
     /// The element's opacity: the blurred copy fades with it.
     pub opacity: f32,
+    /// The element's linear mask, as an offscreen layer's (`LayerFilter::mask_gradient`):
+    /// the gradient's parameter at a device pixel `p` is `p.x * g[0] + p.y * g[1] +
+    /// g[2]`.
+    pub mask_gradient: [f32; 3],
+    /// The mask's `(parameter, alpha)` stops, in order.
+    pub mask_stops: [[f32; 2]; MAX_LAYER_MASK_STOPS],
+    /// How many of `mask_stops` are used; zero for no mask.
+    pub mask_stop_count: u32,
 }
 
 impl From<BackdropBlur> for Primitive {
@@ -2045,6 +2053,9 @@ mod tests {
             corner_radii: Corners::default(),
             sigma: 4.,
             opacity: 1.,
+            mask_gradient: [0.; 3],
+            mask_stops: [[0.; 2]; MAX_LAYER_MASK_STOPS],
+            mask_stop_count: 0,
         }
     }
 

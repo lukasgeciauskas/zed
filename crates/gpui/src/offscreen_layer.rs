@@ -293,7 +293,7 @@ impl LinearMask {
 
     /// Writes the gradient into `filter`, mapped from element coordinates to
     /// the device pixels of the layer's content.
-    fn resolve(
+    pub(crate) fn resolve(
         &self,
         bounds: Bounds<Pixels>,
         element_transform: ElementTransform,
