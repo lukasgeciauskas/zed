@@ -114,10 +114,36 @@ pub fn current_headless_renderer() -> anyhow::Result<Option<Box<dyn gpui::Platfo
             .map(|renderer| Some(Box::new(renderer) as Box<dyn gpui::PlatformHeadlessRenderer>))
     }
 
-    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    // DirectX into an offscreen texture (Astryx patch R26).
+    #[cfg(target_os = "windows")]
+    {
+        gpui_windows::DirectXHeadlessRenderer::new()
+            .map(|renderer| Some(Box::new(renderer) as Box<dyn gpui::PlatformHeadlessRenderer>))
+    }
+
+    #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
     {
         Ok(None)
     }
+}
+
+/// The current platform's text system for a headless app context, built once per thread
+/// (Astryx patch R26). On Windows it is DirectWrite on its own, with no platform around it.
+#[cfg(feature = "test-support")]
+pub fn headless_text_system() -> std::sync::Arc<dyn gpui::PlatformTextSystem> {
+    thread_local! {
+        static TEXT_SYSTEM: std::sync::Arc<dyn gpui::PlatformTextSystem> = {
+            #[cfg(target_os = "windows")]
+            {
+                gpui_windows::headless_text_system().expect("creating the DirectWrite text system")
+            }
+            #[cfg(not(target_os = "windows"))]
+            {
+                current_platform(true).text_system()
+            }
+        };
+    }
+    TEXT_SYSTEM.with(|text_system| text_system.clone())
 }
 
 #[cfg(all(test, target_os = "macos"))]
@@ -227,5 +253,133 @@ mod tests {
 
         // Now the task should have run
         assert!(*task_ran.borrow());
+    }
+}
+
+/// Rendering with no window on Windows (Astryx patch R26).
+#[cfg(all(test, target_os = "windows", feature = "test-support"))]
+mod windows_headless_tests {
+    use super::*;
+    use gpui::{
+        AppContext as _, Context, HeadlessAppContext, IntoElement, ParentElement as _, Render,
+        Styled as _, Window, div, px, rgb, size,
+    };
+    use std::sync::Arc;
+
+    struct Page;
+
+    impl Render for Page {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div()
+                .size_full()
+                .bg(rgb(0xff0000))
+                .child(div().w(px(10.)).h(px(10.)).bg(rgb(0x0000ff)))
+        }
+    }
+
+    #[test]
+    fn renders_a_scene_without_a_window() {
+        let mut cx = HeadlessAppContext::with_platform(
+            headless_text_system(),
+            Arc::new(()),
+            current_headless_renderer,
+        );
+        let window = cx
+            .open_window(size(px(64.), px(32.)), |_, cx| cx.new(|_| Page))
+            .unwrap();
+        cx.run_until_parked();
+        // The test window's scale factor is 2.
+        let image = cx.capture_screenshot(window.into()).unwrap();
+        assert_eq!(image.dimensions(), (128, 64));
+        assert_eq!(image.get_pixel(80, 40).0, [255, 0, 0, 255]);
+        assert_eq!(image.get_pixel(6, 6).0, [0, 0, 255, 255]);
+        // A second frame at another size resizes the target.
+        cx.update_window(window.into(), |_, window, _| window.refresh())
+            .unwrap();
+        cx.run_until_parked();
+        cx.simulate_window_scale_factor_change(window.into(), 1.0);
+        cx.run_until_parked();
+        let again = cx.capture_screenshot(window.into()).unwrap();
+        assert_eq!(again.dimensions(), (64, 32));
+        assert_eq!(again.get_pixel(3, 3).0, [0, 0, 255, 255]);
+    }
+    struct Toggle {
+        on: bool,
+    }
+
+    impl Render for Toggle {
+        fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            use gpui::{InteractiveElement as _, StatefulInteractiveElement as _};
+            div().size_full().bg(rgb(0xffffff)).child(
+                div()
+                    .id("press")
+                    .debug_selector(|| "press".into())
+                    .role(gpui::Role::Button)
+                    .aria_label("Press")
+                    .w(px(20.))
+                    .h(px(20.))
+                    .bg(if self.on {
+                        rgb(0x00ff00)
+                    } else {
+                        rgb(0x0000ff)
+                    })
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.on = !this.on;
+                        cx.notify();
+                    })),
+            )
+        }
+    }
+
+    #[test]
+    fn finds_clicks_and_reads_an_element_without_a_window() {
+        use gpui::{Modifiers, MouseButton, MouseDownEvent, MouseUpEvent, PlatformInput};
+        let mut cx = HeadlessAppContext::with_platform(
+            headless_text_system(),
+            Arc::new(()),
+            current_headless_renderer,
+        );
+        let window = cx
+            .open_window(size(px(64.), px(32.)), |_, cx| {
+                cx.new(|_| Toggle { on: false })
+            })
+            .unwrap();
+        let any: gpui::AnyWindowHandle = window.into();
+        cx.run_until_parked();
+        assert!(cx.activate_accessibility(any));
+        cx.update_window(any, |_, window, _| window.refresh())
+            .unwrap();
+        cx.simulate_scheduled_frame(any);
+        cx.run_until_parked();
+        let tree = cx.accessibility_tree(any).expect("an accessibility tree");
+        assert!(
+            tree.nodes
+                .iter()
+                .any(|(_, node)| node.label() == Some("Press")),
+            "{tree:?}"
+        );
+        let bounds = cx.debug_bounds(any, "press").expect("the button's bounds");
+        let center = bounds.center();
+        for event in [
+            PlatformInput::MouseDown(MouseDownEvent {
+                button: MouseButton::Left,
+                position: center,
+                modifiers: Modifiers::default(),
+                click_count: 1,
+                first_mouse: false,
+            }),
+            PlatformInput::MouseUp(MouseUpEvent {
+                button: MouseButton::Left,
+                position: center,
+                modifiers: Modifiers::default(),
+                click_count: 1,
+            }),
+        ] {
+            cx.simulate_event(any, event);
+        }
+        cx.run_until_parked();
+        cx.simulate_scheduled_frame(any);
+        let image = cx.capture_screenshot(any).unwrap();
+        assert_eq!(image.get_pixel(6, 6).0, [0, 255, 0, 255]);
     }
 }
