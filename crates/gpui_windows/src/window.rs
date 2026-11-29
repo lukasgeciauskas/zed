@@ -604,7 +604,31 @@ impl WindowsWindow {
         this.state.border_offset.update(hwnd)?;
         let placement =
             retrieve_window_placement(hwnd, display, params.bounds, &this.state.border_offset)?;
-        if params.show {
+        if params.show && params.offscreen {
+            // Off every display, as a tool window that is never activated: drawn and
+            // capturable (PrintWindow), never on screen, never in the taskbar.
+            // SetWindowPlacement would pull the window back onto a display;
+            // SetWindowPos does not.
+            let rect = placement.rcNormalPosition;
+            unsafe {
+                let style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+                SetWindowLongPtrW(
+                    hwnd,
+                    GWL_EXSTYLE,
+                    (style | WS_EX_TOOLWINDOW.0 as isize | WS_EX_NOACTIVATE.0 as isize)
+                        & !(WS_EX_APPWINDOW.0 as isize),
+                );
+                SetWindowPos(
+                    hwnd,
+                    None,
+                    -32000 + 2000,
+                    -32000 + 2000,
+                    rect.right - rect.left,
+                    rect.bottom - rect.top,
+                    SWP_NOACTIVATE | SWP_NOZORDER | SWP_SHOWWINDOW | SWP_FRAMECHANGED,
+                )?;
+            }
+        } else if params.show {
             let mut placement = placement;
             if !params.focus {
                 placement.showCmd = SW_SHOWNOACTIVATE.0 as u32;
