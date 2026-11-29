@@ -696,10 +696,15 @@ impl TextMeasure {
                 });
 
                 match text_overflow {
-                    // Right to left the ellipsis takes the line's end edge, the left, as
-                    // Chrome's `text-overflow: ellipsis` does there: a run laid out left to
-                    // right keeps its end (Astryx patch R27).
-                    TextOverflow::Truncate(s) if *rtl => (width, s, TruncateFrom::Start),
+                    // Right to left a single line's ellipsis takes its end edge, the left,
+                    // as Chrome's `text-overflow: ellipsis` does there: a run laid out left
+                    // to right keeps its end (Astryx patch R27). A clamped paragraph keeps
+                    // its first lines as Chrome does, cut at the end.
+                    TextOverflow::Truncate(s)
+                        if *rtl && text_style.line_clamp.is_none_or(|lines| lines <= 1) =>
+                    {
+                        (width, s, TruncateFrom::Start)
+                    }
                     TextOverflow::Truncate(s) => (width, s, TruncateFrom::End),
                     TextOverflow::TruncateStart(s) => (width, s, TruncateFrom::Start),
                     TextOverflow::TruncateMiddle(s) => (width, s, TruncateFrom::Middle),
