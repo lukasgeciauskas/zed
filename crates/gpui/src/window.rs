@@ -803,6 +803,16 @@ impl HitboxId {
     }
 }
 
+/// A scroll gesture under way (Astryx patch R37): the scroller it latched to, whether a
+/// trackpad is between its `Started` and `Ended`, and when its last event came.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct ScrollGesture {
+    /// The scroller that took the gesture's first movement, by its offset cell's address.
+    pub(crate) target: Option<usize>,
+    pub(crate) touching: bool,
+    pub(crate) last: Instant,
+}
+
 impl HitboxId {
     /// Checks if the hitbox with this ID is currently hovered. Returns `false` during keyboard
     /// input modality so that keyboard navigation suppresses hover highlights. Except when handling
@@ -1403,6 +1413,8 @@ pub struct Window {
     last_input_modality: InputModality,
     /// Whether a key press hides hover (the app's setting, Astryx patch R36).
     pub(crate) keyboard_hides_hover: Rc<Cell<bool>>,
+    /// The scroll gesture under way and the scroller it latched to (Astryx patch R37).
+    pub(crate) scroll_gesture: Option<ScrollGesture>,
     touch_gestures: TouchGestureRecognizer,
     touch_prediction_enabled: bool,
     long_press_timer: Option<Task<()>>,
@@ -2618,6 +2630,7 @@ impl Window {
             window_profiler: profiler::WindowProfiler::new(handle.window_id())?,
             last_input_modality: InputModality::Mouse,
             keyboard_hides_hover: cx.keyboard_hides_hover.clone(),
+            scroll_gesture: None,
             touch_gestures: TouchGestureRecognizer::new(
                 cx.platform
                     .gestures()
@@ -4114,6 +4127,37 @@ impl Window {
     pub fn focused_element_bounds(&self) -> Option<Bounds<Pixels>> {
         let focus = self.focus?;
         self.rendered_frame.focus_bounds(focus)
+    }
+
+    /// Astryx patch R37: keeps the gesture `event` belongs to, as browsers latch one. A
+    /// trackpad's gesture runs from its `Started` to its `Ended`, and its momentum after
+    /// it continues it while events keep coming within 100 ms of each other (Chromium's
+    /// phase handler waits as long for momentum to begin); a wheel without phases keeps
+    /// one gesture while its events come within 500 ms of each other (Chromium's
+    /// `kDefaultMouseWheelLatchingTransaction`).
+    fn track_scroll_gesture(&mut self, event: &crate::ScrollEvent, cx: &App) {
+        let now = cx.background_executor().now();
+        let gap = if event.delta.precise() {
+            Duration::from_millis(100)
+        } else {
+            Duration::from_millis(500)
+        };
+        let ongoing = match (self.scroll_gesture, event.touch_phase) {
+            (_, crate::TouchPhase::Started) | (None, _) => None,
+            (Some(gesture), _) => (gesture.touching
+                || now.saturating_duration_since(gesture.last) <= gap)
+                .then_some(gesture),
+        };
+        let touching = match event.touch_phase {
+            crate::TouchPhase::Started => true,
+            crate::TouchPhase::Ended | crate::TouchPhase::Cancelled => false,
+            crate::TouchPhase::Moved => ongoing.is_some_and(|gesture| gesture.touching),
+        };
+        self.scroll_gesture = Some(ScrollGesture {
+            target: ongoing.and_then(|gesture| gesture.target),
+            touching,
+            last: now,
+        });
     }
 
     /// The focus handles of the elements that painted inside `bounds` in the last frame, in
@@ -7041,6 +7085,7 @@ impl Window {
             PlatformInput::Scroll(scroll_wheel) => {
                 self.mouse_position = scroll_wheel.position;
                 self.modifiers = scroll_wheel.modifiers;
+                self.track_scroll_gesture(&scroll_wheel, cx);
                 PlatformInput::Scroll(scroll_wheel)
             }
             PlatformInput::Pinch(pinch) => {

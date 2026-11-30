@@ -272,12 +272,21 @@ mod tests {
         (cx, outer, inner)
     }
 
+    /// One scroll event of its own: a gesture of one event, well apart from the last (a
+    /// gesture latches, Astryx patch R37).
     fn wheel(cx: &mut crate::VisualTestContext, at: Point<Pixels>, dy: f32) {
+        cx.executor()
+            .advance_clock(std::time::Duration::from_millis(600));
+        scroll(cx, at, dy, TouchPhase::Moved);
+    }
+
+    /// A scroll event right after the last, in `phase`.
+    fn scroll(cx: &mut crate::VisualTestContext, at: Point<Pixels>, dy: f32, phase: TouchPhase) {
         cx.simulate_event(ScrollEvent {
             position: at,
             delta: ScrollDelta::Pixels(point(px(0.), px(dy))),
             modifiers: Modifiers::default(),
-            touch_phase: TouchPhase::Moved,
+            touch_phase: phase,
             ..Default::default()
         });
         cx.run_until_parked();
@@ -299,6 +308,101 @@ mod tests {
         // At the edge, the scroll chains to the page.
         wheel(cx, over_inner, -40.);
         assert_eq!(outer.offset().y, px(-40.));
+    }
+
+    // Astryx patch R37: browsers latch a gesture to the scroller that took its first
+    // movement, so a trackpad gesture that reaches an inner box's edge stops there.
+    #[crate::test]
+    fn a_gesture_stays_with_the_box_it_started_in(cx: &mut TestAppContext) {
+        let (cx, outer, inner) = nested(cx, false, 20);
+        let over_inner = point(px(50.), px(60.));
+        scroll(cx, over_inner, -50., TouchPhase::Started);
+        scroll(cx, over_inner, -1000., TouchPhase::Moved);
+        scroll(cx, over_inner, -40., TouchPhase::Moved);
+        assert_eq!(inner.offset().y, px(-300.));
+        assert_eq!(
+            outer.offset().y,
+            px(0.),
+            "the gesture stayed with the inner box"
+        );
+        // Its momentum after the lift is the same gesture.
+        scroll(cx, over_inner, 0., TouchPhase::Ended);
+        scroll(cx, over_inner, -40., TouchPhase::Moved);
+        assert_eq!(outer.offset().y, px(0.), "momentum stays too");
+        // A new gesture at the edge goes on to the page, and latches there.
+        scroll(cx, over_inner, -40., TouchPhase::Started);
+        assert_eq!(outer.offset().y, px(-40.));
+        scroll(cx, over_inner, 60., TouchPhase::Moved);
+        assert_eq!(
+            inner.offset().y,
+            px(-300.),
+            "the inner box no longer takes it"
+        );
+        assert_eq!(outer.offset().y, px(0.));
+    }
+
+    // Astryx patch R37: the latched box keeps scrolling when the pointer leaves it.
+    #[crate::test]
+    fn the_latched_box_follows_its_gesture_off_it(cx: &mut TestAppContext) {
+        let (cx, outer, inner) = nested(cx, false, 20);
+        scroll(cx, point(px(50.), px(60.)), -50., TouchPhase::Started);
+        scroll(cx, point(px(150.), px(180.)), -30., TouchPhase::Moved);
+        assert_eq!(inner.offset().y, px(-80.));
+        assert_eq!(outer.offset().y, px(0.));
+    }
+
+    // Astryx patch R37: momentum more than 100 ms after the last event, or a wheel more
+    // than 500 ms after its last turn, starts a gesture of its own.
+    #[crate::test]
+    fn a_gesture_ends_after_a_pause(cx: &mut TestAppContext) {
+        let (cx, outer, inner) = nested(cx, false, 20);
+        let over_inner = point(px(50.), px(60.));
+        scroll(cx, over_inner, -1000., TouchPhase::Started);
+        scroll(cx, over_inner, 0., TouchPhase::Ended);
+        cx.executor()
+            .advance_clock(std::time::Duration::from_millis(150));
+        scroll(cx, over_inner, -40., TouchPhase::Moved);
+        assert_eq!(inner.offset().y, px(-300.));
+        assert_eq!(outer.offset().y, px(-40.), "a pause ended the gesture");
+        // A mouse wheel, in lines: its turns 300 ms apart are one gesture.
+        let line = |cx: &mut crate::VisualTestContext, at: Point<Pixels>, lines: f32| {
+            cx.simulate_event(ScrollEvent {
+                position: at,
+                delta: ScrollDelta::Lines(point(0., lines)),
+                modifiers: Modifiers::default(),
+                touch_phase: TouchPhase::Moved,
+                ..Default::default()
+            });
+            cx.run_until_parked();
+        };
+        cx.executor()
+            .advance_clock(std::time::Duration::from_millis(600));
+        let over_outer = point(px(150.), px(10.));
+        line(cx, over_outer, 10.);
+        assert_eq!(
+            outer.offset().y,
+            px(0.),
+            "the page scrolled back to its top"
+        );
+        // The inner box could scroll up, but the wheel's turn 300 ms later stays with the
+        // page, which is at its top.
+        cx.executor()
+            .advance_clock(std::time::Duration::from_millis(300));
+        line(cx, over_inner, 1.);
+        assert_eq!(
+            inner.offset().y,
+            px(-300.),
+            "the wheel stayed with the page"
+        );
+        assert_eq!(outer.offset().y, px(0.));
+        // 600 ms later it is a gesture of its own.
+        cx.executor()
+            .advance_clock(std::time::Duration::from_millis(600));
+        line(cx, over_inner, 1.);
+        assert!(
+            inner.offset().y > px(-300.),
+            "a new turn scrolls the inner box"
+        );
     }
 
     #[crate::test]
