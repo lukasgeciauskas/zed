@@ -1116,6 +1116,9 @@ pub(crate) struct Frame {
         Bounds<Pixels>,
         Rc<[Rc<dyn Fn(&crate::ClickEvent, &mut Window, &mut App) + 'static>]>,
     )>,
+    /// The text each element painted, for `Window::text_content` and the accessibility
+    /// tree (Astryx patch R41).
+    pub(crate) text: crate::text_content::FrameText,
 }
 
 #[derive(Clone, Default)]
@@ -1140,6 +1143,7 @@ pub(crate) struct PaintIndex {
     tab_handle_index: usize,
     focus_bounds_index: usize,
     programmatic_clicks_index: usize,
+    text_index: crate::text_content::FrameTextIndex,
     line_layout_index: LineLayoutIndex,
 }
 
@@ -1183,6 +1187,7 @@ impl Frame {
             tab_stops: TabStopMap::default(),
             focus_bounds: Vec::new(),
             programmatic_clicks: Vec::new(),
+            text: Default::default(),
         }
     }
 
@@ -1212,6 +1217,7 @@ impl Frame {
         self.tab_stops.clear();
         self.focus_bounds.clear();
         self.programmatic_clicks.clear();
+        self.text.clear();
         self.focus = None;
 
         #[cfg(any(test, feature = "test-support"))]
@@ -1358,6 +1364,10 @@ pub struct Window {
     pub(crate) claimed_touches: FxHashSet<crate::TouchId>,
     /// How many inert elements enclose the one drawing (Astryx patch R20).
     pub(crate) inert_depth: usize,
+    /// How many `aria_hidden` elements enclose the one drawing (Astryx patch R41).
+    pub(crate) aria_hidden_depth: usize,
+    /// The frame's text record while it paints (Astryx patch R41).
+    pub(crate) text_recorder: crate::text_content::TextRecorder,
     /// Composed element transforms, outermost first (Astryx fork patch R1).
     pub(crate) element_transform_stack: Vec<ElementTransform>,
     /// Whether the renderer draws offscreen layers (Astryx patch R3).
@@ -2591,6 +2601,8 @@ impl Window {
             layout_glides: Default::default(),
             claimed_touches: FxHashSet::default(),
             inert_depth: 0,
+            aria_hidden_depth: 0,
+            text_recorder: Default::default(),
             element_transform_stack: Vec::new(),
             offscreen_layers_supported: false,
             offscreen_depth: 0,
@@ -4554,6 +4566,7 @@ impl Window {
         if self.a11y.is_active() {
             self.a11y.begin_frame();
         }
+        self.reset_text_recorder();
 
         let _inspector_width: Pixels = rems(30.0).to_pixels(self.rem_size());
         let root_size = {
@@ -4665,7 +4678,10 @@ impl Window {
                 tab_stop_count: self.next_frame.tab_stops.tab_stop_count(),
             };
             // clear the builder state regardless
-            let tree_update = self.a11y.end_frame(frame_info);
+            // Astryx patch R41: names and text nodes from the text the frame painted.
+            let tree_update =
+                self.a11y
+                    .end_frame(frame_info, &self.next_frame.text, self.scale_factor);
 
             if should_send_a11y_update {
                 log::debug!(
@@ -4972,6 +4988,7 @@ impl Window {
             tab_handle_index: self.next_frame.tab_stops.paint_index(),
             focus_bounds_index: self.next_frame.focus_bounds.len(),
             programmatic_clicks_index: self.next_frame.programmatic_clicks.len(),
+            text_index: self.text_index(),
             line_layout_index: self.text_system.layout_index(),
         }
     }
@@ -4991,6 +5008,8 @@ impl Window {
                 .iter()
                 .cloned(),
         );
+        // And the text they painted (R41).
+        self.reuse_text(range.start.text_index..range.end.text_index);
         // Cached elements still exist in the frame even when their paint methods don't run.
         #[cfg(any(test, feature = "test-support"))]
         for (selector, bounds) in &self.rendered_frame.debug_bounds_records

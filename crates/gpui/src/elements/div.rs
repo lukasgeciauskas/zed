@@ -823,6 +823,15 @@ pub trait InteractiveElement: Sized {
         self
     }
 
+    /// Hides this element and everything inside it from assistive technology (Astryx patch
+    /// R41), as `aria-hidden="true"`: it leaves the accessibility tree, and no accessible
+    /// name or text node reads its text. It still paints, takes the pointer and keeps its
+    /// tab stops, and its text stays in `Window::text_content`, as in `innerText`.
+    fn aria_hidden(mut self, hidden: bool) -> Self {
+        self.interactivity().aria_hidden = hidden;
+        self
+    }
+
     /// Keeps this element's look after each frame under `id` (Astryx patch
     /// R3): the element is drawn to an offscreen layer that the window keeps,
     /// so [`crate::layer_snapshot`] or [`Window::paint_layer_snapshot`] can
@@ -2190,6 +2199,10 @@ impl Element for Div {
         self.interactivity.inert
     }
 
+    fn is_aria_hidden(&self) -> bool {
+        self.interactivity.aria_hidden
+    }
+
     fn a11y_role(&self) -> Option<accesskit::Role> {
         // Nodes with `GenericContainer` should never be reported to accesskit.
         // Equivalent to an HTML div with no role.
@@ -2581,6 +2594,8 @@ pub struct Interactivity {
     pub(crate) tab_index: Option<isize>,
     /// Astryx patch R20: this element and its subtree are inert.
     pub(crate) inert: bool,
+    /// Astryx patch R41: this element and its subtree are hidden from assistive technology.
+    pub(crate) aria_hidden: bool,
     /// Where this element's offscreen layer is kept for snapshots (Astryx patch R3).
     pub(crate) retain_layer: Option<ElementId>,
     pub(crate) tab_group: bool,
@@ -3068,6 +3083,13 @@ impl Interactivity {
         cx: &mut App,
         f: impl FnOnce(&Style, &mut Window, &mut App),
     ) {
+        // Astryx patch R41: the element's text is found by its `aria_id` name and the focus
+        // handle it tracks.
+        let own_text_span = window.alias_text_span(
+            global_id,
+            self.a11y_name.as_ref(),
+            self.tracked_focus_handle.as_ref().map(|handle| handle.id),
+        );
         self.hovered = hitbox.map(|hitbox| hitbox.is_hovered(window));
         window.with_optional_element_state::<InteractiveElementState, _>(
             global_id,
@@ -3276,7 +3298,12 @@ impl Interactivity {
                                                     });
                                                 window.record_painted_element(element, true);
                                             }
+                                            // Patch R41: the breaks a paragraph, a row or
+                                            // a cell sets around its text.
+                                            let text_role =
+                                                window.enter_text_role(self.override_role);
                                             f(&style, window, cx);
+                                            window.leave_text_role(text_role);
                                             #[cfg(any(test, feature = "test-support"))]
                                             if recording {
                                                 window.leave_painted_element();
@@ -3316,6 +3343,9 @@ impl Interactivity {
                 ((), element_state)
             },
         );
+        if let Some(span) = own_text_span {
+            window.close_text_span(span);
+        }
     }
 
     #[cfg(debug_assertions)]
@@ -5143,6 +5173,10 @@ where
 
     fn is_inert(&self) -> bool {
         self.element.is_inert()
+    }
+
+    fn is_aria_hidden(&self) -> bool {
+        self.element.is_aria_hidden()
     }
 
     fn a11y_role(&self) -> Option<accesskit::Role> {

@@ -61,6 +61,7 @@ mod subscription;
 mod svg_renderer;
 mod tab_stop;
 mod taffy;
+mod text_content;
 mod text_system;
 mod util;
 mod view;
