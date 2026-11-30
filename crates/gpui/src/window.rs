@@ -12580,11 +12580,9 @@ mod hidden_pointer_tests {
     fn open<'a>(cx: &'a mut TestAppContext, idle: &Rc<Cell<bool>>) -> &'a mut VisualTestContext {
         let idle = idle.clone();
         let (_, cx) = cx.add_window_view(move |_, _| Player { idle });
-        cx.update(|window, _| {
-            // The platform's cursor follows only a window under the pointer.
-            window.hovered.set(true);
-            window.active.set(true);
-        });
+        // The platform's cursor follows only a window under the pointer: a simulated move
+        // hovers the test window, as a pointer entering a real one does.
+        cx.update(|window, _| window.active.set(true));
         cx
     }
 
