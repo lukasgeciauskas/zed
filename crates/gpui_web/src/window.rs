@@ -1,4 +1,6 @@
+use crate::a11y::A11yMirror;
 use crate::display::WebDisplay;
+use crate::dom_overlays::WebDomOverlays;
 use crate::events::{
     ClickState, EventListenerHandle, TouchIds, WebEventListeners, is_mac_platform,
 };
@@ -56,6 +58,13 @@ pub(crate) struct WebWindowInner {
     pub(crate) browser_window: web_sys::Window,
     pub(crate) canvas: web_sys::HtmlCanvasElement,
     pub(crate) ime_mirror: ImeMirror,
+    /// The accessibility tree as hidden ARIA DOM (Astryx patch R44).
+    pub(crate) a11y: A11yMirror,
+    /// The platform elements over the canvas (Astryx patches R45 and R46).
+    pub(crate) overlays: Rc<WebDomOverlays>,
+    /// Whether GPUI's focus is in a text field, as `text_input_state_changed` last said.
+    pub(crate) text_input_focused: Cell<bool>,
+    pub(crate) focus_sync_scheduled: Cell<bool>,
     pub(crate) viewport: RefCell<WebViewport>,
     pub(crate) has_device_pixel_support: bool,
     pub(crate) is_mac: bool,
@@ -181,6 +190,15 @@ impl WebWindow {
             .flatten()
             .is_some_and(|query| query.matches());
         let ime_mirror = ImeMirror::new(&document, &body, touch_input)?;
+        // Astryx patches R44 to R46: the layers over the canvas and their style sheet.
+        let style_sheet = document
+            .create_element("style")
+            .map_err(|error| anyhow::anyhow!("Failed to create a style sheet: {error:?}"))?;
+        style_sheet.set_text_content(Some(crate::overlay_map::STYLE_SHEET));
+        body.append_child(&style_sheet)
+            .map_err(|error| anyhow::anyhow!("Failed to append a style sheet: {error:?}"))?;
+        let a11y = A11yMirror::new(&document, &body)?;
+        let overlays = WebDomOverlays::new(&document, &body)?;
         let mut viewport = WebViewport::new(&document)?;
         viewport.update(&browser_window, &canvas)?;
 
@@ -214,6 +232,10 @@ impl WebWindow {
             browser_window,
             canvas,
             ime_mirror,
+            a11y,
+            overlays,
+            text_input_focused: Cell::new(false),
+            focus_sync_scheduled: Cell::new(false),
             viewport: RefCell::new(viewport),
             has_device_pixel_support,
             is_mac,
@@ -237,6 +259,7 @@ impl WebWindow {
             raf_function: RefCell::new(None),
         });
 
+        inner.place_overlay_roots();
         let raf_closure = inner.create_raf_closure();
         inner.wake_frame_loop();
 
@@ -325,6 +348,7 @@ impl WebWindow {
             if !scale_changed && !size_changed {
                 return;
             }
+            inner.place_overlay_roots();
             inner
                 .last_physical_size
                 .set((physical_width, physical_height));
@@ -411,10 +435,32 @@ impl WebWindowInner {
             .borrow_mut()
             .update(&self.browser_window, &self.canvas)
         {
-            Ok(changed) => changed,
+            Ok(changed) => {
+                if changed {
+                    self.place_overlay_roots();
+                }
+                changed
+            }
             Err(error) => {
                 log::warn!("Failed to update browser viewport: {error:#}");
                 false
+            }
+        }
+    }
+
+    /// Lays the accessibility mirror (R44) and the platform elements' layer (R45, R46)
+    /// over the canvas, wherever the page has it.
+    pub(crate) fn place_overlay_roots(&self) {
+        let rect = self.canvas.get_bounding_client_rect();
+        for root in [self.a11y.root(), self.overlays.root()] {
+            let style = root.style();
+            for (property, value) in [
+                ("left", rect.left()),
+                ("top", rect.top()),
+                ("width", rect.width()),
+                ("height", rect.height()),
+            ] {
+                style.set_property(property, &format!("{value}px")).ok();
             }
         }
     }
@@ -634,6 +680,8 @@ impl Drop for WebWindow {
         let canvas: &web_sys::Element = self.inner.canvas.as_ref();
         canvas.remove();
         self.inner.ime_mirror.remove();
+        self.inner.a11y.remove();
+        self.inner.overlays.remove();
         self.active_window.borrow_mut().take();
         self.lifecycle.set(WebWindowLifecycle::Closed);
     }
@@ -813,6 +861,9 @@ impl PlatformWindow for WebWindow {
                 if let Some(inner) = inner.upgrade()
                     && !inner.ime_mirror.virtual_keyboard_enabled()
                     && inner.state.borrow().is_active
+                    // Astryx patches R44 and R45: not from a mirrored element or a
+                    // credential field's input that took the focus meanwhile.
+                    && !inner.keyboard_focus_is_held()
                 {
                     inner.suppress_focus_status_events.set(true);
                     inner.ime_mirror.focus();
@@ -846,6 +897,19 @@ impl PlatformWindow for WebWindow {
     }
 
     fn text_input_state_changed(&self, change: TextInputStateChange) {
+        // Astryx patches R44 and R45: the browser's focus follows a text field's (the
+        // textarea's, or a credential field's input) once the frame is done.
+        match change {
+            TextInputStateChange::FocusGained => self.inner.text_input_focused.set(true),
+            TextInputStateChange::FocusLost => self.inner.text_input_focused.set(false),
+            TextInputStateChange::SelectionChanged | TextInputStateChange::ContentChanged => {}
+        }
+        if matches!(
+            change,
+            TextInputStateChange::FocusGained | TextInputStateChange::FocusLost
+        ) {
+            self.inner.schedule_focus_sync();
+        }
         // React to editability transitions, not each frame: manually dismissing
         // the keyboard must remain effective until another editing gesture.
         // On desktop, the DOM input remains the keyboard event receiver even
@@ -853,6 +917,9 @@ impl PlatformWindow for WebWindow {
         // hardware shortcuts, unlike a native window.
         if self.inner.touch_input {
             match change {
+                // A credential field's input has its own keyboard up (Astryx patch R45).
+                TextInputStateChange::FocusGained
+                    if self.inner.overlays.focused_input().is_some() => {}
                 TextInputStateChange::FocusGained => self.inner.show_virtual_keyboard(),
                 TextInputStateChange::FocusLost => self.hide_soft_keyboard(),
                 TextInputStateChange::SelectionChanged | TextInputStateChange::ContentChanged => {}
@@ -862,7 +929,10 @@ impl PlatformWindow for WebWindow {
         match change {
             TextInputStateChange::FocusGained => {
                 self.inner.ime_mirror.set_read_only(false);
-                if !self.inner.ime_mirror.is_focused() {
+                // A credential field's input takes its keys itself (Astryx patch R45).
+                if !self.inner.ime_mirror.is_focused()
+                    && self.inner.overlays.focused_input().is_none()
+                {
                     self.inner.focus_ime_mirror();
                 }
             }
@@ -1008,6 +1078,38 @@ impl PlatformWindow for WebWindow {
 
     fn activate(&self) {
         self.inner.state.borrow_mut().is_active = true;
+    }
+
+    // Astryx patch R44: the accessibility tree as hidden ARIA DOM.
+    fn a11y_init(&self, callbacks: gpui::A11yCallbacks) {
+        let scale_factor = f64::from(self.inner.state.borrow().scale_factor);
+        self.inner.a11y.init(callbacks, scale_factor);
+    }
+
+    fn a11y_tree_update(&self, tree_update: accesskit::TreeUpdate) {
+        let scale_factor = f64::from(self.inner.state.borrow().scale_factor);
+        self.inner.a11y.update(tree_update, scale_factor);
+        let a11y = &self.inner.a11y;
+        self.inner.overlays.describe_inputs(|id| a11y.node(id));
+        self.inner.schedule_focus_sync();
+    }
+
+    // Astryx patches R45 and R46: credential fields and DOM hosts over the canvas.
+    fn supports_dom_overlays(&self) -> bool {
+        true
+    }
+
+    fn update_dom_overlays(&self, overlays: Vec<gpui::DomOverlay>) {
+        self.inner.overlays.update(overlays);
+        let (owners, stand_ins) = self.inner.overlays.a11y_owners();
+        self.inner.a11y.set_overlays(owners, stand_ins);
+        let a11y = &self.inner.a11y;
+        self.inner.overlays.describe_inputs(|id| a11y.node(id));
+        self.inner.schedule_focus_sync();
+    }
+
+    fn on_dom_overlay_event(&self, callback: Box<dyn FnMut(gpui::DomOverlayEvent)>) {
+        self.inner.overlays.set_callback(callback);
     }
 
     fn is_active(&self) -> bool {

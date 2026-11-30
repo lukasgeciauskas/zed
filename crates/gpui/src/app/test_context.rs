@@ -755,6 +755,29 @@ impl TestAppContext {
         self.test_window(window).last_a11y_update()
     }
 
+    /// The platform elements the window last gave its platform, as the web shows them
+    /// (Astryx patches R45 and R46).
+    pub fn dom_overlays(&self, window: AnyWindowHandle) -> Vec<crate::DomOverlay> {
+        self.test_window(window).dom_overlays()
+    }
+
+    /// How many times the window gave its platform elements; only a change gives them.
+    pub fn dom_overlay_updates(&self, window: AnyWindowHandle) -> usize {
+        self.test_window(window).dom_overlay_updates()
+    }
+
+    /// Reports what happened in a platform element, as the web does (Astryx patches R45 and
+    /// R46). False when the window listens for none.
+    pub fn simulate_dom_overlay_event(
+        &mut self,
+        window: AnyWindowHandle,
+        event: crate::DomOverlayEvent,
+    ) -> bool {
+        let sent = self.test_window(window).simulate_dom_overlay_event(event);
+        self.run_until_parked();
+        sent
+    }
+
     /// Requests an accessibility action on a node, as a screen reader does (Astryx patch
     /// R29).
     #[cfg(not(target_family = "wasm"))]
@@ -982,6 +1005,23 @@ impl VisualTestContext {
     #[cfg(not(target_family = "wasm"))]
     pub fn accessibility_tree(&self) -> Option<accesskit::TreeUpdate> {
         self.cx.accessibility_tree(self.window)
+    }
+
+    /// This window's platform elements (Astryx patches R45 and R46).
+    pub fn dom_overlays(&self) -> Vec<crate::DomOverlay> {
+        self.cx.dom_overlays(self.window)
+    }
+
+    /// How many times this window gave its platform elements (Astryx patches R45 and R46).
+    pub fn dom_overlay_updates(&self) -> usize {
+        self.cx.dom_overlay_updates(self.window)
+    }
+
+    /// Reports what happened in one of this window's platform elements (Astryx patches R45
+    /// and R46).
+    pub fn simulate_dom_overlay_event(&mut self, event: crate::DomOverlayEvent) -> bool {
+        let window = self.window;
+        self.cx.simulate_dom_overlay_event(window, event)
     }
 
     /// Requests an accessibility action on a node of this window (Astryx patch R29).
