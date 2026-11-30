@@ -19,7 +19,8 @@ use windows::Win32::{
 use windows::core::{Owned, PCWSTR};
 
 use gpui::{
-    ClipboardEntry, ClipboardItem, ClipboardString, ExternalPaths, Image, ImageFormat, hash,
+    ClipboardEntry, ClipboardItem, ClipboardString, ClipboardWriteError, ExternalPaths, Image,
+    ImageFormat, hash,
 };
 
 const DRAGDROP_GET_FILES_COUNT: u32 = 0xFFFFFFFF;
@@ -68,9 +69,17 @@ fn get_clipboard_data(format: u32) -> Option<LockedGlobal> {
 }
 
 pub(crate) fn write_to_clipboard(item: ClipboardItem) {
-    let Some(_clip) = ClipboardGuard::open() else {
-        return;
-    };
+    if let Err(error) = try_write_to_clipboard(item) {
+        log::error!("Failed to write to clipboard: {error}");
+    }
+}
+
+/// Writes `item` and reports why the system refused it (Astryx patch R40): `OpenClipboard`
+/// fails while another window holds the clipboard open, and `EmptyClipboard`, `GlobalAlloc`
+/// and `SetClipboardData` when the system cannot take the data.
+pub(crate) fn try_write_to_clipboard(item: ClipboardItem) -> Result<(), ClipboardWriteError> {
+    let _clip = ClipboardGuard::try_open()
+        .map_err(|error| ClipboardWriteError::Failed(format!("OpenClipboard: {error}")))?;
 
     let result: Result<()> = (|| {
         unsafe { EmptyClipboard()? };
@@ -84,9 +93,7 @@ pub(crate) fn write_to_clipboard(item: ClipboardItem) {
         Ok(())
     })();
 
-    if let Err(e) = result {
-        log::error!("Failed to write to clipboard: {e}");
-    }
+    result.map_err(|error| ClipboardWriteError::Failed(format!("{error:#}")))
 }
 
 pub(crate) fn read_from_clipboard() -> Option<ClipboardItem> {
@@ -346,13 +353,17 @@ struct ClipboardGuard;
 
 impl ClipboardGuard {
     fn open() -> Option<Self> {
-        match unsafe { OpenClipboard(None) } {
-            Ok(()) => Some(Self),
+        match Self::try_open() {
+            Ok(guard) => Some(guard),
             Err(e) => {
                 log::error!("Failed to open clipboard: {e}");
                 None
             }
         }
+    }
+
+    fn try_open() -> windows::core::Result<Self> {
+        unsafe { OpenClipboard(None) }.map(|()| Self)
     }
 }
 

@@ -10,11 +10,11 @@ use anyhow::Result;
 use futures::channel::oneshot;
 use gpui::{
     Action, ActivityGuard, AnyWindowHandle, BackgroundExecutor, ClipboardEntry, ClipboardItem,
-    ClipboardReadError, ClipboardString, CursorStyle, DummyKeyboardMapper, ForegroundExecutor,
-    GestureTuning, Image, ImageFormat, Keymap, Menu, MenuItem, PathPromptOptions, Platform,
-    PlatformDisplay, PlatformGestures, PlatformKeyboardLayout, PlatformKeyboardMapper,
-    PlatformTextSystem, PlatformWindow, ScrollPhysics, Task, ThermalState, WindowAppearance,
-    WindowKind, WindowParams, popup::PopupNotSupportedError,
+    ClipboardReadError, ClipboardString, ClipboardWriteError, CursorStyle, DummyKeyboardMapper,
+    ForegroundExecutor, GestureTuning, Image, ImageFormat, Keymap, Menu, MenuItem,
+    PathPromptOptions, Platform, PlatformDisplay, PlatformGestures, PlatformKeyboardLayout,
+    PlatformKeyboardMapper, PlatformTextSystem, PlatformWindow, ScrollPhysics, Task, ThermalState,
+    WindowAppearance, WindowKind, WindowParams, popup::PopupNotSupportedError,
 };
 use gpui_wgpu::{PreparedWebGraphics, WebBackendPreference, WgpuContext, wgpu};
 use std::{
@@ -649,6 +649,8 @@ impl Platform for WebPlatform {
             CursorStyle::DragLink => "alias",
             CursorStyle::DragCopy => "copy",
             CursorStyle::ContextualMenu => "context-menu",
+            // Astryx patch R39.
+            CursorStyle::None => "none",
         };
 
         self.last_cursor_css.set(css_cursor);
@@ -747,6 +749,32 @@ impl Platform for WebPlatform {
         }
     }
 
+    fn write_to_clipboard_async(
+        &self,
+        item: ClipboardItem,
+    ) -> Task<Result<(), ClipboardWriteError>> {
+        // Astryx patch R40: the browser writes only text, and its promise says whether it did.
+        let Some(text) = item.text() else {
+            return Task::ready(Err(ClipboardWriteError::UnsupportedContent));
+        };
+        let navigator = self.browser_window.navigator();
+        // As for reads, `navigator.clipboard` is undefined outside secure contexts.
+        let clipboard_available = js_sys::Reflect::get(navigator.as_ref(), &"clipboard".into())
+            .is_ok_and(|clipboard| !clipboard.is_undefined() && !clipboard.is_null());
+        if !clipboard_available {
+            return Task::ready(Err(ClipboardWriteError::Unavailable));
+        }
+        // `writeText()` must be called synchronously, inside the user's input event, to be
+        // covered by its user activation.
+        let write = navigator.clipboard().write_text(&text);
+        self.foreground_executor.spawn(async move {
+            wasm_bindgen_futures::JsFuture::from(write)
+                .await
+                .map(|_| ())
+                .map_err(clipboard_write_rejection_error)
+        })
+    }
+
     fn write_credentials(&self, _url: &str, _username: &str, _password: &[u8]) -> Task<Result<()>> {
         Task::ready(Err(anyhow::anyhow!(
             "credential storage is not available on the web"
@@ -773,6 +801,19 @@ impl Platform for WebPlatform {
 
     fn on_keyboard_layout_change(&self, callback: Box<dyn FnMut()>) {
         self.callbacks.borrow_mut().keyboard_layout_change = Some(callback);
+    }
+}
+
+/// Maps a `navigator.clipboard.writeText()` rejection to a [`ClipboardWriteError`]
+/// (Astryx patch R40): `NotAllowedError` when the document is not focused, the write came
+/// without user activation or the user denied permission, and `SecurityError` when a policy
+/// forbids it, are refusals; anything else is a failed write.
+fn clipboard_write_rejection_error(error: JsValue) -> ClipboardWriteError {
+    match js_error_name(&error).as_deref() {
+        Some("NotAllowedError") | Some("SecurityError") => {
+            ClipboardWriteError::Denied(js_error_message(&error))
+        }
+        _ => ClipboardWriteError::Failed(js_error_message(&error)),
     }
 }
 

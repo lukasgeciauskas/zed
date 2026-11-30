@@ -36,11 +36,11 @@ use crate::linux::{
     select_backend,
 };
 use gpui::{
-    Action, ActivityGuard, AnyWindowHandle, BackgroundExecutor, ClipboardItem, CursorStyle,
-    ForegroundExecutor, GraphicalEnvironment, Keymap, Menu, MenuItem, OwnedMenu, PathPromptOptions,
-    Platform, PlatformDisplay, PlatformKeyboardLayout, PlatformKeyboardMapper, PlatformTextSystem,
-    PlatformWindow, PowerMode, Result, RunnableVariant, Task, ThermalState, WindowAppearance,
-    WindowButtonLayout, WindowParams, WindowingModes, WindowingRequest,
+    Action, ActivityGuard, AnyWindowHandle, BackgroundExecutor, ClipboardItem, ClipboardWriteError,
+    CursorStyle, ForegroundExecutor, GraphicalEnvironment, Keymap, Menu, MenuItem, OwnedMenu,
+    PathPromptOptions, Platform, PlatformDisplay, PlatformKeyboardLayout, PlatformKeyboardMapper,
+    PlatformTextSystem, PlatformWindow, PowerMode, Result, RunnableVariant, Task, ThermalState,
+    WindowAppearance, WindowButtonLayout, WindowParams, WindowingModes, WindowingRequest,
 };
 #[cfg(any(feature = "wayland", feature = "x11"))]
 use gpui::{Pixels, Point, px};
@@ -1177,6 +1177,13 @@ impl Platform for LinuxPlatform {
         self.connection.borrow().write_to_clipboard(item)
     }
 
+    fn write_to_clipboard_async(
+        &self,
+        item: ClipboardItem,
+    ) -> Task<Result<(), ClipboardWriteError>> {
+        Task::ready(self.connection.borrow().try_write_to_clipboard(item))
+    }
+
     fn read_from_primary(&self) -> Option<ClipboardItem> {
         self.connection.borrow().read_from_primary()
     }
@@ -1398,6 +1405,9 @@ pub(super) fn cursor_style_to_icon_names(style: CursorStyle) -> &'static [&'stat
         CursorStyle::DragLink => &["alias"],
         CursorStyle::DragCopy => &["copy"],
         CursorStyle::ContextualMenu => &["context-menu"],
+        // CSS `cursor: none` (Astryx patch R39) has no icon: X11 sets its invisible cursor and
+        // Wayland a null cursor surface instead.
+        CursorStyle::None => &[],
     }
 }
 
@@ -2129,6 +2139,38 @@ mod display_mode_tests {
                 })
             },
         );
+    }
+
+    // Astryx patch R40: headless, there is no clipboard, and a write that reports says so.
+    #[test]
+    fn a_headless_clipboard_write_reports_that_there_is_no_clipboard() {
+        run_scenario(
+            "a_headless_clipboard_write_reports_that_there_is_no_clipboard",
+            WindowingModes::HEADLESS,
+            |cx| {
+                Box::pin(async move {
+                    let write = cx.update(|cx| {
+                        cx.write_to_clipboard_async(ClipboardItem::new_string("text".to_string()))
+                    });
+                    assert_eq!(write.await, Err(ClipboardWriteError::Unavailable));
+                })
+            },
+        );
+    }
+
+    // Astryx patch R39: a hidden pointer has no themed icon, since X11 sets its invisible cursor
+    // and Wayland a null cursor surface; every other style names one.
+    #[cfg(any(feature = "wayland", feature = "x11"))]
+    #[test]
+    fn only_a_hidden_pointer_has_no_cursor_icon() {
+        use strum::IntoEnumIterator as _;
+        for style in CursorStyle::iter() {
+            assert_eq!(
+                cursor_style_to_icon_names(style).is_empty(),
+                style == CursorStyle::None,
+                "{style:?}"
+            );
+        }
     }
 
     #[test]

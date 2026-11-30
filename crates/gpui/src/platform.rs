@@ -642,6 +642,21 @@ pub trait Platform: 'static {
         Task::ready(Ok(self.read_from_clipboard()))
     }
 
+    /// Writes to the clipboard, resolving once the platform has taken the item or refused it
+    /// (Astryx patch R40).
+    ///
+    /// [`Platform::write_to_clipboard`] reports nothing. Platforms that can tell a write failed
+    /// override this method: native platforms write synchronously and return a ready task,
+    /// and the browser resolves when its async clipboard API settles. The default writes and
+    /// reports success.
+    fn write_to_clipboard_async(
+        &self,
+        item: ClipboardItem,
+    ) -> Task<Result<(), ClipboardWriteError>> {
+        self.write_to_clipboard(item);
+        Task::ready(Ok(()))
+    }
+
     #[cfg(any(target_os = "linux", target_os = "freebsd"))]
     fn read_from_primary(&self) -> Option<ClipboardItem>;
     #[cfg(any(target_os = "linux", target_os = "freebsd"))]
@@ -3365,6 +3380,11 @@ pub enum CursorStyle {
     /// A cursor indicating that the operation will result in a context menu
     /// corresponds to the CSS cursor value `context-menu`
     ContextualMenu,
+
+    /// No cursor: the pointer is hidden while it is over the element, and shows again when it
+    /// leaves the element or another style applies (Astryx patch R39)
+    /// corresponds to the CSS cursor value `none`
+    None,
 }
 
 /// A clipboard item that should be copied to the clipboard
@@ -3407,6 +3427,45 @@ impl std::fmt::Display for ClipboardReadError {
 }
 
 impl std::error::Error for ClipboardReadError {}
+
+/// An error produced by [`Platform::write_to_clipboard_async`] (Astryx patch R40).
+///
+/// As with [`ClipboardReadError`], the variants distinguish conditions that call for
+/// different user-facing guidance.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ClipboardWriteError {
+    /// The platform clipboard is not available in this context, e.g. the browser does not
+    /// expose the async clipboard API or the page is not a secure context, there is no
+    /// pasteboard, or no display server is connected.
+    Unavailable,
+    /// The platform refused the write, e.g. the browser's document is not focused, the write
+    /// came without a user gesture, or the user declined clipboard permission; on Wayland, no
+    /// window has the pointer or keyboard focus, or no input serial has arrived.
+    Denied(String),
+    /// The item holds nothing this platform's clipboard can take, e.g. an item with no text
+    /// in a browser, which writes only text.
+    UnsupportedContent,
+    /// The platform's write failed, e.g. another window holds the Windows clipboard open, the
+    /// pasteboard refused the data, or another X11 client owns the selection.
+    Failed(String),
+}
+
+impl std::fmt::Display for ClipboardWriteError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Unavailable => formatter.write_str("the clipboard is unavailable"),
+            Self::Denied(message) => {
+                write!(formatter, "clipboard access was denied: {message}")
+            }
+            Self::UnsupportedContent => {
+                formatter.write_str("the clipboard cannot hold this content")
+            }
+            Self::Failed(message) => write!(formatter, "the clipboard write failed: {message}"),
+        }
+    }
+}
+
+impl std::error::Error for ClipboardWriteError {}
 
 /// Either a ClipboardString or a ClipboardImage
 #[derive(Clone, Debug, Eq, PartialEq)]

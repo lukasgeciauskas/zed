@@ -13431,3 +13431,76 @@ mod focus_bounds_tests {
         );
     }
 }
+
+#[cfg(test)]
+mod hidden_pointer_tests {
+    use std::{cell::Cell, rc::Rc};
+
+    use crate::{
+        Context, CursorStyle, IntoElement, Modifiers, ParentElement, Render, Styled,
+        TestAppContext, VisualTestContext, Window, div, point, px,
+    };
+
+    /// A video's surface that hides the pointer while its controls rest hidden, as upstream's
+    /// MediaPlayer sets `cursor: none` after two idle seconds of play, with a button in its
+    /// corner that keeps a cursor of its own.
+    struct Player {
+        idle: Rc<Cell<bool>>,
+    }
+
+    impl Render for Player {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            let surface = div()
+                .size(px(100.))
+                .child(div().size(px(20.)).cursor_pointer());
+            div().size_full().child(if self.idle.get() {
+                surface.cursor_none()
+            } else {
+                surface
+            })
+        }
+    }
+
+    fn open<'a>(cx: &'a mut TestAppContext, idle: &Rc<Cell<bool>>) -> &'a mut VisualTestContext {
+        let idle = idle.clone();
+        let (_, cx) = cx.add_window_view(move |_, _| Player { idle });
+        cx.update(|window, _| {
+            // The platform's cursor follows only a window under the pointer.
+            window.hovered.set(true);
+            window.active.set(true);
+        });
+        cx
+    }
+
+    fn move_to(cx: &mut VisualTestContext, x: f32, y: f32) -> CursorStyle {
+        cx.simulate_mouse_move(point(px(x), px(y)), None, Modifiers::none());
+        cx.cursor_style()
+    }
+
+    // Astryx patch R39: over a `cursor: none` element the window asks for no pointer; over a
+    // descendant with a cursor of its own, and off the element, the pointer shows again.
+    #[crate::test]
+    fn the_pointer_hides_over_a_cursor_none_element_only(cx: &mut TestAppContext) {
+        let idle = Rc::new(Cell::new(true));
+        let cx = open(cx, &idle);
+        assert_eq!(move_to(cx, 50., 50.), CursorStyle::None);
+        assert_eq!(move_to(cx, 10., 10.), CursorStyle::PointingHand);
+        assert_eq!(move_to(cx, 50., 50.), CursorStyle::None);
+        assert_eq!(move_to(cx, 150., 150.), CursorStyle::Arrow);
+    }
+
+    // Astryx patch R39: the controls hide on a timer while the pointer rests, so a redraw with
+    // no pointer movement hides the pointer, and the next one shows it.
+    #[crate::test]
+    fn a_redraw_hides_and_shows_a_resting_pointer(cx: &mut TestAppContext) {
+        let idle = Rc::new(Cell::new(false));
+        let cx = open(cx, &idle);
+        assert_eq!(move_to(cx, 50., 50.), CursorStyle::Arrow);
+        for (now_idle, expected) in [(true, CursorStyle::None), (false, CursorStyle::Arrow)] {
+            idle.set(now_idle);
+            cx.update(|window, _| window.refresh());
+            cx.run_until_parked();
+            assert_eq!(cx.cursor_style(), expected, "idle: {now_idle}");
+        }
+    }
+}

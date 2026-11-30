@@ -1,13 +1,13 @@
 use crate::{
     Action, AnyView, AnyWindowHandle, App, AppCell, AppContext, AsyncApp, AvailableSpace,
-    BackgroundExecutor, BorrowAppContext, Bounds, Capslock, ClipboardItem, Decorations, DisplayId,
-    DrawPhase, Drawable, Element, Empty, EntityId, EventEmitter, ForegroundExecutor, Global,
-    InputEvent, Keystroke, Modifiers, ModifiersChangedEvent, MouseButton, MouseDownEvent,
-    MouseMoveEvent, MouseUpEvent, Pixels, Platform, PlatformTextSystem, Point, Render, Result,
-    SharedString, Size, SystemNotification, SystemNotificationResponse, Task, TestDispatcher,
-    TestPlatform, TestScreenCaptureSource, TestWindow, TextSystem, VisualContext, Window,
-    WindowBounds, WindowHandle, WindowOptions, WindowVisibility, app::GpuiMode,
-    window::ElementArenaScope,
+    BackgroundExecutor, BorrowAppContext, Bounds, Capslock, ClipboardItem, ClipboardWriteError,
+    CursorStyle, Decorations, DisplayId, DrawPhase, Drawable, Element, Empty, EntityId,
+    EventEmitter, ForegroundExecutor, Global, InputEvent, Keystroke, Modifiers,
+    ModifiersChangedEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels,
+    Platform, PlatformTextSystem, Point, Render, Result, SharedString, Size, SystemNotification,
+    SystemNotificationResponse, Task, TestDispatcher, TestPlatform, TestScreenCaptureSource,
+    TestWindow, TextSystem, VisualContext, Window, WindowBounds, WindowHandle, WindowOptions,
+    WindowVisibility, app::GpuiMode, window::ElementArenaScope,
 };
 use anyhow::{anyhow, bail};
 use futures::{Stream, StreamExt, channel::oneshot};
@@ -245,6 +245,20 @@ impl TestAppContext {
     /// Makes subsequent idle sleep prevention acquisitions fail or succeed.
     pub fn set_idle_sleep_prevention_fails(&self, fails: bool) {
         self.test_platform.set_idle_sleep_prevention_fails(fails);
+    }
+
+    /// Makes subsequent clipboard writes fail with `error`, or succeed again with `None`
+    /// (Astryx patch R40). A failing write leaves the clipboard as it was, and
+    /// `App::write_to_clipboard_async` resolves with the error, as a browser's rejected
+    /// `navigator.clipboard.writeText` does.
+    pub fn set_clipboard_write_error(&self, error: Option<ClipboardWriteError>) {
+        self.test_platform.set_clipboard_write_error(error);
+    }
+
+    /// The cursor style the app last asked the platform for (Astryx patch R39), as the pointer
+    /// over a hovered window shows it: `CursorStyle::None` while it is hidden.
+    pub fn cursor_style(&self) -> CursorStyle {
+        self.test_platform.cursor_style()
     }
 
     /// returns a new `TestAppContext` re-using the same executors to interleave tasks.
@@ -1790,5 +1804,38 @@ mod accessibility_tests {
             .expect("the button's node");
         assert_eq!(node.role(), accesskit::Role::Button);
         assert_eq!(node.description(), Some("Saves the draft"));
+    }
+}
+
+#[cfg(test)]
+mod clipboard_write_tests {
+    use crate::{ClipboardItem, ClipboardWriteError, TestAppContext};
+
+    // Astryx patch R40: a write that reports resolves once the platform takes the item, and
+    // with the platform's error when it refuses one, which leaves the clipboard as it was.
+    #[gpui::test]
+    async fn a_clipboard_write_reports_success_and_failure(cx: &mut TestAppContext) {
+        let first = ClipboardItem::new_string("first".to_string());
+        let write = cx.update(|cx| cx.write_to_clipboard_async(first.clone()));
+        assert_eq!(write.await, Ok(()));
+        assert_eq!(cx.read_from_clipboard(), Some(first.clone()));
+
+        let denied = ClipboardWriteError::Denied("the document is not focused".to_string());
+        cx.set_clipboard_write_error(Some(denied.clone()));
+        let write =
+            cx.update(|cx| cx.write_to_clipboard_async(ClipboardItem::new_string("second".into())));
+        assert_eq!(write.await, Err(denied));
+        cx.update(|cx| cx.write_to_clipboard(ClipboardItem::new_string("third".into())));
+        assert_eq!(
+            cx.read_from_clipboard(),
+            Some(first),
+            "a refused write changes nothing"
+        );
+
+        cx.set_clipboard_write_error(None);
+        let last = ClipboardItem::new_string("last".to_string());
+        let write = cx.update(|cx| cx.write_to_clipboard_async(last.clone()));
+        assert_eq!(write.await, Ok(()));
+        assert_eq!(cx.read_from_clipboard(), Some(last));
     }
 }
