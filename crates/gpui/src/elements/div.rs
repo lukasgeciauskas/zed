@@ -2879,13 +2879,17 @@ impl Interactivity {
                                             == crate::StickyContainment::WhenScrollable
                                         && !self.overflows(bounds, &style, window))
                                     .then(|| window.screen_sticky_scrollport());
-                                    // Patch R18: otherwise a clip's own box is its sticky
+                                    // Patch R18: otherwise a scroller's own box is its sticky
                                     // descendants' scrollport, as a CSS scroll container's is,
-                                    // not the clip cut down by the clips around it: a sticky
-                                    // element in a box scrolled partly out of the page stays
-                                    // in that box.
+                                    // not its box cut down by the clips around it: a sticky
+                                    // element in a scroller scrolled partly out of the page
+                                    // stays in that scroller. A clip that does not scroll
+                                    // (`overflow_hidden`, which stands for CSS's `clip` as
+                                    // often as for `hidden`) passes the clip around it on.
+                                    let scroller = style.overflow.x == Overflow::Scroll
+                                        || style.overflow.y == Overflow::Scroll;
                                     let sticky_port = outer_port.or_else(|| {
-                                        overflow_mask.as_ref().map(|mask| {
+                                        overflow_mask.as_ref().filter(|_| scroller).map(|mask| {
                                             window.element_transform().apply_bounds(mask.bounds)
                                         })
                                     });
