@@ -1129,6 +1129,8 @@ pub(crate) struct PrepaintStateIndex {
     dispatch_tree_index: usize,
     accessed_element_states_index: usize,
     line_layout_index: LineLayoutIndex,
+    /// Where the accessibility records stand (Astryx patch R15's addition).
+    a11y_index: usize,
 }
 
 #[derive(Clone, Default)]
@@ -1144,6 +1146,8 @@ pub(crate) struct PaintIndex {
     focus_bounds_index: usize,
     programmatic_clicks_index: usize,
     text_index: crate::text_content::FrameTextIndex,
+    /// Where the accessibility action listeners stand (Astryx patch R15's addition).
+    a11y_actions_index: usize,
     line_layout_index: LineLayoutIndex,
 }
 
@@ -4911,10 +4915,15 @@ impl Window {
             dispatch_tree_index: self.next_frame.dispatch_tree.len(),
             accessed_element_states_index: self.next_frame.accessed_element_states.len(),
             line_layout_index: self.text_system.layout_index(),
+            a11y_index: self.a11y.record_index(),
         }
     }
 
     pub(crate) fn reuse_prepaint(&mut self, range: Range<PrepaintStateIndex>) {
+        // The accessibility nodes, names, relations and focus the reused prepaint built
+        // (Astryx patch R15's addition).
+        self.a11y
+            .reuse_prepaint(range.start.a11y_index..range.end.a11y_index, self.focus);
         let reused_hitboxes =
             &self.rendered_frame.hitboxes[range.start.hitboxes_index..range.end.hitboxes_index];
         if !self.rendered_frame.hitbox_layer_steps.is_empty() {
@@ -4989,6 +4998,7 @@ impl Window {
             focus_bounds_index: self.next_frame.focus_bounds.len(),
             programmatic_clicks_index: self.next_frame.programmatic_clicks.len(),
             text_index: self.text_index(),
+            a11y_actions_index: self.a11y.action_index(),
             line_layout_index: self.text_system.layout_index(),
         }
     }
@@ -5010,6 +5020,9 @@ impl Window {
         );
         // And the text they painted (R41).
         self.reuse_text(range.start.text_index..range.end.text_index);
+        // And their accessibility action listeners (R15's addition).
+        self.a11y
+            .reuse_paint(range.start.a11y_actions_index..range.end.a11y_actions_index);
         // Cached elements still exist in the frame even when their paint methods don't run.
         #[cfg(any(test, feature = "test-support"))]
         for (selector, bounds) in &self.rendered_frame.debug_bounds_records
@@ -8597,7 +8610,8 @@ impl Window {
 
     /// Register a listener for an accessibility action on a specific node.
     /// The listener will be called when a screen reader requests the given
-    /// action on the node identified by `node_id`.
+    /// action on the node identified by `node_id`. Call it in paint; while no
+    /// screen reader is attached, nothing can request an action and it is ignored.
     ///
     /// See the [accessibility guide](crate::_accessibility) for an overview.
     pub fn on_a11y_action(
@@ -8607,31 +8621,37 @@ impl Window {
         listener: impl FnMut(Option<&accesskit::ActionData>, &mut Window, &mut App) + 'static,
     ) {
         self.a11y
-            .action_listeners
-            .entry(node_id)
-            .or_default()
-            .push((action, Box::new(listener)));
+            .add_action_listener(node_id, action, Box::new(listener));
     }
 
     #[cfg(not(target_family = "wasm"))]
     pub(crate) fn handle_a11y_action(&mut self, request: accesskit::ActionRequest, cx: &mut App) {
-        // Take listeners out temporarily so the closures can borrow Window
-        // mutably, then restore them afterward.
-        if let Some(mut listeners) = self.a11y.action_listeners.remove(&request.target_node) {
-            let extra_data = request.data.as_ref();
-            let mut matched = false;
-            for (action, listener) in &mut listeners {
-                if *action == request.action {
-                    listener(extra_data, self, cx);
-                    matched = true;
-                }
+        // Take each matching listener out while it runs so it can borrow Window
+        // mutably, then put it back.
+        let extra_data = request.data.as_ref();
+        let mut matched = false;
+        for ix in 0..self.a11y.action_listeners.len() {
+            let Some((node_id, action, slot)) = self.a11y.action_listeners.get_mut(ix) else {
+                break;
+            };
+            if *node_id != request.target_node || *action != request.action {
+                continue;
             }
-            self.a11y
-                .action_listeners
-                .insert(request.target_node, listeners);
-            if matched {
-                return;
+            let Some(mut listener) = slot.take() else {
+                continue;
+            };
+            listener(extra_data, self, cx);
+            matched = true;
+            if let Some((node_id, action, slot)) = self.a11y.action_listeners.get_mut(ix)
+                && *node_id == request.target_node
+                && *action == request.action
+                && slot.is_none()
+            {
+                *slot = Some(listener);
             }
+        }
+        if matched {
+            return;
         }
 
         // Fall back to built-in action handling.

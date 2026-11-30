@@ -1666,9 +1666,14 @@ mod tests {
 
 #[cfg(all(test, not(target_family = "wasm")))]
 mod accessibility_tests {
+    use std::{cell::Cell, rc::Rc};
+
+    use accesskit::{Action, ActionRequest, Node, NodeId, Role, TreeId, TreeUpdate};
+
     use crate::{
-        Context, InteractiveElement, IntoElement, Render, StatefulInteractiveElement,
-        TestAppContext, Window, div,
+        AnyView, AppContext as _, Context, Entity, FocusHandle, InteractiveElement, IntoElement,
+        ParentElement as _, Render, StatefulInteractiveElement, StyleRefinement, Styled as _,
+        TestAppContext, VisualTestContext, Window, deferred, div, px,
     };
 
     struct View;
@@ -1772,6 +1777,261 @@ mod accessibility_tests {
             .expect("the button's node");
         assert_eq!(node.role(), accesskit::Role::Button);
         assert_eq!(node.description(), Some("Saves the draft"));
+    }
+
+    /// A cached view: a group described by a hint outside it, with a heading another node
+    /// outside is labelled by, a focusable button, a slider with an action of its own, the
+    /// active option of a combobox outside it, static text and a popup in a deferred draw.
+    struct Panel {
+        renders: Rc<Cell<usize>>,
+        apply: FocusHandle,
+        combobox: FocusHandle,
+        increments: Rc<Cell<usize>>,
+    }
+
+    impl Render for Panel {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            self.renders.set(self.renders.get() + 1);
+            let increments = self.increments.clone();
+            div()
+                .id("panel")
+                .role(Role::Group)
+                .aria_id("panel")
+                .aria_described_by(["hint"])
+                .size_full()
+                .flex()
+                .flex_col()
+                .child(
+                    div()
+                        .id("title")
+                        .role(Role::Heading)
+                        .aria_id("panel-title")
+                        .child("Filters"),
+                )
+                .child(
+                    div()
+                        .id("apply")
+                        .role(Role::Button)
+                        .track_focus(&self.apply)
+                        .child("Apply"),
+                )
+                .child(
+                    div()
+                        .id("level")
+                        .role(Role::Slider)
+                        .aria_label("Level")
+                        .on_a11y_action(Action::Increment, move |_, _, _| {
+                            increments.set(increments.get() + 1)
+                        }),
+                )
+                .child(
+                    div()
+                        .id("option")
+                        .role(Role::ListBoxOption)
+                        .aria_label("Small")
+                        .aria_active_descendant_of(&self.combobox),
+                )
+                .child("Cached text")
+                .child(deferred(
+                    div()
+                        .id("popup")
+                        .role(Role::Dialog)
+                        .aria_label("Popup")
+                        .child("Popup text"),
+                ))
+        }
+    }
+
+    /// The panel, cached, after siblings that redraw: a toggle that controls it and is
+    /// labelled by its heading, the hint that describes it and a combobox.
+    struct Page {
+        panel: Entity<Panel>,
+        combobox: FocusHandle,
+        hint: &'static str,
+    }
+
+    impl Render for Page {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div()
+                .id("page")
+                .aria_id("page")
+                .size_full()
+                .flex()
+                .flex_col()
+                .child(
+                    div()
+                        .id("toggle")
+                        .role(Role::Button)
+                        .aria_controls(["panel"])
+                        .aria_labelled_by(["panel-title"]),
+                )
+                .child(
+                    div()
+                        .id("combobox")
+                        .role(Role::ComboBox)
+                        .aria_label("Size")
+                        .track_focus(&self.combobox),
+                )
+                .child(
+                    div()
+                        .id("hint")
+                        .role(Role::Paragraph)
+                        .aria_id("hint")
+                        .child(self.hint),
+                )
+                .child(
+                    AnyView::from(self.panel.clone())
+                        .cached(StyleRefinement::default().w(px(300.)).h(px(200.))),
+                )
+        }
+    }
+
+    fn find(tree: &TreeUpdate, role: Role, label: Option<&str>) -> (NodeId, Node) {
+        tree.nodes
+            .iter()
+            .find(|(_, node)| node.role() == role && node.label() == label)
+            .map(|(id, node)| (*id, node.clone()))
+            .unwrap_or_else(|| panic!("no {role:?} labelled {label:?}"))
+    }
+
+    // Astryx patch R15 addition: a cached view whose prepaint and paint a frame reuses keeps
+    // its accessibility nodes, their relations, names, text nodes, focus and action
+    // listeners, and its text, exactly as the frame that painted it built them.
+    #[gpui::test]
+    fn a_reused_view_keeps_its_accessibility_nodes(cx: &mut TestAppContext) {
+        let renders = Rc::new(Cell::new(0));
+        let increments = Rc::new(Cell::new(0));
+        let (page, cx) = cx.add_window_view(|_, cx| {
+            let combobox = cx.focus_handle();
+            Page {
+                panel: cx.new(|cx| Panel {
+                    renders: renders.clone(),
+                    apply: cx.focus_handle(),
+                    combobox: combobox.clone(),
+                    increments: increments.clone(),
+                }),
+                combobox,
+                hint: "Narrow the list",
+            }
+        });
+        assert!(cx.activate_accessibility());
+        cx.update(|window, _| window.refresh());
+        cx.run_until_parked();
+        let painted = cx.accessibility_tree().expect("a tree");
+        let text = |cx: &mut VisualTestContext| {
+            cx.update(|window, _| window.text_content_by_aria_id("page"))
+        };
+        let painted_text = text(cx);
+        assert_eq!(
+            painted_text.as_deref(),
+            Some("Narrow the list\n\nFilters\nApply\nCached text"),
+            "a paragraph is set apart by two line breaks"
+        );
+
+        // The siblings redraw and the panel's prepaint and paint are reused.
+        let redraw = |cx: &mut VisualTestContext| {
+            let before = renders.get();
+            page.update(cx, |_, cx| cx.notify());
+            cx.run_until_parked();
+            assert_eq!(renders.get(), before, "the panel was reused");
+            cx.accessibility_tree().expect("a tree")
+        };
+        let reused = redraw(cx);
+        assert_eq!(
+            reused, painted,
+            "the tree of the frame that painted the panel"
+        );
+        assert_eq!(text(cx), painted_text);
+
+        // What the tree holds, so the comparison above means something.
+        let (panel_id, panel) = find(&reused, Role::Group, None);
+        assert_eq!(
+            panel.description(),
+            Some("Narrow the list"),
+            "described by a node outside it"
+        );
+        let (title_id, _) = find(&reused, Role::Heading, Some("Filters"));
+        let (_, toggle) = find(&reused, Role::Button, Some("Filters"));
+        assert_eq!(toggle.controls(), [panel_id], "controls the cached view");
+        assert_eq!(
+            toggle.labelled_by(),
+            [title_id],
+            "labelled by a node inside it"
+        );
+        let (apply_id, _) = find(&reused, Role::Button, Some("Apply"));
+        let (level_id, _) = find(&reused, Role::Slider, Some("Level"));
+        let child_values: Vec<_> = panel
+            .children()
+            .iter()
+            .map(|id| {
+                let (_, child) = reused
+                    .nodes
+                    .iter()
+                    .find(|(own, _)| own == id)
+                    .expect("a child in the tree");
+                child.value().map(str::to_string)
+            })
+            .collect();
+        assert_eq!(
+            child_values,
+            [None, None, None, None, Some("Cached text".to_string())],
+            "the panel's static text is its text node, after its nodes"
+        );
+        let (popup_id, _) = find(&reused, Role::Dialog, Some("Popup"));
+        let (_, window_node) = find(&reused, Role::Window, None);
+        assert_eq!(
+            window_node.children().last(),
+            Some(&popup_id),
+            "the popup the panel deferred, at the window's level"
+        );
+
+        // Focus inside the cached view is reported on a frame that reuses it.
+        let apply = page.read_with(cx, |page, cx| page.panel.read(cx).apply.clone());
+        cx.update(|window, cx| window.focus(&apply, cx));
+        cx.run_until_parked();
+        assert_eq!(cx.accessibility_tree().expect("a tree").focus, apply_id);
+        assert_eq!(redraw(cx).focus, apply_id);
+
+        // So is an option inside it that is the active descendant of a combobox outside.
+        let (option_id, _) = find(&reused, Role::ListBoxOption, Some("Small"));
+        let combobox = page.read_with(cx, |page, _| page.combobox.clone());
+        cx.update(|window, cx| window.focus(&combobox, cx));
+        cx.run_until_parked();
+        assert_eq!(cx.accessibility_tree().expect("a tree").focus, option_id);
+        assert_eq!(redraw(cx).focus, option_id);
+
+        // A screen reader's action reaches the listener the reused view registered.
+        assert!(cx.simulate_accessibility_action(ActionRequest {
+            action: Action::Increment,
+            target_tree: TreeId::ROOT,
+            target_node: level_id,
+            data: None,
+        }));
+        assert_eq!(increments.get(), 1);
+        redraw(cx);
+        assert!(cx.simulate_accessibility_action(ActionRequest {
+            action: Action::Increment,
+            target_tree: TreeId::ROOT,
+            target_node: level_id,
+            data: None,
+        }));
+        assert_eq!(increments.get(), 2, "and again after another reused frame");
+
+        // The hint outside changes: the relation out of the reused view reads the new text,
+        // and the relations into it still resolve.
+        let before = renders.get();
+        page.update(cx, |page, cx| {
+            page.hint = "Pick a size";
+            cx.notify();
+        });
+        cx.run_until_parked();
+        assert_eq!(renders.get(), before, "the panel was reused");
+        let tree = cx.accessibility_tree().expect("a tree");
+        let (_, panel) = find(&tree, Role::Group, None);
+        assert_eq!(panel.description(), Some("Pick a size"));
+        let (_, toggle) = find(&tree, Role::Button, Some("Filters"));
+        assert_eq!(toggle.controls(), [panel_id]);
+        assert_eq!(toggle.labelled_by(), [title_id]);
     }
 }
 

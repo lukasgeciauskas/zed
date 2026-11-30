@@ -347,6 +347,9 @@ struct ViewElementCacheKey {
     /// ones, which its hitboxes map through.
     in_offscreen_layer: bool,
     layer_hit_steps: Option<std::rc::Rc<[crate::LayerHitStep]>>,
+    /// Whether a screen reader was attached, so the view's prepaint recorded the
+    /// accessibility nodes a reuse replays (Astryx patch R15's addition).
+    a11y_active: bool,
 }
 
 #[cfg(not(gpui_hot_reload))]
@@ -563,6 +566,7 @@ fn prepaint_view(
                 let transform = window.element_transform();
                 let in_offscreen_layer = window.in_offscreen_layer();
                 let layer_hit_steps = window.layer_hit_steps.clone();
+                let a11y_active = window.a11y.is_active();
 
                 // Opacity is compared by bits so that a NaN opacity still matches itself
                 // and the view keeps using its cache.
@@ -575,6 +579,7 @@ fn prepaint_view(
                     && element_state.cache_key.transform == transform
                     && element_state.cache_key.in_offscreen_layer == in_offscreen_layer
                     && element_state.cache_key.layer_hit_steps == layer_hit_steps
+                    && element_state.cache_key.a11y_active == a11y_active
                     && !window.dirty_views.contains(&entity_id)
                     && !window.refreshing
                 {
@@ -615,6 +620,7 @@ fn prepaint_view(
                             transform,
                             in_offscreen_layer,
                             layer_hit_steps,
+                            a11y_active,
                         },
                     },
                 )

@@ -2798,12 +2798,14 @@ impl Interactivity {
         }
         if let Some(owner) = self.active_descendant_of.as_ref()
             && window.a11y.is_active()
-            && owner.is_focused(window)
             && let Some(global_id) = global_id
         {
+            // Recorded whether or not the owner is focused, so that a cached view's reuse
+            // works it out again (Astryx patch R15's addition).
+            let focus = window.focus;
             window
                 .a11y
-                .set_active_descendant_of_focused(global_id.accesskit_node_id());
+                .set_active_descendant_of(global_id.accesskit_node_id(), owner.id, focus);
         }
         // Astryx patch R15: names and the relations that use them resolve
         // when the frame's tree is finished.
