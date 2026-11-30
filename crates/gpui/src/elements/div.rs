@@ -4265,8 +4265,17 @@ impl Interactivity {
             let line_height = window.line_height();
             let hitbox = hitbox.clone();
             let current_view = window.current_view();
+            // Astryx patch R37: this scroller, as a gesture latches to it: its offset cell.
+            let key = Rc::as_ptr(&scroll_offset) as *const () as usize;
             window.on_mouse_event(move |event: &ScrollEvent, phase, window, cx| {
-                if phase == DispatchPhase::Bubble && hitbox.should_handle_scroll(window) {
+                // Astryx patch R37: a gesture stays with the scroller that took its first
+                // movement, whether the pointer is still over it or not, and chains no
+                // further at its edge; while it lasts, no other scroller takes it.
+                let latched = window.scroll_gesture.and_then(|gesture| gesture.target);
+                let mine = latched == Some(key);
+                if phase == DispatchPhase::Bubble
+                    && (mine || (latched.is_none() && hitbox.should_handle_scroll(window)))
+                {
                     let mut scroll_offset = scroll_offset.borrow_mut();
                     let old_scroll_offset = *scroll_offset;
                     let mut delta = event.delta.pixel_delta(line_height);
@@ -4320,8 +4329,13 @@ impl Interactivity {
                             scrollbar.borrow_mut().last_activity =
                                 Some(cx.background_executor().now());
                         }
+                        if let Some(gesture) = window.scroll_gesture.as_mut() {
+                            gesture.target.get_or_insert(key);
+                        }
                         cx.stop_propagation();
                         cx.notify(current_view);
+                    } else if mine {
+                        cx.stop_propagation();
                     } else if let Some(max) = max {
                         let held_y = contain.y
                             && overflow.y == Overflow::Scroll
