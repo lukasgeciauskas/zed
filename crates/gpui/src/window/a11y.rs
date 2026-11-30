@@ -64,6 +64,18 @@
 //! a frame have been prepainted, we send the resulting [`TreeUpdate`] object to
 //! the adapter and the screen reader can announce the changes.
 //!
+//! #### Cached views
+//!
+//! A cached view ([`AnyView::cached`]) whose prepaint and paint a frame reuses
+//! runs neither, so prepaint also records, in order, what it does to the tree
+//! ([`A11yRecord`]): each node as it was finished, its bounds and focus handle,
+//! names, relations and active descendant claims. A frame that reuses a view's
+//! prepaint replays that range of the last frame's records under the node that
+//! is current, as if the view had prepainted again, and records it anew for the
+//! next frame (Astryx patch R15's addition). Focus and active descendants are
+//! worked out again from the window's focus; relations, names from contents and
+//! text nodes are resolved when the frame's tree is finished, as for any node.
+//!
 //! #### Synthetic children
 //!
 //! Additionally, some nodes can register "synthetic children" using
@@ -94,7 +106,9 @@
 //! - [`Interactivity::paint`], which is called by:
 //! - [`StatefulInteractiveElement::on_a11y_action`], which is a public-facing API
 //!
-//! These are cleared at the start of a frame, and re-populated during painting.
+//! These are cleared at the start of a frame, and re-populated during painting;
+//! a cached view whose paint a frame reuses moves its listeners over from the
+//! frame before.
 //!
 //! [`NodeId`]: accesskit::NodeId
 
@@ -108,6 +122,7 @@ use accesskit::{Action, NodeId, TreeUpdate};
 use gpui_util::collections::{FxHashMap, FxHashSet};
 use smallvec::SmallVec;
 use std::hash::{Hash, Hasher};
+use std::ops::Range;
 use std::sync::{
     Arc,
     atomic::{AtomicBool, Ordering},
@@ -119,6 +134,38 @@ pub(crate) const ROOT_NODE_ID: NodeId = NodeId(0);
 /// A listener for an accessibility action on a specific node.
 pub(crate) type A11yActionListener =
     Box<dyn FnMut(Option<&accesskit::ActionData>, &mut Window, &mut App) + 'static>;
+
+/// A frame's action listeners in paint order: the node, the action, and the listener, which
+/// is out while it runs and once a later frame that reuses its paint has taken it.
+pub(crate) type A11yActionListeners = Vec<(NodeId, Action, Option<A11yActionListener>)>;
+
+/// What prepaint did to the accessibility tree, recorded in order so that a frame that
+/// reuses a cached view's prepaint rebuilds the view's part of the tree (Astryx patch R15's
+/// addition). Each records a call of the builder; replaying a range makes those calls again.
+pub(crate) enum A11yRecord {
+    /// A node was pushed and became the current node.
+    Open(NodeId),
+    /// The current node was finished, as it is here, children and all.
+    Close(NodeId, accesskit::Node),
+    /// A leaf (a synthetic child) was added to the current node.
+    Leaf(NodeId, accesskit::Node),
+    /// Where a node's element is, for the `Click` action.
+    Bounds(NodeId, Bounds<Pixels>),
+    /// A node's element tracks this focus handle; the node is focused while it is.
+    Focusable(NodeId, FocusId),
+    /// A node claims to be the active descendant of a focused ancestor.
+    ActiveDescendant(NodeId),
+    /// A node is the active descendant of the element tracking this handle while it is
+    /// focused (Astryx patch R13).
+    ActiveDescendantOf(NodeId, FocusId),
+    /// A name relations refer to (Astryx patch R15).
+    Name(SharedString, NodeId),
+    /// A relation by name (Astryx patches R15, R31).
+    Relation(NodeId, A11yRelation, SmallVec<[SharedString; 2]>),
+    /// Where a node came from, for the debug dump.
+    #[cfg(debug_assertions)]
+    Info(NodeId, debug::NodeDebugInfo),
+}
 
 /// Per-window accessibility state.
 ///
@@ -161,7 +208,11 @@ pub(crate) struct A11y {
     pub(crate) nodes: A11yNodeBuilder,
     pub(crate) focus_ids: FxHashMap<NodeId, FocusId>,
     pub(crate) node_bounds: FxHashMap<NodeId, Bounds<Pixels>>,
-    pub(crate) action_listeners: FxHashMap<NodeId, Vec<(Action, A11yActionListener)>>,
+    /// The action listeners the last frame painted (this frame's, while it paints).
+    pub(crate) action_listeners: A11yActionListeners,
+    /// The frame before's, while a frame is drawn, for the cached views whose paint it
+    /// reuses.
+    previous_action_listeners: A11yActionListeners,
     /// The window's title, used to label the root node so assistive
     /// technology can tell windows apart.
     window_title: Option<SharedString>,
@@ -189,7 +240,8 @@ impl A11y {
             nodes: A11yNodeBuilder::new(),
             focus_ids: FxHashMap::default(),
             node_bounds: FxHashMap::default(),
-            action_listeners: FxHashMap::default(),
+            action_listeners: Vec::new(),
+            previous_action_listeners: Vec::new(),
             window_title,
             last_focus_without_node: None,
             debug: debug::A11yDebug::default(),
@@ -236,6 +288,15 @@ impl A11y {
 
     pub(crate) fn set_focusable(&mut self, node_id: NodeId, focus_id: FocusId) {
         self.focus_ids.insert(node_id, focus_id);
+        self.nodes
+            .records
+            .push(A11yRecord::Focusable(node_id, focus_id));
+    }
+
+    /// Where a node's element is, for the `Click` action.
+    pub(crate) fn set_node_bounds(&mut self, node_id: NodeId, bounds: Bounds<Pixels>) {
+        self.node_bounds.insert(node_id, bounds);
+        self.nodes.records.push(A11yRecord::Bounds(node_id, bounds));
     }
 
     /// Report `node_id` as the currently-focused node, if it is present in the
@@ -269,6 +330,9 @@ impl A11y {
     }
 
     pub(crate) fn set_active_descendant(&mut self, node_id: NodeId) {
+        self.nodes
+            .records
+            .push(A11yRecord::ActiveDescendant(node_id));
         // The active descendant must be a descendant of the focused container,
         // not the focused node itself.
         if self.nodes.node_is_focused(node_id) {
@@ -281,6 +345,22 @@ impl A11y {
         }
         if self.nodes.has_node(node_id) && self.nodes.focus_is_ancestor_of_current() {
             self.nodes.set_active_descendant(node_id);
+        }
+    }
+
+    /// Astryx patch R13: `node_id` is the active descendant of the element tracking
+    /// `owner` while it is focused; `focus` is the window's focus.
+    pub(crate) fn set_active_descendant_of(
+        &mut self,
+        node_id: NodeId,
+        owner: FocusId,
+        focus: Option<FocusId>,
+    ) {
+        self.nodes
+            .records
+            .push(A11yRecord::ActiveDescendantOf(node_id, owner));
+        if focus == Some(owner) {
+            self.set_active_descendant_of_focused(node_id);
         }
     }
 
@@ -300,8 +380,146 @@ impl A11y {
     pub(crate) fn begin_frame(&mut self) {
         self.focus_ids.clear();
         self.node_bounds.clear();
+        std::mem::swap(
+            &mut self.action_listeners,
+            &mut self.previous_action_listeners,
+        );
         self.action_listeners.clear();
         self.nodes.begin_frame(self.window_title.as_ref());
+    }
+
+    /// Where this frame's prepaint records stand, for a cached view's prepaint range.
+    pub(crate) fn record_index(&self) -> usize {
+        self.nodes.records.len()
+    }
+
+    /// Where this frame's action listeners stand, for a cached view's paint range.
+    pub(crate) fn action_index(&self) -> usize {
+        self.action_listeners.len()
+    }
+
+    /// Registers a listener for an action on a node, while a screen reader is attached.
+    pub(crate) fn add_action_listener(
+        &mut self,
+        node_id: NodeId,
+        action: Action,
+        listener: A11yActionListener,
+    ) {
+        if self.active_this_frame {
+            self.action_listeners
+                .push((node_id, action, Some(listener)));
+        }
+    }
+
+    /// Rebuilds what `range` of the last frame's prepaint records built, for a cached view
+    /// whose prepaint this frame reuses: its nodes under the current node, with their
+    /// bounds, focus handles, names and relations, and focus and active descendants worked
+    /// out from `focus`, the window's focus now (Astryx patch R15's addition).
+    pub(crate) fn reuse_prepaint(&mut self, range: Range<usize>, focus: Option<FocusId>) {
+        if !self.active_this_frame {
+            return;
+        }
+        let previous = std::mem::take(&mut self.nodes.previous_records);
+        if let Some(records) = previous.get(range) {
+            self.replay(records, focus);
+        }
+        self.nodes.previous_records = previous;
+    }
+
+    fn replay(&mut self, records: &[A11yRecord], focus: Option<FocusId>) {
+        // The nodes this replay opened that are still open.
+        let mut open = 0usize;
+        // How deep inside a node that could not be pushed again (its id was taken this
+        // frame), which is skipped with everything in it, as a fresh prepaint skips it.
+        let mut skipping = 0usize;
+        let mut skipped: SmallVec<[NodeId; 2]> = SmallVec::new();
+        for record in records {
+            if skipping > 0 {
+                match record {
+                    A11yRecord::Open(_) => skipping += 1,
+                    A11yRecord::Close(..) => skipping -= 1,
+                    _ => {}
+                }
+                continue;
+            }
+            match record {
+                A11yRecord::Open(id) => {
+                    // A stand-in until the node closes, finished as it was.
+                    if self.nodes.push(*id, accesskit::Node::default()) {
+                        open += 1;
+                    } else {
+                        skipped.push(*id);
+                        skipping = 1;
+                    }
+                }
+                A11yRecord::Close(id, node) => {
+                    if open == 0 {
+                        continue;
+                    }
+                    debug_assert_eq!(
+                        self.nodes.ids_stack.last(),
+                        Some(id),
+                        "a replayed node closes where it opened"
+                    );
+                    let mut node = node.clone();
+                    if node.children().iter().any(|child| skipped.contains(child)) {
+                        let children: Vec<NodeId> = node
+                            .children()
+                            .iter()
+                            .copied()
+                            .filter(|child| !skipped.contains(child))
+                            .collect();
+                        node.set_children(children);
+                    }
+                    if let Some(current) = self.nodes.nodes_stack.last_mut() {
+                        *current = node;
+                    }
+                    self.nodes.pop();
+                    open -= 1;
+                }
+                A11yRecord::Leaf(id, node) => {
+                    if !self.nodes.push_leaf(*id, node.clone()) {
+                        skipped.push(*id);
+                    }
+                }
+                A11yRecord::Bounds(id, bounds) => self.set_node_bounds(*id, *bounds),
+                A11yRecord::Focusable(id, focus_id) => {
+                    self.set_focusable(*id, *focus_id);
+                    if focus == Some(*focus_id) {
+                        self.set_focus(*id);
+                    }
+                }
+                A11yRecord::ActiveDescendant(id) => self.set_active_descendant(*id),
+                A11yRecord::ActiveDescendantOf(id, owner) => {
+                    self.set_active_descendant_of(*id, *owner, focus)
+                }
+                A11yRecord::Name(name, id) => self.nodes.name_node(name.clone(), *id),
+                A11yRecord::Relation(owner, relation, names) => {
+                    self.nodes.relate(*owner, *relation, names.clone())
+                }
+                #[cfg(debug_assertions)]
+                A11yRecord::Info(id, info) => self.nodes.record_node_info(*id, info.clone()),
+            }
+        }
+        // A range that ends inside a node it opened closes it, keeping the stack balanced.
+        for _ in 0..open {
+            self.nodes.pop();
+        }
+    }
+
+    /// Moves the action listeners that `range` of the last frame's paint registered to this
+    /// frame, for a cached view whose paint this frame reuses (Astryx patch R15's addition).
+    pub(crate) fn reuse_paint(&mut self, range: Range<usize>) {
+        if !self.active_this_frame {
+            return;
+        }
+        if let Some(listeners) = self.previous_action_listeners.get_mut(range) {
+            self.action_listeners.extend(
+                listeners
+                    .iter_mut()
+                    .map(|(node_id, action, listener)| (*node_id, *action, listener.take())),
+            );
+        }
     }
 
     /// Finalize the tree and produce a [`TreeUpdate`] for the platform adapter.
@@ -314,6 +532,9 @@ impl A11y {
         let mut update = self.nodes.finalize();
         // Astryx patch R41: names from contents and relations, and text nodes.
         text::apply(&mut update, text, scale_factor);
+        // The frame before's records have served the cached views this frame reused.
+        self.nodes.previous_records.clear();
+        self.previous_action_listeners.clear();
         self.debug.capture(
             &update,
             self.nodes.focus,
@@ -420,6 +641,11 @@ pub(crate) struct A11yNodeBuilder {
     /// resolve at the end of the frame (Astryx patches R15, R31).
     named: FxHashMap<SharedString, NodeId>,
     controls: Vec<(NodeId, A11yRelation, SmallVec<[SharedString; 2]>)>,
+    /// What this frame's prepaint did, in order, for a cached view whose prepaint a later
+    /// frame reuses (Astryx patch R15's addition).
+    records: Vec<A11yRecord>,
+    /// The last frame's, while a frame is drawn: what a reused prepaint range indexes.
+    previous_records: Vec<A11yRecord>,
     #[cfg(debug_assertions)]
     node_info: FxHashMap<NodeId, debug::NodeDebugInfo>,
 }
@@ -435,6 +661,8 @@ impl A11yNodeBuilder {
             active_descendant: None,
             named: FxHashMap::default(),
             controls: Vec::new(),
+            records: Vec::new(),
+            previous_records: Vec::new(),
             #[cfg(debug_assertions)]
             node_info: FxHashMap::default(),
         }
@@ -443,6 +671,7 @@ impl A11yNodeBuilder {
     /// Records provenance for a node already pushed this frame. Debug builds only.
     #[cfg(debug_assertions)]
     pub(crate) fn record_node_info(&mut self, id: NodeId, info: debug::NodeDebugInfo) {
+        self.records.push(A11yRecord::Info(id, info.clone()));
         self.node_info.insert(id, info);
     }
 
@@ -475,6 +704,7 @@ impl A11yNodeBuilder {
         }
         self.ids_stack.push(id);
         self.nodes_stack.push(node);
+        self.records.push(A11yRecord::Open(id));
         true
     }
 
@@ -491,6 +721,7 @@ impl A11yNodeBuilder {
         if let Some(parent) = self.nodes_stack.last_mut() {
             parent.push_child(id);
         }
+        self.records.push(A11yRecord::Leaf(id, node.clone()));
         self.all_nodes.push((id, node));
         true
     }
@@ -505,12 +736,15 @@ impl A11yNodeBuilder {
         debug_assert!(self.ids_stack.len() > 1, "pop would remove the root node");
 
         if let (Some(id), Some(node)) = (self.ids_stack.pop(), self.nodes_stack.pop()) {
+            self.records.push(A11yRecord::Close(id, node.clone()));
             self.all_nodes.push((id, node));
         }
     }
 
     /// Push the root node to start a new frame.
     fn begin_frame(&mut self, window_title: Option<&SharedString>) {
+        std::mem::swap(&mut self.records, &mut self.previous_records);
+        self.records.clear();
         self.all_nodes.clear();
         self.ids_stack.clear();
         self.nodes_stack.clear();
@@ -532,6 +766,7 @@ impl A11yNodeBuilder {
 
     /// Astryx patch R15: gives `id` a name relations can refer to.
     pub(crate) fn name_node(&mut self, name: SharedString, id: NodeId) {
+        self.records.push(A11yRecord::Name(name.clone(), id));
         self.named.insert(name, id);
     }
 
@@ -542,6 +777,8 @@ impl A11yNodeBuilder {
         relation: A11yRelation,
         names: SmallVec<[SharedString; 2]>,
     ) {
+        self.records
+            .push(A11yRecord::Relation(owner, relation, names.clone()));
         self.controls.push((owner, relation, names));
     }
 
@@ -1032,6 +1269,89 @@ mod tests {
         a11y.nodes.pop(); // second
 
         a11y.nodes.pop(); // container
+    }
+
+    // Astryx patch R15 addition: a frame that reuses a cached view's prepaint replays the
+    // range of records the view's prepaint left in the last frame, under the node current
+    // now, with focus worked out again; the replay is recorded for the next frame in turn.
+    #[test]
+    fn a_replayed_range_rebuilds_its_nodes_under_the_current_node() {
+        let (outer, panel, button, leaf, hint, other) = (
+            NodeId(1),
+            NodeId(2),
+            NodeId(3),
+            NodeId(4),
+            NodeId(5),
+            NodeId(6),
+        );
+        let focus_id = FocusId::default();
+        let bounds = crate::Bounds::new(
+            crate::point(crate::px(1.), crate::px(2.)),
+            crate::size(crate::px(3.), crate::px(4.)),
+        );
+        let mut a11y = A11y::new(Arc::new(AtomicBool::new(true)), false, None);
+        a11y.sync_active_flag();
+        let hint_named = |a11y: &mut A11y| {
+            assert!(a11y.nodes.push(hint, test_node()));
+            a11y.nodes.name_node("hint".into(), hint);
+            a11y.nodes.pop();
+        };
+
+        // The frame that builds the view inside `outer`.
+        a11y.begin_frame();
+        assert!(a11y.nodes.push(outer, test_node()));
+        let start = a11y.record_index();
+        a11y.set_node_bounds(panel, bounds);
+        assert!(a11y.nodes.push(panel, test_node()));
+        a11y.set_focusable(panel, focus_id);
+        a11y.nodes.relate(
+            panel,
+            super::A11yRelation::DescribedBy,
+            ["hint".into()].into_iter().collect(),
+        );
+        assert!(a11y.nodes.push(button, accesskit::Node::new(Role::Button)));
+        assert!(
+            a11y.nodes
+                .push_leaf(leaf, accesskit::Node::new(Role::Label))
+        );
+        a11y.nodes.pop();
+        a11y.nodes.pop();
+        let mut range = start..a11y.record_index();
+        a11y.nodes.pop();
+        hint_named(&mut a11y);
+        let built = a11y.end_frame(Default::default(), &Default::default(), 1.0);
+        let node = |update: &accesskit::TreeUpdate, id| {
+            update
+                .nodes
+                .iter()
+                .find(|(own, _)| *own == id)
+                .map(|(_, node)| node.clone())
+                .unwrap_or_else(|| panic!("no node {id:?}"))
+        };
+        assert_eq!(node(&built, panel).described_by(), [hint]);
+
+        // Two frames that reuse it, the view now inside `other` and focused.
+        for _ in 0..2 {
+            a11y.begin_frame();
+            assert!(a11y.nodes.push(other, test_node()));
+            let start = a11y.record_index();
+            a11y.reuse_prepaint(range.clone(), Some(focus_id));
+            range = start..a11y.record_index();
+            a11y.nodes.pop();
+            hint_named(&mut a11y);
+            let reused = a11y.end_frame(Default::default(), &Default::default(), 1.0);
+            assert_eq!(node(&reused, other).children(), [panel]);
+            for id in [panel, button, leaf] {
+                assert_eq!(
+                    node(&reused, id),
+                    node(&built, id),
+                    "{id:?} as it was built"
+                );
+            }
+            assert_eq!(reused.focus, panel, "focused by its handle");
+            assert_eq!(a11y.node_bounds.get(&panel), Some(&bounds));
+            assert_eq!(a11y.focus_ids.get(&panel), Some(&focus_id));
+        }
     }
 
     // Node A is focused; node C (a child of the unfocused node B) claims the
