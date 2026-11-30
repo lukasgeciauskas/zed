@@ -233,6 +233,14 @@ pub trait Styled: Sized {
         self
     }
 
+    /// Whether this element's clip bounds its sticky descendants (Astryx patch R18):
+    /// [`crate::StickyContainment::WhenScrollable`] makes it their scrollport only while its
+    /// content overflows, as Astryx's ScrollableArea `stickyContainment`.
+    fn sticky_containment(mut self, containment: crate::StickyContainment) -> Self {
+        self.style().sticky_containment = Some(containment);
+        self
+    }
+
     /// A scroll that reaches this element's edge on either axis stays here instead of moving a
     /// scrolling ancestor, as CSS `overscroll-behavior: contain` (Astryx patch R17).
     fn overscroll_contain(mut self) -> Self {
@@ -937,14 +945,6 @@ pub trait Styled: Sized {
         self
     }
 
-    /// Sets the opacity of this element and its children.
-    fn opacity(mut self, opacity: f32) -> Self {
-        self.style().opacity = Some(opacity);
-        self
-    }
-
-    /// Scales this element and its children when painted, around the
-    /// transform origin (the center by default), like CSS `scale`. Layout,
     /// Sets the space added after each character of this element's text and its children's
     /// (CSS `letter-spacing`, Astryx patch R38): pixels or rems, or a fraction of the font
     /// size, an `em` (see [`Self::letter_spacing_em`]). Zero is CSS's `normal`. It resolves
@@ -960,6 +960,14 @@ pub trait Styled: Sized {
         self
     }
 
+    /// Sets the opacity of this element and its children.
+    fn opacity(mut self, opacity: f32) -> Self {
+        self.style().opacity = Some(opacity);
+        self
+    }
+
+    /// Scales this element and its children when painted, around the
+    /// transform origin (the center by default), like CSS `scale`. Layout,
     /// and so the space the element takes, is unaffected.
     fn scale(mut self, scale: f32) -> Self {
         self.style().scale = Some(point(scale, scale));

@@ -1567,6 +1567,9 @@ pub struct Window {
     pub(crate) sticky_report: bool,
     /// The boxes sticky elements stay within: each parent's, while its children prepaint.
     pub(crate) sticky_containers: Vec<Bounds<Pixels>>,
+    /// The scrollport a fitting `StickyContainment::WhenScrollable` clip passes to its sticky
+    /// descendants, in window coordinates, with the content mask stack's depth it holds at.
+    pub(crate) sticky_ports: Vec<(usize, Bounds<Pixels>)>,
     /// Layout glide areas and the one prepainting (Astryx patch R19).
     pub(crate) layout_glides: crate::elements::LayoutGlides,
     /// Touches a raw touch listener claimed, which GPUI's recognizer no longer sees
@@ -2807,6 +2810,7 @@ impl Window {
             element_offset_stack: Vec::new(),
             sticky_report: false,
             sticky_containers: Vec::new(),
+            sticky_ports: Vec::new(),
             layout_glides: Default::default(),
             claimed_touches: FxHashSet::default(),
             inert_depth: 0,
@@ -3194,20 +3198,20 @@ impl Window {
     }
 
     /// The current text style. Which is composed of all the style refinements provided to `with_text_style`.
+    ///
+    /// A letter spacing resolves to pixels where it is declared, against the font size there,
+    /// as CSS computes `letter-spacing` (Astryx patch R38).
     pub fn text_style(&self) -> TextStyle {
         let mut style = TextStyle::default();
         for refinement in &self.text_style_stack {
             style.refine(refinement);
-    ///
-    /// A letter spacing resolves to pixels where it is declared, against the font size there,
-    /// as CSS computes `letter-spacing` (Astryx patch R38).
+            if refinement.letter_spacing.is_some() {
+                style.letter_spacing = style.letter_spacing_in_pixels(self.rem_size()).into();
+            }
         }
         style
     }
 
-            if refinement.letter_spacing.is_some() {
-                style.letter_spacing = style.letter_spacing_in_pixels(self.rem_size()).into();
-            }
     /// The forced palette this window paints with while forced colors are on (CSS
     /// `forced-colors: active`), else `None` (Astryx patch R25): the window's own
     /// ([`Self::set_forced_colors`]), else the app's ([`App::set_forced_colors`]).
@@ -5556,7 +5560,46 @@ impl Window {
     /// Inside [`Self::with_element_transform`] it is in element coordinates,
     /// the space the element's own bounds are in.
     pub fn content_mask(&self) -> ContentMask<Pixels> {
-        let mask = self.screen_content_mask();
+        self.in_element_space(self.screen_content_mask())
+    }
+
+    /// The scrollport the sticky elements drawn here stay in (Astryx patch R18), in element
+    /// coordinates: the content mask, or the one outside a clip that passes its sticky
+    /// descendants on ([`crate::StickyContainment::WhenScrollable`] while its content fits).
+    pub(crate) fn sticky_scrollport(&self) -> Bounds<Pixels> {
+        self.in_element_space(ContentMask {
+            bounds: self.screen_sticky_scrollport(),
+        })
+        .bounds
+    }
+
+    /// [`Self::sticky_scrollport`] in window coordinates.
+    pub(crate) fn screen_sticky_scrollport(&self) -> Bounds<Pixels> {
+        match self.sticky_ports.last() {
+            Some((depth, port)) if *depth == self.content_mask_stack.len() => *port,
+            _ => self.screen_content_mask().bounds,
+        }
+    }
+
+    /// Runs `f` with `port`, in window coordinates, as the scrollport of sticky elements
+    /// drawn under the current content mask, until another mask is pushed (R18).
+    pub(crate) fn with_sticky_scrollport<R>(
+        &mut self,
+        port: Option<Bounds<Pixels>>,
+        f: impl FnOnce(&mut Self) -> R,
+    ) -> R {
+        let Some(port) = port else {
+            return f(self);
+        };
+        self.sticky_ports
+            .push((self.content_mask_stack.len(), port));
+        let result = f(self);
+        self.sticky_ports.pop();
+        result
+    }
+
+    /// A mask in window coordinates, in the coordinates of the element drawing.
+    fn in_element_space(&self, mask: ContentMask<Pixels>) -> ContentMask<Pixels> {
         let transform = self.element_transform();
         if transform.is_identity() {
             return mask;

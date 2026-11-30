@@ -2278,7 +2278,7 @@ impl Element for Div {
             sticky_delta(
                 bounds,
                 sticky,
-                window.content_mask().bounds,
+                window.sticky_scrollport(),
                 window.sticky_containers.last().copied(),
             )
         } else {
@@ -2868,53 +2868,60 @@ impl Interactivity {
                             // Patch R25: the element's forced colors and direction.
                             window.with_element_paint(&style, |window| {
                                 window.with_text_style(style.text_style().cloned(), |window| {
-                                    window.with_content_mask(
-                                        style.overflow_mask(bounds, window.rem_size()),
-                                        |window| {
-                                            // Patch R20: nothing inert is a pointer target.
-                                            let hitbox =
-                                                if window.inert_depth == 0
-                                                    && self.should_insert_hitbox(&style, window, cx)
-                                                {
-                                                    Some(window.insert_hitbox(
-                                                        bounds,
-                                                        self.hitbox_behavior,
-                                                    ))
-                                                } else {
-                                                    None
-                                                };
+                                    let overflow_mask =
+                                        style.overflow_mask(bounds, window.rem_size());
+                                    // Patch R18: a fitting `WhenScrollable` clip still clips,
+                                    // but its sticky descendants keep the scrollport outside
+                                    // it. The fit is this frame's layout, so the first frame
+                                    // that overflows already bounds them.
+                                    let outer_port = (overflow_mask.is_some()
+                                        && style.sticky_containment
+                                            == crate::StickyContainment::WhenScrollable
+                                        && !self.overflows(bounds, &style, window))
+                                    .then(|| window.screen_sticky_scrollport());
+                                    window.with_content_mask(overflow_mask, |window| {
+                                        // Patch R20: nothing inert is a pointer target.
+                                        let hitbox = if window.inert_depth == 0
+                                            && self.should_insert_hitbox(&style, window, cx)
+                                        {
+                                            Some(window.insert_hitbox(bounds, self.hitbox_behavior))
+                                        } else {
+                                            None
+                                        };
 
-                                            // Window prepaint checks whether the active tooltip is still hovered
-                                            // after this, so it needs the bounds from this frame rather than the
-                                            // ones from when the tooltip was scheduled.
-                                            if self.tooltip_builder.is_some()
-                                                && let Some(hitbox) = hitbox.as_ref()
-                                                && let Some(element_state) = element_state.as_mut()
-                                            {
-                                                element_state
-                                                    .tooltip_source_bounds
-                                                    .get_or_insert_with(Default::default)
-                                                    .set(hitbox.bounds.intersect(&hitbox.content_mask.bounds));
-                                            }
+                                        // Window prepaint checks whether the active tooltip is still hovered
+                                        // after this, so it needs the bounds from this frame rather than the
+                                        // ones from when the tooltip was scheduled.
+                                        if self.tooltip_builder.is_some()
+                                            && let Some(hitbox) = hitbox.as_ref()
+                                            && let Some(element_state) = element_state.as_mut()
+                                        {
+                                            element_state
+                                                .tooltip_source_bounds
+                                                .get_or_insert_with(Default::default)
+                                                .set(hitbox.bounds.intersect(&hitbox.content_mask.bounds));
+                                        }
 
-                                            let scroll_offset = self
-                                                .clamp_scroll_position(bounds, &style, window, cx);
-                                            let result = window.with_element_opacity(
-                                                style.opacity,
-                                                |window| {
-                                                    f(&style, scroll_offset, hitbox, window, cx)
-                                                },
-                                            );
-                                            self.insert_scrollbar_hitboxes(
-                                                bounds,
-                                                &style,
-                                                scroll_offset,
-                                                window,
-                                                cx,
-                                            );
-                                            (result, element_state)
-                                        },
-                                    )
+                                        let scroll_offset =
+                                            self.clamp_scroll_position(bounds, &style, window, cx);
+                                        let result =
+                                            window.with_element_opacity(style.opacity, |window| {
+                                                window.with_sticky_scrollport(
+                                                    outer_port,
+                                                    |window| {
+                                                        f(&style, scroll_offset, hitbox, window, cx)
+                                                    },
+                                                )
+                                            });
+                                        self.insert_scrollbar_hitboxes(
+                                            bounds,
+                                            &style,
+                                            scroll_offset,
+                                            window,
+                                            cx,
+                                        );
+                                        (result, element_state)
+                                    })
                                 })
                             })
                         })
@@ -2952,6 +2959,43 @@ impl Interactivity {
             || window.is_inspector_picking(cx)
     }
 
+    /// Whether this element's content overflows an axis it clips, by this frame's layout
+    /// (Astryx patch R18).
+    fn overflows(&self, bounds: Bounds<Pixels>, style: &Style, window: &Window) -> bool {
+        let scroll_max = self.scroll_max(bounds, style, window);
+        (style.overflow.x != Overflow::Visible && scroll_max.x > Pixels::ZERO)
+            || (style.overflow.y != Overflow::Visible && scroll_max.y > Pixels::ZERO)
+    }
+
+    /// How far the padded content reaches past the bounds on each axis: as far as it scrolls.
+    fn scroll_max(&self, bounds: Bounds<Pixels>, style: &Style, window: &Window) -> Point<Pixels> {
+        fn round_to_two_decimals(pixels: Pixels) -> Pixels {
+            const ROUNDING_FACTOR: f32 = 100.0;
+            (pixels * ROUNDING_FACTOR).round() / ROUNDING_FACTOR
+        }
+
+        let rem_size = window.rem_size();
+        // Taffy lays the box out with the padding snapped to the device pixel
+        // grid (`to_taffy`); recomputed unsnapped, e.g. py_1 at a fractional
+        // rem size, it exceeds `bounds` and leaves the box scrollable by the
+        // sub-pixel difference.
+        let padding = style
+            .padding
+            .to_pixels(bounds.size.into(), rem_size)
+            .map(|edge| window.pixel_snap(*edge));
+        let padding_size = size(padding.left + padding.right, padding.top + padding.bottom);
+        // The floating point values produced by Taffy and ours often vary
+        // slightly after ~5 decimal places. This can lead to cases where after
+        // subtracting these, the container becomes scrollable for less than
+        // 0.00000x pixels. As we generally don't benefit from a precision that
+        // high for the maximum scroll, we round the scroll max to 2 decimal
+        // places here.
+        let padded_content_size = self.content_size + padding_size;
+        Point::from(padded_content_size - bounds.size)
+            .map(round_to_two_decimals)
+            .max(&Default::default())
+    }
+
     fn clamp_scroll_position(
         &self,
         bounds: Bounds<Pixels>,
@@ -2959,11 +3003,6 @@ impl Interactivity {
         window: &mut Window,
         _cx: &mut App,
     ) -> Point<Pixels> {
-        fn round_to_two_decimals(pixels: Pixels) -> Pixels {
-            const ROUNDING_FACTOR: f32 = 100.0;
-            (pixels * ROUNDING_FACTOR).round() / ROUNDING_FACTOR
-        }
-
         if let Some(scroll_offset) = self.scroll_offset.as_ref() {
             let mut scroll_to_bottom = false;
             if let Some(scroll_handle) = self.tracked_scroll_handle.as_ref() {
@@ -2983,26 +3022,7 @@ impl Interactivity {
                 .as_ref()
                 .map(|handle| handle.0.borrow_mut());
 
-            let rem_size = window.rem_size();
-            // Taffy lays the box out with the padding snapped to the device pixel
-            // grid (`to_taffy`); recomputed unsnapped, e.g. py_1 at a fractional
-            // rem size, it exceeds `bounds` and leaves the box scrollable by the
-            // sub-pixel difference.
-            let padding = style
-                .padding
-                .to_pixels(bounds.size.into(), rem_size)
-                .map(|edge| window.pixel_snap(*edge));
-            let padding_size = size(padding.left + padding.right, padding.top + padding.bottom);
-            // The floating point values produced by Taffy and ours often vary
-            // slightly after ~5 decimal places. This can lead to cases where after
-            // subtracting these, the container becomes scrollable for less than
-            // 0.00000x pixels. As we generally don't benefit from a precision that
-            // high for the maximum scroll, we round the scroll max to 2 decimal
-            // places here.
-            let padded_content_size = self.content_size + padding_size;
-            let scroll_max = Point::from(padded_content_size - bounds.size)
-                .map(round_to_two_decimals)
-                .max(&Default::default());
+            let scroll_max = self.scroll_max(bounds, style, window);
             // Clamp scroll offset in case scroll max is smaller now (e.g., if children
             // were removed or the bounds became larger).
             let mut scroll_offset = scroll_offset.borrow_mut();
@@ -7133,5 +7153,122 @@ mod sticky_tests {
             sticky_delta(el, &top(0.), port, Some(parent)),
             point(px(0.), px(20.))
         );
+    }
+}
+
+// Astryx patch R18 addition: a `StickyContainment::WhenScrollable` clip passes its sticky
+// descendants to the scroller outside it while its content fits, and bounds them again from
+// the first frame its content overflows. It clips their paint either way.
+#[cfg(test)]
+mod sticky_containment_tests {
+    use std::{cell::Cell, rc::Rc};
+
+    use crate::{
+        Context, Hsla, InteractiveElement as _, IntoElement, ParentElement, Render, ScrollHandle,
+        StatefulInteractiveElement as _, StickyContainment, Styled, TestAppContext,
+        VisualTestContext, Window, div, hsla, point, px,
+    };
+
+    fn probe() -> Hsla {
+        hsla(0.3, 0.8, 0.5, 1.)
+    }
+
+    /// A 200 px scroller holding 40 px of space, a 100 px scroller whose content (`content`
+    /// px tall) starts with a 10 px header stuck 30 px below its scrollport's top, then
+    /// 400 px more.
+    struct Page {
+        containment: StickyContainment,
+        content: Rc<Cell<f32>>,
+        outer: ScrollHandle,
+    }
+
+    impl Render for Page {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div()
+                .id("outer")
+                .w(px(200.))
+                .h(px(200.))
+                .overflow_y_scroll()
+                .track_scroll(&self.outer)
+                .child(div().h(px(40.)))
+                .child(
+                    div()
+                        .id("inner")
+                        .h(px(100.))
+                        .overflow_y_scroll()
+                        .sticky_containment(self.containment)
+                        .child(
+                            div()
+                                .h(px(self.content.get()))
+                                .child(div().sticky_top(px(30.)).h(px(10.)).bg(probe())),
+                        ),
+                )
+                .child(div().h(px(400.)))
+        }
+    }
+
+    /// Draws a frame and reads the header's top and the top and bottom of the clip it
+    /// painted in.
+    fn header(cx: &mut VisualTestContext) -> (f32, f32, f32) {
+        cx.update(|window, _| window.refresh());
+        cx.run_until_parked();
+        let scale = cx.update(|window, _| window.scale_factor());
+        let quads = cx.update(|window, _| window.painted_quads());
+        let quad = quads
+            .iter()
+            .find(|quad| quad.background.as_solid() == Some(probe()))
+            .expect("the header's quad");
+        let mask = quad.content_mask.bounds;
+        (
+            quad.bounds.origin.y.0 / scale,
+            mask.origin.y.0 / scale,
+            mask.bottom_right().y.0 / scale,
+        )
+    }
+
+    fn page(
+        cx: &mut TestAppContext,
+        containment: StickyContainment,
+    ) -> (Rc<Cell<f32>>, ScrollHandle, &mut VisualTestContext) {
+        let content = Rc::new(Cell::new(60.));
+        let outer = ScrollHandle::new();
+        let view = Page {
+            containment,
+            content: content.clone(),
+            outer: outer.clone(),
+        };
+        let (_, cx): (_, &mut VisualTestContext) = cx.add_window_view(move |_, _| view);
+        (content, outer, cx)
+    }
+
+    #[crate::test]
+    fn a_fitting_scroller_passes_its_sticky_header_to_the_outer_one(cx: &mut TestAppContext) {
+        let (content, outer, cx) = page(cx, StickyContainment::WhenScrollable);
+        // At rest the header is 40 px down, already below the outer scrollport's 30 px
+        // offset: it stays. It paints inside the inner box, which still clips.
+        assert_eq!(header(cx), (40., 40., 140.));
+
+        // Scrolled 20 px, the inner box starts at 20: the header sticks 30 px below the
+        // outer scroller's top.
+        outer.set_offset(point(px(0.), px(-20.)));
+        assert_eq!(header(cx), (30., 20., 120.));
+
+        // The inner content now overflows: from this very frame the inner scroller is the
+        // header's scrollport again, 30 px below its top, and clips it.
+        content.set(300.);
+        assert_eq!(header(cx), (50., 20., 120.));
+
+        // It fits again: the outer scroller takes the header back.
+        content.set(60.);
+        assert_eq!(header(cx), (30., 20., 120.));
+    }
+
+    #[crate::test]
+    fn a_scroller_contains_its_sticky_header_by_default(cx: &mut TestAppContext) {
+        let (_, outer, cx) = page(cx, StickyContainment::Always);
+        // Any clip is the scrollport, as in R18: 30 px below the inner box's top.
+        assert_eq!(header(cx), (70., 40., 140.));
+        outer.set_offset(point(px(0.), px(-20.)));
+        assert_eq!(header(cx), (50., 20., 120.));
     }
 }
