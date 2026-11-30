@@ -945,6 +945,21 @@ pub trait Styled: Sized {
 
     /// Scales this element and its children when painted, around the
     /// transform origin (the center by default), like CSS `scale`. Layout,
+    /// Sets the space added after each character of this element's text and its children's
+    /// (CSS `letter-spacing`, Astryx patch R38): pixels or rems, or a fraction of the font
+    /// size, an `em` (see [`Self::letter_spacing_em`]). Zero is CSS's `normal`. It resolves
+    /// to pixels here, against this element's font size, so children keep it.
+    fn letter_spacing(mut self, spacing: impl Into<DefiniteLength>) -> Self {
+        self.text_style().letter_spacing = Some(spacing.into());
+        self
+    }
+
+    /// Sets the letter spacing in `em`s of this element's font size, as CSS's `0.08em` (R38).
+    fn letter_spacing_em(mut self, em: f32) -> Self {
+        self.text_style().letter_spacing = Some(DefiniteLength::Fraction(em));
+        self
+    }
+
     /// and so the space the element takes, is unaffected.
     fn scale(mut self, scale: f32) -> Self {
         self.style().scale = Some(point(scale, scale));

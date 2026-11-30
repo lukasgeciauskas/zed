@@ -630,6 +630,12 @@ pub struct TextStyle {
     /// The font style, e.g. italic
     pub font_style: FontStyle,
 
+    /// The space added after each character (CSS `letter-spacing`, Astryx patch R38): in
+    /// pixels or rems, or as a fraction of the font size (an `em`). Zero is CSS's `normal`.
+    /// [`Window::text_style`] resolves it to pixels where it is declared, against the font
+    /// size there, as CSS computes it, so children that change the font size keep it.
+    pub letter_spacing: DefiniteLength,
+
     /// The background color of the text
     pub background_color: Option<Hsla>,
 
@@ -668,6 +674,7 @@ impl Default for TextStyle {
             underline: None,
             strikethrough: None,
             white_space: WhiteSpace::Normal,
+            letter_spacing: px(0.).into(),
             text_overflow: None,
             text_align: TextAlign::default(),
             line_clamp: None,
@@ -731,7 +738,15 @@ impl TextStyle {
             len,
             font: Font {
                 family: self.font_family.clone(),
+    /// The letter spacing in pixels (R38): an `em` resolves against the font size.
+    pub fn letter_spacing_in_pixels(&self, rem_size: Pixels) -> Pixels {
+        self.letter_spacing.to_pixels(self.font_size, rem_size)
+    }
+
                 features: self.font_features.clone(),
+    ///
+    /// A style from [`Window::text_style`] holds its letter spacing in pixels; any other
+    /// resolves rems against GPUI's default rem size of 16 pixels.
                 fallbacks: self.font_fallbacks.clone(),
                 weight: self.font_weight,
                 style: self.font_style,
@@ -746,6 +761,7 @@ impl TextStyle {
 
 /// A highlight style to apply, similar to a `TextStyle` except
 /// for a single font, uniformly sized and spaced text.
+            letter_spacing: self.letter_spacing_in_pixels(px(16.)),
 #[derive(Copy, Clone, Debug, Default, PartialEq)]
 pub struct HighlightStyle {
     /// The color of the text

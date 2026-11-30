@@ -759,6 +759,7 @@ impl WindowTextSystem {
 
         let mut process_line = |line_text: SharedString, line_start, line_end| {
             font_runs.clear();
+            let mut letter_spacing = SmallVec::<[LetterSpacingRun; 1]>::new();
 
             let mut decoration_runs = <Vec<DecorationRun>>::new();
             let mut run_start = line_start;
@@ -789,7 +790,8 @@ impl WindowTextSystem {
                     true
                 };
 
-                let font_id = self.resolve_font(&run.font);
+                push_letter_spacing(&mut letter_spacing, run_len_within_line, run.letter_spacing);
+                let font_id = self.resolve_run_font(run);
                 if let Some(font_run) = font_runs.last_mut()
                     && font_id == font_run.font_id
                     && !decoration_changed
@@ -814,6 +816,7 @@ impl WindowTextSystem {
                 &line_text,
                 font_size,
                 &font_runs,
+                spaced(&letter_spacing),
                 wrap_width,
                 max_wrap_lines.map(|max| max.saturating_sub(wrapped_lines)),
             );
@@ -890,9 +893,17 @@ impl WindowTextSystem {
         SharedString: From<Text>,
     {
         let font_runs = self.font_runs(runs);
-        let layout = self
-            .line_layout_cache
-            .layout_line(text, font_size, &font_runs, force_width);
+        let mut letter_spacing = SmallVec::<[LetterSpacingRun; 1]>::new();
+        for run in runs {
+            push_letter_spacing(&mut letter_spacing, run.len, run.letter_spacing);
+        }
+        let layout = self.line_layout_cache.layout_line(
+            text,
+            font_size,
+            &font_runs,
+            spaced(&letter_spacing),
+            force_width,
+        );
         self.font_runs_buffer.set(font_runs);
         layout
     }
@@ -916,7 +927,7 @@ impl WindowTextSystem {
                 true
             };
 
-            let font_id = self.resolve_font(&run.font);
+            let font_id = self.resolve_run_font(run);
             if let Some(font_run) = font_runs.last_mut()
                 && font_id == font_run.font_id
                 && !decoration_changed
@@ -945,9 +956,20 @@ impl WindowTextSystem {
                     len: buffer.len(),
                     font_id,
                 }],
+                &[],
                 None,
             )
             .width
+    }
+
+    /// The font a run shapes with: without optional ligatures while it has letter spacing,
+    /// as in Chromium (R38).
+    fn resolve_run_font(&self, run: &TextRun) -> FontId {
+        if run.letter_spacing == Pixels::ZERO {
+            self.resolve_font(&run.font)
+        } else {
+            self.resolve_font(&run.font.clone().without_optional_ligatures())
+        }
     }
 
     /// Returns the shaped layout width of an `em`.
@@ -1113,6 +1135,9 @@ pub struct TextRun {
     pub underline: Option<UnderlineStyle>,
     /// The strikethrough style (if any)
     pub strikethrough: Option<StrikethroughStyle>,
+    /// The space added after each grapheme cluster, in pixels (CSS `letter-spacing`, Astryx
+    /// patch R38); zero for none.
+    pub letter_spacing: Pixels,
 }
 
 #[cfg(all(target_os = "macos", test))]
@@ -1210,6 +1235,24 @@ impl Font {
     /// Set this Font to be italic
     pub fn italic(mut self) -> Self {
         self.style = FontStyle::Italic;
+        self
+    }
+
+    /// This font without its optional ligatures (`liga`, `clig`, `calt`), as Chromium shapes
+    /// letter-spaced text (CSS Text 3 §8.2; Astryx patch R38). A feature the font sets itself
+    /// keeps its value, as `font-feature-settings` wins over spacing in CSS.
+    pub fn without_optional_ligatures(mut self) -> Self {
+        let set = self.features.tag_value_list();
+        let missing = ["liga", "clig", "calt"]
+            .into_iter()
+            .filter(|tag| !set.iter().any(|(set_tag, _)| set_tag == tag))
+            .map(|tag| (tag.to_string(), 0))
+            .collect::<Vec<_>>();
+        if !missing.is_empty() {
+            let mut features = set.to_vec();
+            features.extend(missing);
+            self.features = FontFeatures(Arc::new(features));
+        }
         self
     }
 }

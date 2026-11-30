@@ -1,4 +1,4 @@
-use crate::{FontId, Pixels, SharedString, TextRun, TextSystem, px};
+use crate::{FontId, Pixels, SharedString, TextRun, TextSystem, px, takes_letter_spacing};
 use collections::HashMap;
 use std::{borrow::Cow, iter, sync::Arc};
 use unicode_segmentation::UnicodeSegmentation;
@@ -33,6 +33,8 @@ pub struct LineWrapper {
     pub(crate) font_size: Pixels,
     char_widths: CharWidthCache,
     text_buffer: String,
+    /// Added to each character's width (R38).
+    letter_spacing: Pixels,
 }
 
 /// Cached character widths for one font and size.
@@ -66,7 +68,15 @@ impl LineWrapper {
             font_size,
             char_widths,
             text_buffer: String::new(),
+            letter_spacing: Pixels::ZERO,
         }
+    }
+
+    /// Adds this letter spacing to each character's width, so wrapping and truncation count
+    /// the spacing shaping adds (CSS `letter-spacing`, Astryx patch R38). A wrapper starts
+    /// with none.
+    pub fn set_letter_spacing(&mut self, spacing: Pixels) {
+        self.letter_spacing = spacing;
     }
 
     pub(crate) fn into_char_widths(self) -> CharWidthCache {
@@ -93,6 +103,7 @@ impl LineWrapper {
             text_system,
             font_id,
             font_size,
+            letter_spacing,
         } = self;
         text.clear();
         for fragment in fragments {
@@ -113,6 +124,11 @@ impl LineWrapper {
             .peekable();
         let mut width_for_char = move |character| {
             width_for_char(char_widths, character, text_system, *font_id, *font_size)
+                + if takes_letter_spacing(character) {
+                    *letter_spacing
+                } else {
+                    Pixels::ZERO
+                }
         };
         let mut grapheme_index = 0;
         let mut width_before_grapheme = px(0.);
@@ -554,7 +570,11 @@ impl LineWrapper {
             &self.text_system,
             self.font_id,
             self.font_size,
-        )
+        ) + if takes_letter_spacing(c) {
+            self.letter_spacing
+        } else {
+            Pixels::ZERO
+        }
     }
 }
 

@@ -13,6 +13,8 @@ use std::{
     },
 };
 
+use unicode_segmentation::UnicodeSegmentation;
+
 use super::LineWrapper;
 
 /// A laid out and styled line of text
@@ -621,6 +623,7 @@ impl LineLayoutCache {
         text: Text,
         font_size: Pixels,
         runs: &[FontRun],
+        letter_spacing: &[LetterSpacingRun],
         wrap_width: Option<Pixels>,
         max_lines: Option<usize>,
     ) -> Arc<WrappedLineLayout>
@@ -633,6 +636,7 @@ impl LineLayoutCache {
             text: text.as_ref(),
             font_size,
             runs,
+            letter_spacing,
             wrap_width,
             max_lines,
             force_width: None,
@@ -656,7 +660,8 @@ impl LineLayoutCache {
         } else {
             drop(state);
             let text = SharedString::from(text);
-            let unwrapped_layout = self.layout_line::<&SharedString>(&text, font_size, runs, None);
+            let unwrapped_layout =
+                self.layout_line::<&SharedString>(&text, font_size, runs, letter_spacing, None);
             let wrap_boundaries = if let Some(wrap_width) = wrap_width {
                 unwrapped_layout.compute_wrap_boundaries(
                     text.as_ref(),
@@ -676,6 +681,7 @@ impl LineLayoutCache {
                 text,
                 font_size,
                 runs: SmallVec::from(runs),
+                letter_spacing: SmallVec::from(letter_spacing),
                 wrap_width,
                 max_lines,
                 force_width: None,
@@ -697,6 +703,7 @@ impl LineLayoutCache {
         text: Text,
         font_size: Pixels,
         runs: &[FontRun],
+        letter_spacing: &[LetterSpacingRun],
         force_width: Option<Pixels>,
     ) -> Arc<LineLayout>
     where
@@ -708,6 +715,7 @@ impl LineLayoutCache {
             text: text.as_ref(),
             font_size,
             runs,
+            letter_spacing,
             wrap_width: None,
             max_lines: None,
             force_width,
@@ -737,11 +745,15 @@ impl LineLayoutCache {
             if let Some(force_width) = force_width {
                 apply_force_width_to_layout(&mut layout, force_width);
             }
+            if !letter_spacing.is_empty() {
+                apply_letter_spacing(&mut layout, &text, letter_spacing);
+            }
 
             let key = Arc::new(CacheKey {
                 text,
                 font_size,
                 runs: SmallVec::from(runs),
+                letter_spacing: SmallVec::from(letter_spacing),
                 wrap_width: None,
                 max_lines: None,
                 force_width,
@@ -801,6 +813,126 @@ fn apply_force_width_to_layout(layout: &mut LineLayout, force_width: Pixels) {
     }
 }
 
+/// A stretch of a line's text with one letter spacing (CSS `letter-spacing`, Astryx patch R38).
+#[derive(Copy, Clone, Debug, Eq, PartialEq, Hash)]
+pub(crate) struct LetterSpacingRun {
+    /// Its length in UTF-8 bytes.
+    pub len: usize,
+    /// The space added after each of its grapheme clusters.
+    pub spacing: Pixels,
+}
+
+/// Appends a stretch of text with the given spacing, merged into the last when they match.
+pub(crate) fn push_letter_spacing(
+    runs: &mut SmallVec<[LetterSpacingRun; 1]>,
+    len: usize,
+    spacing: Pixels,
+) {
+    match runs.last_mut() {
+        Some(last) if last.spacing == spacing => last.len += len,
+        _ => runs.push(LetterSpacingRun { len, spacing }),
+    }
+}
+
+/// The runs a line is shaped with: none when no run has spacing, so unspaced text keeps its
+/// cache key and skips [`apply_letter_spacing`].
+pub(crate) fn spaced(runs: &[LetterSpacingRun]) -> &[LetterSpacingRun] {
+    if runs.iter().all(|run| run.spacing == Pixels::ZERO) {
+        &[]
+    } else {
+        runs
+    }
+}
+
+/// Spaces a shaped line's letters (R38) as Chromium's `ShapeResult::ApplySpacing` does after
+/// shaping: each grapheme cluster's advance grows by its run's spacing, the last one's
+/// included, so each glyph moves right by the spacing of the clusters before it and the line
+/// grows by the spacing of them all. Clusters are taken in visual order, so right-to-left text
+/// spaces as it reads. A cluster that starts with a default-ignorable character (a zero-width
+/// space, a joiner, a direction mark) or a letter of a cursive script such as Arabic takes
+/// none, as in Chromium; one with no glyph of its own (inside a ligature) adds its spacing
+/// after the glyph before it.
+fn apply_letter_spacing(layout: &mut LineLayout, text: &str, spacing: &[LetterSpacingRun]) {
+    // Where each cluster starts, and the spacing after it.
+    let mut clusters = Vec::<(usize, Pixels)>::new();
+    let mut runs = spacing.iter();
+    let (mut run_end, mut run_spacing) = (0, Pixels::ZERO);
+    for (start, grapheme) in text.grapheme_indices(true) {
+        while start >= run_end {
+            if let Some(run) = runs.next() {
+                run_end += run.len;
+                run_spacing = run.spacing;
+            } else {
+                run_end = usize::MAX;
+                run_spacing = Pixels::ZERO;
+            }
+        }
+        let spaced = grapheme.chars().next().is_some_and(takes_letter_spacing);
+        clusters.push((start, if spaced { run_spacing } else { Pixels::ZERO }));
+    }
+    let cluster_of = |index: usize| {
+        clusters
+            .partition_point(|(start, _)| *start <= index)
+            .saturating_sub(1)
+    };
+
+    // Each cluster's leftmost glyph, for those that have glyphs.
+    let mut left = vec![None::<Pixels>; clusters.len()];
+    for glyph in layout.runs.iter().flat_map(|run| &run.glyphs) {
+        let x = &mut left[cluster_of(glyph.index)];
+        *x = Some(x.map_or(glyph.position.x, |x| x.min(glyph.position.x)));
+    }
+    let Some(mut owner) = left.iter().position(Option::is_some) else {
+        return;
+    };
+    let mut advance = vec![Pixels::ZERO; clusters.len()];
+    for (ix, (_, spacing)) in clusters.iter().enumerate() {
+        if left[ix].is_some() {
+            owner = ix;
+        }
+        advance[owner] += *spacing;
+    }
+
+    let mut order = (0..clusters.len())
+        .filter(|ix| left[*ix].is_some())
+        .collect::<Vec<_>>();
+    order.sort_by(|a, b| {
+        let (a_x, b_x) = (left[*a].unwrap_or_default(), left[*b].unwrap_or_default());
+        a_x.0.total_cmp(&b_x.0).then(a.cmp(b))
+    });
+    let mut shift = vec![Pixels::ZERO; clusters.len()];
+    let mut total = Pixels::ZERO;
+    for ix in order {
+        shift[ix] = total;
+        total += advance[ix];
+    }
+    for glyph in layout.runs.iter_mut().flat_map(|run| run.glyphs.iter_mut()) {
+        glyph.position.x += shift[cluster_of(glyph.index)];
+    }
+    layout.width += total;
+}
+
+/// Whether a cluster starting with this character takes letter spacing: not a default
+/// ignorable one or a form feed, carriage return or object replacement character (Chromium's
+/// `TreatAsZeroWidthSpace`), nor a letter of a script Chromium's `IsCursiveScript` names,
+/// found here by its Unicode block.
+pub(crate) fn takes_letter_spacing(c: char) -> bool {
+    !matches!(c as u32,
+        // Default ignorable code points.
+        0x00AD | 0x034F | 0x061C | 0x115F..=0x1160 | 0x17B4..=0x17B5 | 0x180B..=0x180F
+        | 0x200B..=0x200F | 0x202A..=0x202E | 0x2060..=0x206F | 0x3164 | 0xFE00..=0xFE0F
+        | 0xFEFF | 0xFFA0 | 0xFFF0..=0xFFF8 | 0x1BCA0..=0x1BCA3 | 0x1D173..=0x1D17A
+        | 0xE0000..=0xE0FFF
+        // Form feed, carriage return, the object replacement character.
+        | 0x0C | 0x0D | 0xFFFC
+        // Arabic, Syriac, NKo, Mandaic, Mongolian, Phags-pa, Hanifi Rohingya.
+        | 0x0600..=0x06FF | 0x0700..=0x074F | 0x0750..=0x077F | 0x07C0..=0x07FF
+        | 0x0840..=0x085F | 0x0860..=0x086F | 0x0870..=0x08FF | 0x1800..=0x18AF
+        | 0xA840..=0xA87F | 0xFB50..=0xFDFF | 0xFE70..=0xFEFE | 0x10D00..=0x10D3F
+        | 0x10EC0..=0x10EFF | 0x11660..=0x1167F | 0x1EE00..=0x1EEFF
+    )
+}
+
 /// A run of text with a single font.
 #[derive(Copy, Clone, Debug, Eq, PartialEq, Hash)]
 #[expect(missing_docs)]
@@ -818,6 +950,7 @@ struct CacheKey {
     text: SharedString,
     font_size: Pixels,
     runs: SmallVec<[FontRun; 1]>,
+    letter_spacing: SmallVec<[LetterSpacingRun; 1]>,
     wrap_width: Option<Pixels>,
     max_lines: Option<usize>,
     force_width: Option<Pixels>,
@@ -828,6 +961,7 @@ struct CacheKeyRef<'a> {
     text: &'a str,
     font_size: Pixels,
     runs: &'a [FontRun],
+    letter_spacing: &'a [LetterSpacingRun],
     wrap_width: Option<Pixels>,
     max_lines: Option<usize>,
     force_width: Option<Pixels>,
@@ -853,6 +987,7 @@ impl AsCacheKeyRef for CacheKey {
             text: &self.text,
             font_size: self.font_size,
             runs: self.runs.as_slice(),
+            letter_spacing: self.letter_spacing.as_slice(),
             wrap_width: self.wrap_width,
             max_lines: self.max_lines,
             force_width: self.force_width,
@@ -1137,11 +1272,11 @@ mod tests {
         }];
 
         let cold_cache = LineLayoutCache::new(Arc::new(NoopTextSystem::new()), Arc::default());
-        let cold = cold_cache.layout_wrapped_line("ab", px(0.), &runs, Some(px(0.)), None);
+        let cold = cold_cache.layout_wrapped_line("ab", px(0.), &runs, &[], Some(px(0.)), None);
 
         let warm_cache = LineLayoutCache::new(Arc::new(NoopTextSystem::new()), Arc::default());
-        warm_cache.layout_wrapped_line("ab", px(0.), &runs, Some(-px(0.)), None);
-        let warm = warm_cache.layout_wrapped_line("ab", px(0.), &runs, Some(px(0.)), None);
+        warm_cache.layout_wrapped_line("ab", px(0.), &runs, &[], Some(-px(0.)), None);
+        let warm = warm_cache.layout_wrapped_line("ab", px(0.), &runs, &[], Some(px(0.)), None);
 
         assert_eq!(warm.wrap_boundaries, cold.wrap_boundaries);
     }
@@ -1155,10 +1290,381 @@ mod tests {
         }];
         let cache = LineLayoutCache::new(Arc::new(NoopTextSystem::new()), Arc::default());
 
-        let unclamped = cache.layout_wrapped_line(text, px(14.), &runs, Some(px(50.)), None);
+        let unclamped = cache.layout_wrapped_line(text, px(14.), &runs, &[], Some(px(50.)), None);
         assert!(unclamped.wrap_boundaries.len() > 1);
 
-        let clamped = cache.layout_wrapped_line(text, px(14.), &runs, Some(px(50.)), Some(1));
+        let clamped = cache.layout_wrapped_line(text, px(14.), &runs, &[], Some(px(50.)), Some(1));
         assert!(clamped.wrap_boundaries.is_empty());
+    }
+}
+
+// Astryx patch R38: letter spacing applied after shaping, as Chromium does.
+#[cfg(test)]
+mod letter_spacing_tests {
+    use std::{
+        cell::{Cell, RefCell},
+        ops::Range,
+        rc::Rc,
+        sync::Arc,
+    };
+
+    // Not a glob: `std::borrow::Borrow` in scope would take the test macro's `RefCell::borrow`.
+    use super::{
+        LetterSpacingRun, LineLayout, ShapedGlyph, ShapedRun, WrapBoundary, apply_letter_spacing,
+    };
+    use crate::{
+        Context, Font, FontId, GlyphId, InteractiveElement, IntoElement, NoopTextSystem,
+        ParentElement, Pixels, Render, Styled, TestAppContext, TextAlign, TextRun, TextSystem,
+        TruncateFrom, UnderlineStyle, Window, WindowTextSystem, canvas, div, font, point, px, size,
+    };
+
+    fn text_system() -> WindowTextSystem {
+        WindowTextSystem::new(Arc::new(TextSystem::new(Arc::new(NoopTextSystem::new()))))
+    }
+
+    fn run(len: usize, spacing: f32) -> TextRun {
+        TextRun {
+            len,
+            font: font("Spaced"),
+            letter_spacing: px(spacing),
+            ..Default::default()
+        }
+    }
+
+    fn xs(layout: &LineLayout) -> Vec<f32> {
+        layout
+            .runs
+            .iter()
+            .flat_map(|run| &run.glyphs)
+            .map(|glyph| f32::from(glyph.position.x))
+            .collect()
+    }
+
+    fn spaced_by(plain: &LineLayout, shifts: &[f32]) -> Vec<f32> {
+        xs(plain)
+            .iter()
+            .zip(shifts)
+            .map(|(x, shift)| x + shift)
+            .collect()
+    }
+
+    #[test]
+    fn each_glyph_moves_by_the_spacing_of_the_clusters_before_it() {
+        let text_system = text_system();
+        let plain = text_system.layout_line("abc", px(10.), &[run(3, 0.)], None);
+        let spaced = text_system.layout_line("abc", px(10.), &[run(3, 2.)], None);
+        assert_eq!(xs(&spaced), spaced_by(&plain, &[0., 2., 4.]));
+        // Chromium adds the spacing after the last character too.
+        assert_eq!(spaced.width, plain.width + px(6.));
+
+        // Each run spaces by its own value.
+        let plain = text_system.layout_line("abcd", px(10.), &[run(4, 0.)], None);
+        let spaced = text_system.layout_line("abcd", px(10.), &[run(2, 1.), run(2, 3.)], None);
+        assert_eq!(xs(&spaced), spaced_by(&plain, &[0., 1., 2., 5.]));
+        assert_eq!(spaced.width, plain.width + px(8.));
+    }
+
+    #[test]
+    fn a_grapheme_cluster_takes_the_spacing_once() {
+        let text_system = text_system();
+        // An e with a combining acute accent, then an x: two clusters.
+        let text = "e\u{301}x";
+        let plain = text_system.layout_line(text, px(10.), &[run(text.len(), 0.)], None);
+        let spaced = text_system.layout_line(text, px(10.), &[run(text.len(), 2.)], None);
+        assert_eq!(xs(&spaced), spaced_by(&plain, &[0., 0., 2.]));
+        assert_eq!(spaced.width, plain.width + px(4.));
+    }
+
+    #[test]
+    fn invisible_characters_and_cursive_letters_take_none() {
+        let text_system = text_system();
+        // A zero-width space takes none, as Chromium's TreatAsZeroWidthSpace.
+        let text = "a\u{200B}b";
+        let plain = text_system.layout_line(text, px(10.), &[run(text.len(), 0.)], None);
+        let spaced = text_system.layout_line(text, px(10.), &[run(text.len(), 2.)], None);
+        assert_eq!(xs(&spaced), spaced_by(&plain, &[0., 2., 2.]));
+        assert_eq!(spaced.width, plain.width + px(4.));
+
+        // Arabic letters join, so they take none; the space between words still does.
+        let text = "\u{627}\u{644} \u{628}";
+        let plain = text_system.layout_line(text, px(10.), &[run(text.len(), 0.)], None);
+        let spaced = text_system.layout_line(text, px(10.), &[run(text.len(), 2.)], None);
+        assert_eq!(xs(&spaced), spaced_by(&plain, &[0., 0., 0., 2.]));
+        assert_eq!(spaced.width, plain.width + px(2.));
+    }
+
+    fn glyph(x: f32, index: usize) -> ShapedGlyph {
+        ShapedGlyph {
+            id: GlyphId(1),
+            position: point(px(x), px(0.)),
+            index,
+            is_emoji: false,
+        }
+    }
+
+    fn layout(glyphs: Vec<ShapedGlyph>, width: f32, len: usize) -> LineLayout {
+        LineLayout {
+            font_size: px(10.),
+            width: px(width),
+            ascent: px(8.),
+            descent: px(2.),
+            runs: vec![ShapedRun {
+                font_id: FontId(1),
+                glyphs,
+            }],
+            len,
+        }
+    }
+
+    #[test]
+    fn right_to_left_glyphs_space_in_visual_order() {
+        // "abc" laid out right to left: c is leftmost.
+        let mut line = layout(vec![glyph(0., 2), glyph(10., 1), glyph(20., 0)], 30., 3);
+        let spacing = [LetterSpacingRun {
+            len: 3,
+            spacing: px(2.),
+        }];
+        apply_letter_spacing(&mut line, "abc", &spacing);
+        assert_eq!(xs(&line), vec![0., 12., 24.]);
+        assert_eq!(line.width, px(36.));
+    }
+
+    #[test]
+    fn a_cluster_without_a_glyph_spaces_after_the_glyph_before_it() {
+        // An "fi" ligature: one glyph for two clusters, then an x.
+        let mut line = layout(vec![glyph(0., 0), glyph(10., 2)], 20., 3);
+        let spacing = [LetterSpacingRun {
+            len: 3,
+            spacing: px(2.),
+        }];
+        apply_letter_spacing(&mut line, "fix", &spacing);
+        assert_eq!(xs(&line), vec![0., 14.]);
+        assert_eq!(line.width, px(26.));
+    }
+
+    #[test]
+    fn spaced_text_wraps_by_its_spaced_width() {
+        let text_system = text_system();
+        let text = "aaaa bbbb";
+        let shape = |spacing: f32| {
+            text_system
+                .shape_text(
+                    text.into(),
+                    px(10.),
+                    &[run(text.len(), spacing)],
+                    Some(px(60.)),
+                    None,
+                )
+                .unwrap()
+                .remove(0)
+        };
+        // Nine glyphs 6 px wide fit 60 px unspaced, not with 2 px after each.
+        let plain = shape(0.);
+        assert!(plain.layout.wrap_boundaries().is_empty());
+        let spaced = shape(2.);
+        assert_eq!(
+            spaced.layout.wrap_boundaries(),
+            &[WrapBoundary {
+                run_ix: 0,
+                glyph_ix: 5
+            }]
+        );
+        assert_eq!(spaced.layout.unwrapped_layout.width, px(72.));
+        assert_eq!(spaced.layout.size(px(20.)), size(px(60.), px(40.)));
+        // The second line starts after the space's spacing, where b starts.
+        assert_eq!(spaced.layout.unwrapped_layout.x_for_index(5), px(40.));
+    }
+
+    #[test]
+    fn hit_testing_agrees_with_the_spaced_glyphs() {
+        let text_system = text_system();
+        // Glyphs 6 px wide, each followed by 4 px: a at 0, b at 10, c at 20, ending at 30.
+        let line = text_system.layout_line("abc", px(10.), &[run(3, 4.)], None);
+        assert_eq!(line.x_for_index(1), px(10.));
+        assert_eq!(line.x_for_index(2), px(20.));
+        assert_eq!(line.x_for_index(3), px(30.));
+        // The spacing after a belongs to a.
+        assert_eq!(line.index_for_x(px(8.)), Some(0));
+        assert_eq!(line.index_for_x(px(10.)), Some(1));
+        assert_eq!(line.index_for_x(px(29.)), Some(2));
+        assert_eq!(line.index_for_x(px(30.)), None);
+        assert_eq!(line.closest_index_for_x(px(6.)), 1);
+        assert_eq!(line.closest_index_for_x(px(4.)), 0);
+    }
+
+    #[test]
+    fn a_different_spacing_does_not_reuse_a_cached_layout() {
+        let text_system = text_system();
+        let two = text_system.layout_line("abc", px(10.), &[run(3, 2.)], None);
+        let again = text_system.layout_line("abc", px(10.), &[run(3, 2.)], None);
+        assert!(Arc::ptr_eq(&two, &again));
+        let three = text_system.layout_line("abc", px(10.), &[run(3, 3.)], None);
+        assert!(!Arc::ptr_eq(&two, &three));
+        assert_eq!(three.width, two.width + px(3.));
+        // No spacing shapes as before: one key whatever the runs say.
+        let plain = text_system.layout_line("abc", px(10.), &[run(3, 0.)], None);
+        let split = text_system.layout_line("abc", px(10.), &[run(1, 0.), run(2, 0.)], None);
+        assert!(Arc::ptr_eq(&plain, &split));
+        assert!(!Arc::ptr_eq(&plain, &two));
+
+        let wrapped = |spacing: f32| {
+            text_system
+                .shape_text(
+                    "abc".into(),
+                    px(10.),
+                    &[run(3, spacing)],
+                    Some(px(100.)),
+                    None,
+                )
+                .unwrap()
+                .remove(0)
+                .layout
+        };
+        let (wrapped_two, wrapped_three) = (wrapped(2.), wrapped(3.));
+        assert!(!Arc::ptr_eq(&wrapped_two, &wrapped_three));
+        assert_eq!(wrapped_three.width(), wrapped_two.width() + px(3.));
+    }
+
+    #[test]
+    fn spaced_runs_shape_without_optional_ligatures() {
+        let tags = |font: Font| font.features.tag_value_list().to_vec();
+        assert_eq!(
+            tags(font("Spaced").without_optional_ligatures()),
+            vec![
+                ("liga".to_string(), 0),
+                ("clig".to_string(), 0),
+                ("calt".to_string(), 0)
+            ]
+        );
+        // A feature the font sets itself keeps its value.
+        let mut contextual = font("Spaced");
+        contextual.features = crate::FontFeatures(Arc::new(vec![("calt".into(), 1)]));
+        assert_eq!(
+            tags(contextual.without_optional_ligatures()),
+            vec![
+                ("calt".to_string(), 1),
+                ("liga".to_string(), 0),
+                ("clig".to_string(), 0)
+            ]
+        );
+    }
+
+    struct Labels(Rc<Cell<Option<Pixels>>>);
+
+    impl Render for Labels {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            let seen = self.0.clone();
+            div()
+                .flex()
+                .text_size(px(20.))
+                .letter_spacing_em(0.1)
+                .child(
+                    div()
+                        .debug_selector(|| "plain".into())
+                        .letter_spacing(px(0.))
+                        .child("abc"),
+                )
+                .child(div().debug_selector(|| "spaced".into()).child("abc"))
+                .child(
+                    div().text_size(px(10.)).child(
+                        canvas(
+                            move |_, window, _| {
+                                let style = window.text_style();
+                                seen.set(Some(style.letter_spacing_in_pixels(window.rem_size())));
+                            },
+                            |_, _, _, _| {},
+                        )
+                        .size(px(1.)),
+                    ),
+                )
+        }
+    }
+
+    #[crate::test]
+    fn an_em_resolves_where_it_is_declared_and_text_measures_with_it(cx: &mut TestAppContext) {
+        let seen = Rc::new(Cell::new(None::<Pixels>));
+        let labels = Labels(seen.clone());
+        let (_, cx): (_, &mut crate::VisualTestContext) = cx.add_window_view(move |_, _| labels);
+        cx.update(|window, _| window.refresh());
+        cx.run_until_parked();
+        // 0.1em of the 20 px font where it is declared; a 10 px child keeps 2 px, as CSS's
+        // computed value is.
+        assert_eq!(seen.get(), Some(px(2.)));
+        let plain = cx.debug_bounds("plain").unwrap();
+        let spaced = cx.debug_bounds("spaced").unwrap();
+        assert_eq!(plain.size.width, px(36.));
+        assert_eq!(spaced.size.width, px(42.));
+    }
+
+    struct Underlined(Rc<RefCell<Vec<(Range<usize>, f32, f32)>>>);
+
+    impl Render for Underlined {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            let underlines = self.0.clone();
+            canvas(
+                |_, _, _| {},
+                move |bounds, _, window, cx| {
+                    let underline = Some(UnderlineStyle {
+                        thickness: px(1.),
+                        ..Default::default()
+                    });
+                    let underlined = TextRun {
+                        underline,
+                        ..run(2, 2.)
+                    };
+                    let runs = [underlined.clone(), run(2, 2.), underlined];
+                    let line =
+                        window
+                            .text_system()
+                            .shape_line("abcdef".into(), px(10.), &runs, None);
+                    line.paint_with_underline_handler(
+                        bounds.origin,
+                        px(20.),
+                        TextAlign::Left,
+                        None,
+                        window,
+                        cx,
+                        |range, origin, width, _, _| {
+                            let x = f32::from(origin.x - bounds.origin.x);
+                            underlines.borrow_mut().push((range, x, f32::from(width)));
+                        },
+                    )
+                    .unwrap();
+                },
+            )
+            .size_full()
+        }
+    }
+
+    #[crate::test]
+    fn an_underline_covers_the_spacing_of_its_letters(cx: &mut TestAppContext) {
+        let underlines = Rc::new(RefCell::new(Vec::new()));
+        let view = Underlined(underlines.clone());
+        let (_, cx): (_, &mut crate::VisualTestContext) = cx.add_window_view(move |_, _| view);
+        cx.update(|window, _| window.refresh());
+        cx.run_until_parked();
+        // Each letter is 6 px with 2 px after it: "ab" spans 0 to 16, where c starts, and
+        // "ef" runs to the line's end, its last spacing included.
+        assert_eq!(
+            underlines.borrow()[..2],
+            [(0..2, 0., 16.), (4..6, 32., 16.)]
+        );
+    }
+
+    #[test]
+    fn truncation_counts_the_spacing() {
+        let text_system = Arc::new(TextSystem::new(Arc::new(NoopTextSystem::new())));
+        let truncate = |spacing: f32| {
+            let mut wrapper = text_system.line_wrapper(font("Spaced"), px(10.));
+            wrapper.set_letter_spacing(px(spacing));
+            let runs = [run(8, spacing)];
+            let (text, _) =
+                wrapper.truncate_line("abcdefgh".into(), px(40.), "…", &runs, TruncateFrom::End);
+            text
+        };
+        // Glyphs 6 px wide: five and the ellipsis fit 40 px unspaced, three with 2 px after
+        // each (four clusters of 8 px).
+        assert_eq!(truncate(0.), "abcde…");
+        assert_eq!(truncate(2.), "abc…");
     }
 }
