@@ -31,6 +31,11 @@ mod ime_mirror;
 mod keyboard;
 #[cfg(target_family = "wasm")]
 mod logging;
+/// Astryx patch R48: system notifications through the Notification API.
+#[cfg(any(target_family = "wasm", test))]
+mod notification_map;
+#[cfg(target_family = "wasm")]
+mod notifications;
 #[cfg(any(target_family = "wasm", test))]
 mod overlay_map;
 #[cfg(target_family = "wasm")]

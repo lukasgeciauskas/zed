@@ -78,6 +78,8 @@ pub struct WindowsPlatform {
     has_package_identity: bool,
     app_identity: RefCell<Option<(String, String)>>,
     system_notifications: RefCell<SystemNotificationState>,
+    /// The tray icon (Astryx patch R47).
+    tray: RefCell<WindowsTray>,
 }
 
 struct WindowsPlatformInner {
@@ -289,6 +291,7 @@ impl WindowsPlatform {
             invalidate_devices: Arc::new(AtomicBool::new(false)),
             app_identity: RefCell::new(None),
             system_notifications: RefCell::new(SystemNotificationState::new()),
+            tray: RefCell::new(WindowsTray::new()),
         })
     }
 
@@ -608,6 +611,8 @@ impl Platform for WindowsPlatform {
                 callback();
             },
         );
+        // An icon left in the notification area would stay until the pointer passed over it.
+        self.tray.borrow_mut().set(None).log_err();
     }
 
     fn quit(&self) {
@@ -926,6 +931,22 @@ impl Platform for WindowsPlatform {
             log::warn!("failed to set the process AppUserModelID: {error}");
         }
         *self.app_identity.borrow_mut() = Some((identifier.to_string(), name.to_string()));
+        // Astryx patch R48: clicks through the COM activator, when the app registered one.
+        self.system_notifications
+            .borrow_mut()
+            .register_activator(identifier);
+    }
+
+    fn request_notification_permission(&self) -> Task<NotificationPermission> {
+        let app_identity = self.app_identity.borrow().clone();
+        Task::ready(
+            self.system_notifications.borrow_mut().permission(
+                self.has_package_identity,
+                app_identity
+                    .as_ref()
+                    .map(|(identifier, name)| (identifier.as_str(), name.as_str())),
+            ),
+        )
     }
 
     fn show_system_notification(&self, notification: gpui::SystemNotification) {
@@ -954,6 +975,20 @@ impl Platform for WindowsPlatform {
         self.system_notifications
             .borrow_mut()
             .on_response(&self.foreground_executor, callback);
+    }
+
+    fn tray_icon_supported(&self) -> bool {
+        true
+    }
+
+    fn set_tray_icon(&self, icon: Option<&TrayIcon>) -> Result<()> {
+        self.tray.borrow_mut().set(icon)
+    }
+
+    fn on_tray_event(&self, callback: Box<dyn FnMut(TrayEvent)>) {
+        self.tray
+            .borrow_mut()
+            .on_event(&self.foreground_executor, callback);
     }
 
     fn set_menus(&self, menus: Vec<Menu>, _keymap: &Keymap) {

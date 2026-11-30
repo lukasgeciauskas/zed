@@ -9,6 +9,7 @@ use crate::{
 };
 #[cfg(any(test, feature = "test-support"))]
 use crate::{DisplayId, NoopTextSystem, PathPromptOptions};
+use crate::{NotificationPermission, TrayEvent, TrayIcon};
 use anyhow::Result;
 #[cfg(any(test, feature = "test-support"))]
 use collections::VecDeque;
@@ -54,6 +55,10 @@ pub(crate) struct TestPlatform {
     auto_hide_scrollbars: Cell<bool>,
     pub opened_url: RefCell<Option<String>>,
     pub(crate) system_notifications: RefCell<TestSystemNotifications>,
+    /// The tray icon and its callback (Astryx patch R47).
+    pub(crate) tray: RefCell<TestTray>,
+    /// How many times the app asked the platform to quit.
+    quit_requests: Cell<usize>,
     pub text_system: Arc<dyn PlatformTextSystem>,
     pub expect_restart:
         RefCell<Option<oneshot::Sender<(Option<PathBuf>, Vec<std::ffi::OsString>)>>>,
@@ -119,6 +124,31 @@ pub(crate) struct TestSystemNotifications {
     pub(crate) delivered: Vec<SystemNotification>,
     pub(crate) dismissed: Vec<SharedString>,
     response_callback: Option<Box<dyn FnMut(SystemNotificationResponse)>>,
+    /// What a permission request answers (Astryx patch R48); `Granted` unless a test sets it.
+    pub(crate) permission: Option<NotificationPermission>,
+    /// How many times the app asked for permission.
+    pub(crate) permission_requests: usize,
+}
+
+/// The test platform's system tray (Astryx patch R47).
+pub(crate) struct TestTray {
+    pub(crate) supported: bool,
+    /// The icon shown, if any.
+    pub(crate) icon: Option<TrayIcon>,
+    /// Every icon set, in order, with `None` for a removal.
+    pub(crate) history: Vec<Option<TrayIcon>>,
+    callback: Option<Box<dyn FnMut(TrayEvent)>>,
+}
+
+impl Default for TestTray {
+    fn default() -> Self {
+        Self {
+            supported: true,
+            icon: None,
+            history: Vec::new(),
+            callback: None,
+        }
+    }
 }
 
 /// The native pickers of the test windows (Astryx patch R16).
@@ -286,6 +316,8 @@ impl TestPlatform {
             weak: weak.clone(),
             opened_url: Default::default(),
             system_notifications: Default::default(),
+            tray: Default::default(),
+            quit_requests: Cell::new(0),
             text_system,
             headless_renderer_factory,
             menus: Default::default(),
@@ -535,6 +567,45 @@ impl TestPlatform {
     }
 
     #[cfg(any(test, feature = "test-support"))]
+    pub(crate) fn set_notification_permission(&self, permission: NotificationPermission) {
+        self.system_notifications.borrow_mut().permission = Some(permission);
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub(crate) fn notification_permission_requests(&self) -> usize {
+        self.system_notifications.borrow().permission_requests
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub(crate) fn quit_requests(&self) -> usize {
+        self.quit_requests.get()
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub(crate) fn set_tray_supported(&self, supported: bool) {
+        self.tray.borrow_mut().supported = supported;
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub(crate) fn tray_icon(&self) -> Option<TrayIcon> {
+        self.tray.borrow().icon.clone()
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub(crate) fn tray_icon_history(&self) -> Vec<Option<TrayIcon>> {
+        self.tray.borrow().history.clone()
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub(crate) fn simulate_tray_event(&self, event: TrayEvent) {
+        let callback = self.tray.borrow_mut().callback.take();
+        if let Some(mut callback) = callback {
+            callback(event);
+            self.tray.borrow_mut().callback.get_or_insert(callback);
+        }
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
     pub(crate) fn simulate_system_notification_response(
         &self,
         response: SystemNotificationResponse,
@@ -617,7 +688,9 @@ impl Platform for TestPlatform {
         unimplemented!()
     }
 
-    fn quit(&self) {}
+    fn quit(&self) {
+        self.quit_requests.set(self.quit_requests.get() + 1);
+    }
 
     fn restart(&self, path: Option<PathBuf>, arguments: Vec<std::ffi::OsString>) {
         if let Some(tx) = self.expect_restart.take() {
@@ -835,6 +908,34 @@ impl Platform for TestPlatform {
         callback: Box<dyn FnMut(SystemNotificationResponse)>,
     ) {
         self.system_notifications.borrow_mut().response_callback = Some(callback);
+    }
+
+    fn request_notification_permission(&self) -> Task<NotificationPermission> {
+        let mut system_notifications = self.system_notifications.borrow_mut();
+        system_notifications.permission_requests += 1;
+        Task::ready(
+            system_notifications
+                .permission
+                .unwrap_or(NotificationPermission::Granted),
+        )
+    }
+
+    fn tray_icon_supported(&self) -> bool {
+        self.tray.borrow().supported
+    }
+
+    fn set_tray_icon(&self, icon: Option<&TrayIcon>) -> Result<()> {
+        let mut tray = self.tray.borrow_mut();
+        if icon.is_some() && !tray.supported {
+            anyhow::bail!("the test platform's tray is turned off");
+        }
+        tray.icon = icon.cloned();
+        tray.history.push(icon.cloned());
+        Ok(())
+    }
+
+    fn on_tray_event(&self, callback: Box<dyn FnMut(TrayEvent)>) {
+        self.tray.borrow_mut().callback = Some(callback);
     }
 
     fn set_menus(&self, menus: Vec<crate::Menu>, _keymap: &Keymap) {

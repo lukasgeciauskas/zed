@@ -16,6 +16,8 @@ mod native_picker;
 mod platform;
 mod system_notifications;
 mod system_settings;
+/// Astryx patch R47: the tray icon.
+mod tray;
 mod util;
 mod vsync;
 mod window;
@@ -34,12 +36,18 @@ pub(crate) use keyboard::*;
 pub(crate) use platform::*;
 pub(crate) use system_notifications::*;
 pub(crate) use system_settings::*;
+pub(crate) use tray::WindowsTray;
 pub(crate) use util::*;
 pub(crate) use vsync::*;
 pub(crate) use window::*;
 pub(crate) use wrapper::*;
 
 pub use platform::WindowsPlatform;
+/// Astryx patch R48: registering an unpackaged app's notification activator.
+pub use system_notifications::{
+    NOTIFICATION_ACTIVATED_ARGUMENT, NotificationActivation, notification_activator_clsid,
+    register_notification_activation, unregister_notification_activation,
+};
 
 #[cfg(feature = "test-support")]
 pub use directx_renderer::DirectXHeadlessRenderer;

@@ -10,6 +10,8 @@ mod power;
 mod system_notifications;
 #[cfg(any(feature = "wayland", feature = "x11"))]
 mod text_system;
+/// Astryx patch R47: the tray icon, as a StatusNotifierItem.
+mod tray;
 #[cfg(feature = "wayland")]
 mod wayland;
 #[cfg(feature = "x11")]

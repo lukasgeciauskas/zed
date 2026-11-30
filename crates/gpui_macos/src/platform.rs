@@ -197,6 +197,8 @@ pub(crate) struct MacPlatformState {
     /// Mirrors `[NSCursor setHiddenUntilMouseMoves:]` state, which AppKit doesn't expose.
     cursor_visible: Arc<AtomicBool>,
     system_notifications: crate::system_notifications::SystemNotificationState,
+    /// The tray icon (Astryx patch R47).
+    tray: crate::tray::MacTray,
 }
 
 /// The activation policy that stands for a windowing mode: an app is headless while it has no
@@ -266,6 +268,7 @@ impl MacPlatform {
             keyboard_mapper,
             cursor_visible: Arc::new(AtomicBool::new(true)),
             system_notifications: crate::system_notifications::SystemNotificationState::new(),
+            tray: crate::tray::MacTray::new(),
         });
         Self(state, marker)
     }
@@ -1159,6 +1162,25 @@ impl Platform for MacPlatform {
         let mut state = self.0.lock();
         let executor = state.foreground_executor.clone();
         state.system_notifications.on_response(&executor, callback);
+    }
+
+    fn request_notification_permission(&self) -> Task<gpui::NotificationPermission> {
+        let executor = self.0.lock().background_executor.clone();
+        crate::system_notifications::request_permission(&executor)
+    }
+
+    fn tray_icon_supported(&self) -> bool {
+        true
+    }
+
+    fn set_tray_icon(&self, icon: Option<&gpui::TrayIcon>) -> Result<()> {
+        self.0.lock().tray.set(self.1, icon)
+    }
+
+    fn on_tray_event(&self, callback: Box<dyn FnMut(gpui::TrayEvent)>) {
+        let mut state = self.0.lock();
+        let executor = state.foreground_executor.clone();
+        state.tray.on_event(&executor, callback);
     }
 
     fn keyboard_layout(&self) -> Box<dyn PlatformKeyboardLayout> {

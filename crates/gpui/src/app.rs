@@ -521,10 +521,26 @@ impl MissingGlyphCallbackSlot {
     }
 }
 
+/// The callbacks of notifications shown with [`App::show_notification`] and the handler of
+/// [`App::on_system_notification_response`] (Astryx patch R48).
+#[derive(Default)]
+pub(crate) struct SystemNotificationRouter {
+    /// Whether the platform's response callback is installed.
+    installed: bool,
+    handler: Option<Box<dyn FnMut(SystemNotificationResponse, &mut App)>>,
+    /// Oldest first.
+    callbacks: VecDeque<(
+        SharedString,
+        Box<dyn FnOnce(Option<SharedString>, &mut App)>,
+    )>,
+}
+
 /// Defines when the application should automatically quit.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum QuitMode {
-    /// Use [`QuitMode::Explicit`] on macOS and [`QuitMode::LastWindowClosed`] on other platforms.
+    /// Use [`QuitMode::Explicit`] on macOS and [`QuitMode::LastWindowClosed`] on other platforms,
+    /// except while the app shows a tray icon ([`App::set_tray_icon`]): an app in the tray stays
+    /// open with no window, as [`QuitMode::Explicit`] (Astryx patch R47).
     #[default]
     Default,
     /// Quit automatically when the last window is closed.
@@ -990,6 +1006,11 @@ pub struct App {
     pending_updates: usize,
     quit_mode: QuitMode,
     quitting: bool,
+    /// The icon the app shows in the system tray (Astryx patch R47).
+    tray_icon: Option<crate::TrayIcon>,
+    /// Hands notification responses to `show_notification`'s callbacks and to the handler of
+    /// `on_system_notification_response` (Astryx patch R48).
+    system_notification_router: Rc<RefCell<SystemNotificationRouter>>,
 
     // We need to ensure the leak detector drops last, after all tasks, callbacks and things have been dropped.
     // Otherwise it may report false positives.
@@ -1099,6 +1120,8 @@ impl App {
                 inspector_element_registry: InspectorElementRegistry::default(),
                 quit_mode: QuitMode::default(),
                 quitting: false,
+                tray_icon: None,
+                system_notification_router: Default::default(),
                 cursor_hide_mode: CursorHideMode::default(),
                 reduce_motion: false,
                 forced_colors: None,
@@ -1329,6 +1352,11 @@ impl App {
         self.window_handles.clear();
         self.flush_effects();
         self.quitting = true;
+        // The tray icon leaves with the app (Astryx patch R47); Windows would otherwise keep a
+        // dead icon until the pointer passes over it.
+        if self.tray_icon.take().is_some() {
+            self.platform.set_tray_icon(None).log_err();
+        }
 
         let futures = futures::future::join_all(futures);
         #[cfg(not(target_family = "wasm"))]
@@ -2175,23 +2203,179 @@ impl App {
     /// asynchronous work inside the operating system. Dropping it does not
     /// cancel dismissal.
     pub fn dismiss_system_notification(&self, tag: &str) -> Task<()> {
+        self.system_notification_router
+            .borrow_mut()
+            .callbacks
+            .retain(|(callback_tag, _)| callback_tag.as_ref() != tag);
         self.platform.dismiss_system_notification(tag)
     }
 
     /// Registers the handler invoked when the user activates a system
     /// notification, either by clicking its body or one of its action
     /// buttons. Subsequent registrations replace the handler.
-    pub fn on_system_notification_response<F>(&self, mut callback: F)
+    ///
+    /// A notification shown with [`App::show_notification`] reports to its own callback
+    /// instead, while the app keeps it (Astryx patch R48).
+    pub fn on_system_notification_response<F>(&self, callback: F)
     where
         F: 'static + FnMut(SystemNotificationResponse, &mut App),
     {
+        self.system_notification_router.borrow_mut().handler = Some(Box::new(callback));
+        self.route_system_notification_responses();
+    }
+
+    /// Shows a system notification with a title, a body and optional action buttons, and calls
+    /// `on_response` once when the person clicks it: with `None` for its body, or with the id
+    /// of the action button pressed (Astryx patch R48). Returns its tag, which
+    /// [`App::dismiss_system_notification`] takes (dismissing it drops the callback).
+    ///
+    /// Each notification gets a tag of its own. The app keeps the callbacks of its last 100
+    /// notifications; a response to an older one, or to one from an earlier run of the app (a
+    /// Windows toast clicked in the notification center after a restart, say), goes to the
+    /// handler of [`App::on_system_notification_response`]. As for
+    /// [`App::show_system_notification`], set the app's identity first
+    /// ([`App::set_app_identity`]); Windows shows nothing without it.
+    pub fn show_notification(
+        &self,
+        title: impl Into<SharedString>,
+        body: impl Into<SharedString>,
+        actions: impl IntoIterator<Item = crate::SystemNotificationAction>,
+        on_response: impl FnOnce(Option<SharedString>, &mut App) + 'static,
+    ) -> SharedString {
+        const KEPT_CALLBACKS: usize = 100;
+
+        let tag = SharedString::from(format!(
+            "gpui-notification-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        {
+            let mut router = self.system_notification_router.borrow_mut();
+            router
+                .callbacks
+                .push_back((tag.clone(), Box::new(on_response)));
+            while router.callbacks.len() > KEPT_CALLBACKS {
+                router.callbacks.pop_front();
+            }
+        }
+        self.route_system_notification_responses();
+        self.platform.show_system_notification(SystemNotification {
+            tag: tag.clone(),
+            title: title.into(),
+            body: body.into(),
+            actions: actions.into_iter().collect(),
+        });
+        tag
+    }
+
+    /// Asks the person for permission to show system notifications where the platform asks
+    /// (macOS's notification center, the browser's `Notification.requestPermission`, which some
+    /// browsers allow only in a click's handler), and resolves with the answer; Windows reports
+    /// whether toasts are on for the app and Linux whether a notification server runs (Astryx
+    /// patch R48).
+    pub fn request_notification_permission(&self) -> Task<crate::NotificationPermission> {
+        self.platform.request_notification_permission()
+    }
+
+    /// Installs the platform's response callback once; it hands each response to the callback of
+    /// the notification it answers, or else to the app's handler.
+    fn route_system_notification_responses(&self) {
+        if mem::replace(
+            &mut self.system_notification_router.borrow_mut().installed,
+            true,
+        ) {
+            return;
+        }
         let this = self.this.clone();
         self.platform
             .on_system_notification_response(Box::new(move |response| {
                 if let Some(app) = this.upgrade() {
-                    callback(response, &mut app.borrow_mut());
+                    app.borrow_mut()
+                        .update(|cx| cx.route_system_notification_response(response));
                 }
             }));
+    }
+
+    fn route_system_notification_response(&mut self, response: SystemNotificationResponse) {
+        let router = self.system_notification_router.clone();
+        let callback = {
+            let mut router = router.borrow_mut();
+            router
+                .callbacks
+                .iter()
+                .position(|(tag, _)| *tag == response.tag)
+                .and_then(|index| router.callbacks.remove(index))
+        };
+        if let Some((_, callback)) = callback {
+            callback(response.action_id, self);
+            return;
+        }
+        // Taken out for the call: the handler may replace itself or show notifications.
+        let handler = router.borrow_mut().handler.take();
+        if let Some(mut handler) = handler {
+            handler(response, self);
+            router.borrow_mut().handler.get_or_insert(handler);
+        }
+    }
+
+    /// Whether this platform can show a tray icon (Astryx patch R47): Windows, macOS and Linux
+    /// can (on Linux the desktop also needs a StatusNotifierItem host, which most panels have);
+    /// the browser and the test platform's default can't.
+    pub fn tray_icon_supported(&self) -> bool {
+        self.platform.tray_icon_supported()
+    }
+
+    /// Shows the app's icon in the system tray, or changes the one shown to this one: its
+    /// picture (a status colour, say), its tooltip or its menu (Astryx patch R47). Setting the
+    /// icon it already shows does nothing. Clicks and menu choices reach
+    /// [`App::on_tray_event`]'s handler.
+    ///
+    /// While a tray icon is shown, [`QuitMode::Default`] keeps the app running when its last
+    /// window closes, so an app hides to the tray by closing its window (or by keeping it and
+    /// not closing it, with [`Window::on_window_should_close`]); quitting removes the icon.
+    pub fn set_tray_icon(&mut self, icon: crate::TrayIcon) -> Result<()> {
+        if self.tray_icon.as_ref() == Some(&icon) {
+            return Ok(());
+        }
+        self.platform.set_tray_icon(Some(&icon))?;
+        self.tray_icon = Some(icon);
+        Ok(())
+    }
+
+    /// Changes the tray icon shown, as [`App::set_tray_icon`] with an edited copy of it (Astryx
+    /// patch R47). Fails when no tray icon is shown.
+    pub fn update_tray_icon(&mut self, update: impl FnOnce(&mut crate::TrayIcon)) -> Result<()> {
+        let mut icon = self
+            .tray_icon
+            .clone()
+            .context("the app shows no tray icon")?;
+        update(&mut icon);
+        self.set_tray_icon(icon)
+    }
+
+    /// Removes the app's tray icon, if it shows one (Astryx patch R47).
+    pub fn remove_tray_icon(&mut self) {
+        if self.tray_icon.take().is_some() {
+            self.platform.set_tray_icon(None).log_err();
+        }
+    }
+
+    /// The tray icon the app shows, if any (Astryx patch R47).
+    pub fn tray_icon(&self) -> Option<&crate::TrayIcon> {
+        self.tray_icon.as_ref()
+    }
+
+    /// Registers the handler invoked when the tray icon is clicked or double-clicked or an item
+    /// of its menu is chosen (Astryx patch R47). Subsequent registrations replace the handler.
+    pub fn on_tray_event<F>(&self, mut callback: F)
+    where
+        F: 'static + FnMut(crate::TrayEvent, &mut App),
+    {
+        let this = self.this.clone();
+        self.platform.on_tray_event(Box::new(move |event| {
+            if let Some(app) = this.upgrade() {
+                app.borrow_mut().update(|cx| callback(event, cx));
+            }
+        }));
     }
 
     /// Returns the full pathname of the current app bundle.
@@ -3506,7 +3690,10 @@ impl App {
                     let quit_on_empty = match cx.quit_mode {
                         QuitMode::Explicit => false,
                         QuitMode::LastWindowClosed => true,
-                        QuitMode::Default => cfg!(not(target_os = "macos")),
+                        // An app in the tray stays open with no window (Astryx patch R47).
+                        QuitMode::Default => {
+                            cfg!(not(target_os = "macos")) && cx.tray_icon.is_none()
+                        }
                     };
 
                     if quit_on_empty && cx.windows.is_empty() {

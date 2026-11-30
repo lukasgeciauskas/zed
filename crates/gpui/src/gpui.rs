@@ -63,6 +63,8 @@ mod tab_stop;
 mod taffy;
 mod text_content;
 mod text_system;
+/// Astryx patch R47: the system tray.
+mod tray;
 mod util;
 mod view;
 mod window;
@@ -165,6 +167,7 @@ pub use subscription::*;
 pub use svg_renderer::*;
 pub use taffy::{AvailableSpace, LayoutId};
 pub use text_system::*;
+pub use tray::*;
 pub use util::{FutureExt, Timeout};
 pub use view::*;
 pub use window::*;
