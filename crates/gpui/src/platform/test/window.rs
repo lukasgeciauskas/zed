@@ -44,6 +44,8 @@ pub(crate) struct TestWindowState {
     visibility: WindowVisibility,
     visibility_callback: Option<Box<dyn FnMut(WindowVisibility)>>,
     hover_status_change_callback: Option<Box<dyn FnMut(bool)>>,
+    /// Whether the simulated pointer is over the window (Astryx patch R39).
+    pointer_inside: bool,
     resize_callback: Option<Box<dyn FnMut(Size<Pixels>, f32)>>,
     visual_viewport: Option<Bounds<Pixels>>,
     visual_viewport_callback: Option<Box<dyn FnMut()>>,
@@ -136,6 +138,7 @@ impl TestWindow {
             visibility: WindowVisibility::Visible,
             visibility_callback: None,
             hover_status_change_callback: None,
+            pointer_inside: false,
             resize_callback: None,
             visual_viewport: None,
             visual_viewport_callback: None,
@@ -415,6 +418,24 @@ impl TestWindow {
     }
 
     pub fn simulate_input(&mut self, event: PlatformInput) -> bool {
+        // Astryx patch R39: a pointer that moves over the window, or leaves it, hovers it
+        // or stops, as the platforms report it, so the window's cursor follows.
+        let inside = match &event {
+            PlatformInput::MouseMove(_) => Some(true),
+            PlatformInput::MouseExited(_) => Some(false),
+            _ => None,
+        };
+        if let Some(inside) = inside {
+            let mut lock = self.0.lock();
+            if lock.pointer_inside != inside {
+                lock.pointer_inside = inside;
+                if let Some(mut hover) = lock.hover_status_change_callback.take() {
+                    drop(lock);
+                    hover(inside);
+                    self.0.lock().hover_status_change_callback = Some(hover);
+                }
+            }
+        }
         let mut lock = self.0.lock();
         let Some(mut callback) = lock.input_callback.take() else {
             return false;
