@@ -1,8 +1,8 @@
 use std::{path::PathBuf, rc::Rc};
 
 use gpui::{
-    AnyWindowHandle, ClipboardItem, CursorStyle, GraphicalEnvironment, PlatformDisplay,
-    PlatformKeyboardLayout, PlatformWindow, WindowParams, WindowingModes,
+    AnyWindowHandle, ClipboardItem, ClipboardWriteError, CursorStyle, GraphicalEnvironment,
+    PlatformDisplay, PlatformKeyboardLayout, PlatformWindow, WindowParams, WindowingModes,
 };
 
 #[cfg(feature = "wayland")]
@@ -180,6 +180,18 @@ impl DisplayConnection {
 
     pub(crate) fn write_to_clipboard(&self, item: ClipboardItem) {
         dispatch!(self, connection => connection.write_to_clipboard(item), headless => ())
+    }
+
+    /// A clipboard write that reports (Astryx patch R40); headless, there is no clipboard.
+    pub(crate) fn try_write_to_clipboard(
+        &self,
+        item: ClipboardItem,
+    ) -> Result<(), ClipboardWriteError> {
+        dispatch!(
+            self,
+            connection => connection.try_write_to_clipboard(item),
+            headless => Err(ClipboardWriteError::Unavailable)
+        )
     }
 
     pub(crate) fn read_from_primary(&self) -> Option<ClipboardItem> {

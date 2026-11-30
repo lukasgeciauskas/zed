@@ -111,6 +111,9 @@ pub(crate) fn load_cursor(style: CursorStyle) -> Option<HCURSOR> {
         CursorStyle::ResizeUpLeftDownRight => (&SIZENWSE, IDC_SIZENWSE),
         CursorStyle::ResizeUpRightDownLeft => (&SIZENESW, IDC_SIZENESW),
         CursorStyle::OperationNotAllowed => (&NO, IDC_NO),
+        // CSS `cursor: none` (Astryx patch R39): no cursor handle, which `SetCursor` takes as
+        // hiding the pointer while it is over the window.
+        CursorStyle::None => return None,
         _ => (&ARROW, IDC_ARROW),
     };
     Some(
@@ -168,4 +171,27 @@ pub(crate) fn system_appearance() -> Result<WindowAppearance> {
 #[inline(always)]
 fn is_color_light(color: &Color) -> bool {
     ((5 * color.G as u32) + (2 * color.R as u32) + color.B as u32) > (8 * 128)
+}
+
+#[cfg(test)]
+mod tests {
+    use gpui::CursorStyle;
+
+    use super::load_cursor;
+
+    // Astryx patch R39: CSS `cursor: none` loads no cursor, which `SetCursor` takes as hiding
+    // the pointer, while the other styles load system cursors.
+    #[test]
+    fn a_hidden_pointer_loads_no_cursor() {
+        assert!(load_cursor(CursorStyle::None).is_none());
+        for style in [
+            CursorStyle::Arrow,
+            CursorStyle::IBeam,
+            CursorStyle::PointingHand,
+            CursorStyle::ContextualMenu,
+        ] {
+            let cursor = load_cursor(style).expect("a cursor handle");
+            assert!(!cursor.0.is_null(), "{style:?} loads a system cursor");
+        }
+    }
 }

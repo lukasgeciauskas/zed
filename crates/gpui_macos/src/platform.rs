@@ -12,11 +12,11 @@ use dispatch2::DispatchQueue;
 use futures::channel::oneshot;
 use gpui::{
     Action, ActivationPolicy, ActivityGuard, AnyWindowHandle, BackgroundExecutor, ClipboardItem,
-    CursorStyle, ForegroundExecutor, GraphicalEnvironment, KeyContext, Keymap, Menu, MenuItem,
-    OsMenu, OwnedMenu, PathPromptOptions, Platform, PlatformDisplay, PlatformKeyboardLayout,
-    PlatformKeyboardMapper, PlatformTextSystem, PlatformWindow, PowerMode, Result, SystemMenuType,
-    Task, ThermalState, WindowAppearance, WindowKind, WindowParams, WindowingRequest,
-    popup::PopupNotSupportedError,
+    ClipboardWriteError, CursorStyle, ForegroundExecutor, GraphicalEnvironment, KeyContext, Keymap,
+    Menu, MenuItem, OsMenu, OwnedMenu, PathPromptOptions, Platform, PlatformDisplay,
+    PlatformKeyboardLayout, PlatformKeyboardMapper, PlatformTextSystem, PlatformWindow, PowerMode,
+    Result, SystemMenuType, Task, ThermalState, WindowAppearance, WindowKind, WindowParams,
+    WindowingRequest, popup::PopupNotSupportedError,
 };
 use gpui_apple::{
     keychain,
@@ -1257,6 +1257,17 @@ impl Platform for MacPlatform {
         if let Some(pasteboard) = &state.general_pasteboard {
             pasteboard.write(item);
         }
+    }
+
+    fn write_to_clipboard_async(
+        &self,
+        item: ClipboardItem,
+    ) -> Task<Result<(), ClipboardWriteError>> {
+        let state = self.0.lock();
+        Task::ready(match &state.general_pasteboard {
+            Some(pasteboard) => pasteboard.try_write(item),
+            None => Err(ClipboardWriteError::Unavailable),
+        })
     }
 
     fn read_from_find_pasteboard(&self) -> Option<ClipboardItem> {

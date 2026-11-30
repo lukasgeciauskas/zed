@@ -871,6 +871,10 @@ impl WaylandClientState {
         let Some(style) = self.cursor_style else {
             return;
         };
+        if style == CursorStyle::None {
+            // A pointer hidden by its style (Astryx patch R39) stays hidden.
+            return;
+        }
         let serial = self.serial_tracker.get(SerialKind::MouseEnter);
         if let Some(cursor_shape_device) = &self.cursor_shape_device {
             cursor_shape_device.set_shape(serial.as_raw(), to_shape(style));
@@ -1416,7 +1420,13 @@ impl WaylandConnection {
         }
 
         let serial = state.serial_tracker.get(SerialKind::MouseEnter);
-        if let Some(cursor_shape_device) = &state.cursor_shape_device {
+        if style == CursorStyle::None {
+            // CSS `cursor: none` (Astryx patch R39): a null surface hides the pointer, as
+            // `wl_pointer.set_cursor` documents; a later shape or surface shows it again.
+            if let Some(wl_pointer) = &state.wl_pointer {
+                wl_pointer.set_cursor(serial.as_raw(), None, 0, 0);
+            }
+        } else if let Some(cursor_shape_device) = &state.cursor_shape_device {
             cursor_shape_device.set_shape(serial.as_raw(), to_shape(style));
         } else if let Some(focused_window) = &state.mouse_focused_window {
             // cursor-shape-v1 isn't supported, set the cursor using a surface.
@@ -1502,29 +1512,47 @@ impl WaylandConnection {
     }
 
     pub(crate) fn write_to_clipboard(&self, item: gpui::ClipboardItem) {
+        // A refusal is logged where it is found, if at all, as before Astryx patch R40.
+        self.try_write_to_clipboard(item).ok();
+    }
+
+    /// Writes `item` and reports why Wayland refused it (Astryx patch R40): the compositor
+    /// offers no data device, no window has the pointer or keyboard focus, or no input serial
+    /// has arrived to take the selection with. `wl_data_device.set_selection` has no reply,
+    /// so a selection request sent is a write.
+    pub(crate) fn try_write_to_clipboard(
+        &self,
+        item: gpui::ClipboardItem,
+    ) -> Result<(), gpui::ClipboardWriteError> {
         let mut state = self.0.borrow_mut();
         let (Some(data_device_manager), Some(data_device)) = (
             state.globals.data_device_manager.clone(),
             state.data_device.clone(),
         ) else {
-            return;
+            return Err(gpui::ClipboardWriteError::Unavailable);
         };
-        if state.mouse_focused_window.is_some() || state.keyboard_focused_window.is_some() {
-            state.clipboard.set(item);
-            let Some(serial) = state.serial_tracker.selection_serial() else {
-                log::warn!(
-                    "Skipping Wayland clipboard ownership request because no keyboard or pointer press serial has been received"
-                );
-                return;
-            };
-            let data_source = data_device_manager
-                .create_data_source(&state.globals.qh, DataSourceKind::Clipboard);
-            for mime_type in TEXT_MIME_TYPES {
-                data_source.offer(mime_type.to_string());
-            }
-            data_source.offer(state.clipboard.self_mime());
-            data_device.set_selection(Some(&data_source), serial.as_raw());
+        if state.mouse_focused_window.is_none() && state.keyboard_focused_window.is_none() {
+            return Err(gpui::ClipboardWriteError::Denied(
+                "no window has the pointer or keyboard focus".to_string(),
+            ));
         }
+        state.clipboard.set(item);
+        let Some(serial) = state.serial_tracker.selection_serial() else {
+            log::warn!(
+                "Skipping Wayland clipboard ownership request because no keyboard or pointer press serial has been received"
+            );
+            return Err(gpui::ClipboardWriteError::Denied(
+                "no keyboard or pointer press serial has been received".to_string(),
+            ));
+        };
+        let data_source =
+            data_device_manager.create_data_source(&state.globals.qh, DataSourceKind::Clipboard);
+        for mime_type in TEXT_MIME_TYPES {
+            data_source.offer(mime_type.to_string());
+        }
+        data_source.offer(state.clipboard.self_mime());
+        data_device.set_selection(Some(&data_source), serial.as_raw());
+        Ok(())
     }
 
     pub(crate) fn read_from_primary(&self) -> Option<gpui::ClipboardItem> {
@@ -2457,7 +2485,10 @@ impl Dispatch<wl_pointer::WlPointer, ()> for WaylandClientStatePtr {
                     state.enter_token = None;
                     state.restore_cursor_after_hide();
                     if let Some(style) = state.cursor_style {
-                        if let Some(cursor_shape_device) = &state.cursor_shape_device {
+                        if style == CursorStyle::None {
+                            // Astryx patch R39: a hidden pointer enters hidden.
+                            wl_pointer.set_cursor(serial, None, 0, 0);
+                        } else if let Some(cursor_shape_device) = &state.cursor_shape_device {
                             cursor_shape_device.set_shape(serial, to_shape(style));
                         } else {
                             let scale = window.primary_output_scale();

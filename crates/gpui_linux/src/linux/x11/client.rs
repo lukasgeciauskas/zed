@@ -1859,17 +1859,43 @@ impl X11Client {
     }
 
     pub(crate) fn write_to_clipboard(&self, item: gpui::ClipboardItem) {
-        let mut state = self.0.borrow_mut();
-        state
-            .clipboard
-            .set_text(
-                std::borrow::Cow::Owned(item.text().unwrap_or_default()),
-                clipboard::ClipboardKind::Clipboard,
-                clipboard::WaitConfig::None,
-            )
+        self.set_clipboard_selection(item)
             .context("X11: Failed to write to clipboard (clipboard)")
             .log_with_level(log::Level::Debug);
+    }
+
+    /// Writes `item` and reports whether this client owns the CLIPBOARD selection afterwards
+    /// (Astryx patch R40). `SetSelectionOwner` has no reply, so the owner is read back with
+    /// `GetSelectionOwner`, as ICCCM's section 2.1 advises.
+    pub(crate) fn try_write_to_clipboard(
+        &self,
+        item: gpui::ClipboardItem,
+    ) -> Result<(), gpui::ClipboardWriteError> {
+        self.set_clipboard_selection(item)
+            .map_err(|error| gpui::ClipboardWriteError::Failed(error.to_string()))?;
+        if self
+            .0
+            .borrow()
+            .clipboard
+            .is_owner(clipboard::ClipboardKind::Clipboard)
+        {
+            Ok(())
+        } else {
+            Err(gpui::ClipboardWriteError::Failed(
+                "another X11 client owns the CLIPBOARD selection".to_string(),
+            ))
+        }
+    }
+
+    fn set_clipboard_selection(&self, item: gpui::ClipboardItem) -> Result<(), clipboard::Error> {
+        let mut state = self.0.borrow_mut();
+        let written = state.clipboard.set_text(
+            std::borrow::Cow::Owned(item.text().unwrap_or_default()),
+            clipboard::ClipboardKind::Clipboard,
+            clipboard::WaitConfig::None,
+        );
         state.clipboard_item.replace(item);
+        written
     }
 
     pub(crate) fn read_from_primary(&self) -> Option<gpui::ClipboardItem> {
@@ -2108,6 +2134,11 @@ impl X11ClientState {
     }
 
     fn get_cursor_icon(&mut self, style: CursorStyle) -> Option<xproto::Cursor> {
+        // CSS `cursor: none` (Astryx patch R39): the window's cursor becomes the invisible one
+        // that hiding while typing uses, so the pointer shows again where another cursor applies.
+        if style == CursorStyle::None {
+            return self.get_or_create_invisible_cursor();
+        }
         if let Some(cursor) = self.cursor_cache.get(&style) {
             return *cursor;
         }

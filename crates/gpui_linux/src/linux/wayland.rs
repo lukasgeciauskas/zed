@@ -38,5 +38,8 @@ pub(super) fn to_shape(style: CursorStyle) -> Shape {
         CursorStyle::DragLink => Shape::Alias,
         CursorStyle::DragCopy => Shape::Copy,
         CursorStyle::ContextualMenu => Shape::ContextMenu,
+        // cursor-shape-v1 has no hidden shape: a hidden pointer (Astryx patch R39) is a null
+        // cursor surface, which the client sets instead of a shape.
+        CursorStyle::None => Shape::Default,
     }
 }

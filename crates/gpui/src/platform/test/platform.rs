@@ -1,7 +1,7 @@
 use crate::{
     ActivityGuard, AnyWindowHandle, AppLifecyclePhase, BackgroundExecutor, ClipboardItem,
-    CursorStyle, DevicePixels, DummyKeyboardMapper, ForegroundExecutor, Keymap, OwnedMenu,
-    Platform, PlatformDisplay, PlatformHeadlessRenderer, PlatformKeyboardLayout,
+    ClipboardWriteError, CursorStyle, DevicePixels, DummyKeyboardMapper, ForegroundExecutor,
+    Keymap, OwnedMenu, Platform, PlatformDisplay, PlatformHeadlessRenderer, PlatformKeyboardLayout,
     PlatformKeyboardMapper, PlatformTextSystem, PromptButton, ScreenCaptureFrame,
     ScreenCaptureSource, ScreenCaptureStream, SharedString, SourceMetadata, SystemNotification,
     SystemNotificationResponse, Task, TestDisplay, TestWindow, ThermalState, WindowAppearance,
@@ -36,6 +36,8 @@ pub(crate) struct TestPlatform {
     displays_changed_callback: RefCell<Option<Box<dyn FnMut()>>>,
     active_cursor: Mutex<CursorStyle>,
     current_clipboard_item: Mutex<Option<ClipboardItem>>,
+    /// The error clipboard writes fail with, while one is set (Astryx patch R40).
+    clipboard_write_error: RefCell<Option<ClipboardWriteError>>,
     #[cfg(any(target_os = "linux", target_os = "freebsd"))]
     current_primary_item: Mutex<Option<ClipboardItem>>,
     #[cfg(target_os = "macos")]
@@ -142,7 +144,7 @@ pub(crate) struct TestPrompts {
 }
 
 impl TestPlatform {
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     pub(crate) fn cursor_style(&self) -> CursorStyle {
         *self.active_cursor.lock()
     }
@@ -273,6 +275,7 @@ impl TestPlatform {
             active_window: Default::default(),
             expect_restart: Default::default(),
             current_clipboard_item: Mutex::new(None),
+            clipboard_write_error: RefCell::new(None),
             #[cfg(any(target_os = "linux", target_os = "freebsd"))]
             current_primary_item: Mutex::new(None),
             #[cfg(target_os = "macos")]
@@ -504,6 +507,11 @@ impl TestPlatform {
     #[cfg(any(test, feature = "test-support"))]
     pub(crate) fn set_idle_sleep_prevention_fails(&self, fails: bool) {
         self.idle_sleep_prevention_fails.set(fails);
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub(crate) fn set_clipboard_write_error(&self, error: Option<ClipboardWriteError>) {
+        *self.clipboard_write_error.borrow_mut() = error;
     }
 
     #[cfg(any(test, feature = "test-support"))]
@@ -874,7 +882,21 @@ impl Platform for TestPlatform {
     }
 
     fn write_to_clipboard(&self, item: ClipboardItem) {
+        // A write the test makes fail leaves the clipboard as it was (Astryx patch R40).
+        if self.clipboard_write_error.borrow().is_none() {
+            *self.current_clipboard_item.lock() = Some(item);
+        }
+    }
+
+    fn write_to_clipboard_async(
+        &self,
+        item: ClipboardItem,
+    ) -> Task<Result<(), ClipboardWriteError>> {
+        if let Some(error) = self.clipboard_write_error.borrow().clone() {
+            return Task::ready(Err(error));
+        }
         *self.current_clipboard_item.lock() = Some(item);
+        Task::ready(Ok(()))
     }
 
     #[cfg(any(target_os = "linux", target_os = "freebsd"))]

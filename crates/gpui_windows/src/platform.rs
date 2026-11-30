@@ -1046,6 +1046,13 @@ impl Platform for WindowsPlatform {
         write_to_clipboard(item);
     }
 
+    fn write_to_clipboard_async(
+        &self,
+        item: ClipboardItem,
+    ) -> Task<Result<(), ClipboardWriteError>> {
+        Task::ready(try_write_to_clipboard(item))
+    }
+
     fn read_from_clipboard(&self) -> Option<ClipboardItem> {
         read_from_clipboard()
     }
@@ -1936,11 +1943,15 @@ mod tests {
     use std::ffi::{OsStr, OsString};
 
     use crate::clipboard::read_raw_clipboard_text;
-    use crate::{read_from_clipboard, write_to_clipboard};
-    use gpui::ClipboardItem;
+    use crate::{read_from_clipboard, try_write_to_clipboard, write_to_clipboard};
+    use gpui::{ClipboardItem, ClipboardWriteError};
     use windows::Win32::Security::Credentials::{
         CRED_PERSIST_SESSION, CRED_TYPE_GENERIC, CREDENTIALW, CredDeleteW, CredFree, CredReadW,
         CredWriteW,
+    };
+    use windows::Win32::System::DataExchange::{CloseClipboard, OpenClipboard};
+    use windows::Win32::UI::WindowsAndMessaging::{
+        CreateWindowExW, DestroyWindow, HWND_MESSAGE, WINDOW_EX_STYLE, WINDOW_STYLE,
     };
     use windows::core::{PCWSTR, PWSTR};
 
@@ -2015,8 +2026,77 @@ mod tests {
         );
     }
 
+    /// The tests that use the system clipboard take turns, since one of them holds it open.
+    static SYSTEM_CLIPBOARD: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    fn take_clipboard_turn() -> std::sync::MutexGuard<'static, ()> {
+        SYSTEM_CLIPBOARD
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    // Astryx patch R40: a write that reports says the system took the item.
+    #[test]
+    fn a_reported_clipboard_write_succeeds() {
+        let _turn = take_clipboard_turn();
+        let saved = read_from_clipboard();
+        let item = ClipboardItem::new_string("Astryx R40".to_string());
+        let result = try_write_to_clipboard(item.clone());
+        let read_back = read_from_clipboard();
+        if let Some(saved) = saved {
+            write_to_clipboard(saved);
+        }
+        assert_eq!(result, Ok(()));
+        assert_eq!(read_back, Some(item));
+    }
+
+    // Astryx patch R40: while another window holds the clipboard open, `OpenClipboard` fails
+    // and the write says so instead of only logging it.
+    #[test]
+    fn a_reported_clipboard_write_fails_while_another_thread_holds_the_clipboard() {
+        let _turn = take_clipboard_turn();
+        let (opened_tx, opened_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let holder = std::thread::spawn(move || {
+            // The clipboard is locked to the window that opens it: a second `OpenClipboard`
+            // with no window would share the first one's null owner. A message-only window is
+            // never shown.
+            let window = unsafe {
+                CreateWindowExW(
+                    WINDOW_EX_STYLE(0),
+                    windows::core::w!("STATIC"),
+                    None,
+                    WINDOW_STYLE(0),
+                    0,
+                    0,
+                    0,
+                    0,
+                    Some(HWND_MESSAGE),
+                    None,
+                    None,
+                    None,
+                )
+            }
+            .expect("a message-only window");
+            unsafe { OpenClipboard(Some(window)) }.expect("the holder opens the clipboard");
+            opened_tx.send(()).unwrap();
+            release_rx.recv().ok();
+            unsafe { CloseClipboard() }.expect("the holder closes the clipboard");
+            unsafe { DestroyWindow(window) }.ok();
+        });
+        opened_rx.recv().unwrap();
+        let result = try_write_to_clipboard(ClipboardItem::new_string("held".to_string()));
+        release_tx.send(()).unwrap();
+        holder.join().unwrap();
+        assert!(
+            matches!(&result, Err(ClipboardWriteError::Failed(message)) if message.starts_with("OpenClipboard")),
+            "{result:?}"
+        );
+    }
+
     #[test]
     fn test_clipboard() {
+        let _turn = take_clipboard_turn();
         let item = ClipboardItem::new_string("你好，我是张小白".to_string());
         write_to_clipboard(item.clone());
         assert_eq!(read_from_clipboard(), Some(item));

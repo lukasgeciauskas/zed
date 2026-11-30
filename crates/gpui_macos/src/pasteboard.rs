@@ -18,7 +18,8 @@ use strum::IntoEnumIterator as _;
 use uuid::Uuid;
 
 use gpui::{
-    ClipboardEntry, ClipboardItem, ClipboardString, ExternalPaths, Image, ImageFormat, hash,
+    ClipboardEntry, ClipboardItem, ClipboardString, ClipboardWriteError, ExternalPaths, Image,
+    ImageFormat, hash,
 };
 
 pub struct Pasteboard {
@@ -160,18 +161,25 @@ impl Pasteboard {
     }
 
     pub fn write(&self, item: ClipboardItem) {
+        if let Err(error) = self.try_write(item) {
+            log::debug!("Failed to write to the pasteboard: {error}");
+        }
+    }
+
+    /// Writes `item` and reports whether the pasteboard took it (Astryx patch R40):
+    /// `setData:forType:`, which this pasteboard writes through, returns `NO` when the
+    /// pasteboard refuses the data.
+    pub fn try_write(&self, item: ClipboardItem) -> Result<(), ClipboardWriteError> {
         match item.entries.as_slice() {
             [] => {
                 // Writing an empty list of entries just clears the clipboard.
                 self.inner.clearContents();
+                Ok(())
             }
-            [ClipboardEntry::String(string)] => {
-                self.write_plaintext(string);
-            }
-            [ClipboardEntry::Image(image)] => {
-                self.write_image(image);
-            }
-            [ClipboardEntry::ExternalPaths(_)] => {}
+            [ClipboardEntry::String(string)] => self.write_plaintext(string),
+            [ClipboardEntry::Image(image)] => self.write_image(image),
+            // File paths are not written to the pasteboard.
+            [ClipboardEntry::ExternalPaths(_)] => Err(ClipboardWriteError::UnsupportedContent),
             _ => {
                 // Agus NB: We're currently only writing string entries to the clipboard when we have more than one.
                 //
@@ -197,39 +205,47 @@ impl Pasteboard {
                     }
                 }
 
-                self.write_plaintext(&combined);
+                self.write_plaintext(&combined)
             }
         }
     }
 
-    fn write_plaintext(&self, string: &ClipboardString) {
+    fn write_plaintext(&self, string: &ClipboardString) -> Result<(), ClipboardWriteError> {
         unsafe {
             self.inner.clearContents();
 
             let text_bytes = NSData::with_bytes(string.text.as_bytes());
-            self.inner
-                .setData_forType(Some(&text_bytes), NSPasteboardTypeString);
+            self.set_data(&text_bytes, NSPasteboardTypeString)?;
 
             if let Some(metadata) = string.metadata.as_ref() {
                 let hash_bytes = ClipboardString::text_hash(&string.text).to_be_bytes();
                 let hash_bytes = NSData::with_bytes(&hash_bytes);
-                self.inner
-                    .setData_forType(Some(&hash_bytes), &self.text_hash_type);
+                self.set_data(&hash_bytes, &self.text_hash_type)?;
 
                 let metadata_bytes = NSData::with_bytes(metadata.as_bytes());
-                self.inner
-                    .setData_forType(Some(&metadata_bytes), &self.metadata_type);
+                self.set_data(&metadata_bytes, &self.metadata_type)?;
             }
         }
+        Ok(())
     }
 
-    fn write_image(&self, image: &Image) {
+    fn write_image(&self, image: &Image) -> Result<(), ClipboardWriteError> {
         self.inner.clearContents();
 
         let bytes = NSData::with_bytes(&image.bytes);
 
-        self.inner
-            .setData_forType(Some(&bytes), UTType::from(image.format).inner());
+        self.set_data(&bytes, UTType::from(image.format).inner())
+    }
+
+    /// `setData:forType:` says whether the pasteboard took the data (Astryx patch R40).
+    fn set_data(&self, data: &NSData, kind: &NSString) -> Result<(), ClipboardWriteError> {
+        if self.inner.setData_forType(Some(data), kind) {
+            Ok(())
+        } else {
+            Err(ClipboardWriteError::Failed(format!(
+                "the pasteboard refused the {kind} data"
+            )))
+        }
     }
 }
 
@@ -309,6 +325,27 @@ mod tests {
     use objc2::rc::autoreleasepool;
 
     use super::*;
+
+    // Astryx patch R40: a reported write says whether the pasteboard took the item, and that
+    // file paths are not written.
+    #[test]
+    fn a_reported_write_says_what_the_pasteboard_took() {
+        let pasteboard = Pasteboard::unique();
+        let item = ClipboardItem::new_string("Astryx R40".to_string());
+        assert_eq!(pasteboard.try_write(item.clone()), Ok(()));
+        assert_eq!(pasteboard.read(), Some(item.clone()));
+
+        let paths = ClipboardItem {
+            entries: vec![ClipboardEntry::ExternalPaths(ExternalPaths(
+                vec![PathBuf::from("/tmp")].into(),
+            ))],
+        };
+        assert_eq!(
+            pasteboard.try_write(paths),
+            Err(ClipboardWriteError::UnsupportedContent)
+        );
+        assert_eq!(pasteboard.read(), Some(item), "the pasteboard is unchanged");
+    }
 
     #[test]
     fn test_string() {

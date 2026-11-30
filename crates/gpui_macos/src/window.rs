@@ -40,8 +40,8 @@ use objc2::{
 use objc2_app_kit::NSFilenamesPboardType;
 use objc2_app_kit::{
     NSAlert, NSAlertStyle, NSAppearance, NSAutoresizingMaskOptions, NSBackingStoreType, NSBeep,
-    NSButton, NSColor, NSDragOperation, NSDraggingContext, NSDraggingImageComponent,
-    NSDraggingImageComponentIconKey, NSDraggingItem, NSEventModifierFlags, NSEventType,
+    NSButton, NSColor, NSCursor, NSDragOperation, NSDraggingContext, NSDraggingImageComponent,
+    NSDraggingImageComponentIconKey, NSDraggingItem, NSEventModifierFlags, NSEventType, NSImage,
     NSPasteboardWriting, NSRequestUserAttentionType, NSScreen, NSTrackingArea,
     NSTrackingAreaOptions, NSView, NSViewLayerContentsRedrawPolicy, NSVisualEffectBlendingMode,
     NSVisualEffectMaterial, NSVisualEffectState, NSWindow, NSWindowAnimationBehavior,
@@ -2793,7 +2793,8 @@ fn add_mouse_tracking_area(native_view: &NSView) {
 ///
 /// Must be called on the AppKit main thread.
 pub(crate) unsafe fn native_cursor(style: CursorStyle) -> *mut AnyObject {
-    // SAFETY: Each selector is an `NSCursor` class method returning a cursor.
+    // SAFETY: Each selector is an `NSCursor` class method returning a cursor; the hidden cursor
+    // lives as long as the main thread.
     unsafe {
         match style {
             CursorStyle::Arrow => msg_send![class!(NSCursor), arrowCursor],
@@ -2829,8 +2830,23 @@ pub(crate) unsafe fn native_cursor(style: CursorStyle) -> *mut AnyObject {
             CursorStyle::DragLink => msg_send![class!(NSCursor), dragLinkCursor],
             CursorStyle::DragCopy => msg_send![class!(NSCursor), dragCopyCursor],
             CursorStyle::ContextualMenu => msg_send![class!(NSCursor), contextualMenuCursor],
+            CursorStyle::None => {
+                HIDDEN_CURSOR.with(|cursor| Retained::as_ptr(cursor).cast_mut().cast::<AnyObject>())
+            }
         }
     }
+}
+
+thread_local! {
+    /// The cursor CSS `cursor: none` becomes (Astryx patch R39): a transparent 1 by 1 image, as
+    /// WebKit's `CursorMac.mm` makes it. AppKit has no hidden cursor of its own, and
+    /// `[NSCursor hide]` would keep the pointer hidden over other apps' windows too, while a
+    /// cursor rect's cursor applies only inside the view. Made once on the main thread, where
+    /// `native_cursor` runs, so `debug_state` maps it back by pointer.
+    static HIDDEN_CURSOR: Retained<NSCursor> = {
+        let image = NSImage::initWithSize(NSImage::alloc(), NSSize::new(1., 1.));
+        NSCursor::initWithImage_hotSpot(NSCursor::alloc(), &image, NSPoint::new(0., 0.))
+    };
 }
 
 extern "C" fn reset_cursor_rects(this: &AnyObject, _: Sel) {
