@@ -2879,6 +2879,16 @@ impl Interactivity {
                                             == crate::StickyContainment::WhenScrollable
                                         && !self.overflows(bounds, &style, window))
                                     .then(|| window.screen_sticky_scrollport());
+                                    // Patch R18: otherwise a clip's own box is its sticky
+                                    // descendants' scrollport, as a CSS scroll container's is,
+                                    // not the clip cut down by the clips around it: a sticky
+                                    // element in a box scrolled partly out of the page stays
+                                    // in that box.
+                                    let sticky_port = outer_port.or_else(|| {
+                                        overflow_mask.as_ref().map(|mask| {
+                                            window.element_transform().apply_bounds(mask.bounds)
+                                        })
+                                    });
                                     window.with_content_mask(overflow_mask, |window| {
                                         // Patch R20: nothing inert is a pointer target.
                                         let hitbox = if window.inert_depth == 0
@@ -2907,7 +2917,7 @@ impl Interactivity {
                                         let result =
                                             window.with_element_opacity(style.opacity, |window| {
                                                 window.with_sticky_scrollport(
-                                                    outer_port,
+                                                    sticky_port,
                                                     |window| {
                                                         f(&style, scroll_offset, hitbox, window, cx)
                                                     },
@@ -7270,5 +7280,11 @@ mod sticky_containment_tests {
         assert_eq!(header(cx), (70., 40., 140.));
         outer.set_offset(point(px(0.), px(-20.)));
         assert_eq!(header(cx), (50., 20., 120.));
+        // Scrolled 60 px, the inner box starts at -20, partly above the page: its own box
+        // is the scrollport, as a CSS scroll container's is, so the header sits 30 px below
+        // its top (10), not below the visible part's (30); the clip it paints in is the
+        // visible part.
+        outer.set_offset(point(px(0.), px(-60.)));
+        assert_eq!(header(cx), (10., 0., 80.));
     }
 }
