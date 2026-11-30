@@ -6,6 +6,14 @@ pub use gpui::Platform;
 #[cfg(target_family = "wasm")]
 pub use gpui_web::WebBackendPreference;
 
+/// Astryx patch R48: registering an unpackaged Windows app's notification activator, so a toast
+/// clicked in the notification center or after the app quit reaches it.
+#[cfg(target_os = "windows")]
+pub use gpui_windows::{
+    NOTIFICATION_ACTIVATED_ARGUMENT, NotificationActivation, notification_activator_clsid,
+    register_notification_activation, unregister_notification_activation,
+};
+
 use std::rc::Rc;
 
 /// Returns a background executor for the current platform.

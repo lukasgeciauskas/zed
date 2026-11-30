@@ -791,6 +791,27 @@ impl Platform for WebPlatform {
         )))
     }
 
+    // Astryx patch R48: system notifications through the Notification API.
+    fn show_system_notification(&self, notification: gpui::SystemNotification) {
+        crate::notifications::show(&self.foreground_executor, notification);
+    }
+
+    fn dismiss_system_notification(&self, tag: &str) -> Task<()> {
+        crate::notifications::dismiss(tag);
+        Task::ready(())
+    }
+
+    fn on_system_notification_response(
+        &self,
+        callback: Box<dyn FnMut(gpui::SystemNotificationResponse)>,
+    ) {
+        crate::notifications::on_response(callback);
+    }
+
+    fn request_notification_permission(&self) -> Task<gpui::NotificationPermission> {
+        crate::notifications::request_permission(&self.foreground_executor)
+    }
+
     fn keyboard_layout(&self) -> Box<dyn PlatformKeyboardLayout> {
         Box::new(WebKeyboardLayout)
     }

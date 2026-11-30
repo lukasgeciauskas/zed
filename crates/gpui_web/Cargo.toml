@@ -79,6 +79,10 @@ web-sys = { workspace = true, features = [
     "MouseEvent",
     "Node",
     "Navigator",
+    # Astryx patch R48: system notifications.
+    "Notification",
+    "NotificationOptions",
+    "NotificationPermission",
     "OffscreenCanvas",
     "OffscreenCanvasRenderingContext2d",
     "PointerEvent",

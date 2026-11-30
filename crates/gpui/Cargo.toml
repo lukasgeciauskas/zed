@@ -282,6 +282,10 @@ name = "astryx_forced_colors"
 path = "examples/astryx_forced_colors.rs"
 
 [[example]]
+name = "astryx_tray"
+path = "examples/astryx_tray.rs"
+
+[[example]]
 name = "svg"
 path = "examples/svg/svg.rs"
 

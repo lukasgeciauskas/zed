@@ -64,6 +64,8 @@ windows = { workspace = true, features = [
     "Win32_UI_HiDpi",
     "Win32_UI_Input_Ime",
     "Win32_UI_Input_Pointer",
+    # Astryx patch R48: the notification activator (`INotificationActivationCallback`).
+    "Win32_UI_Notifications",
 ] }
 windows-core.workspace = true
 windows-numerics = "0.3"

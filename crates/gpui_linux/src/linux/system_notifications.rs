@@ -4,12 +4,15 @@
 use gpui_util::collections::FxHashMap;
 use std::cell::RefCell;
 use std::rc::Rc;
+use std::sync::Arc;
 
 use futures::StreamExt as _;
 use futures::channel::mpsc;
 use gpui::{
-    ForegroundExecutor, SharedString, SystemNotification, SystemNotificationResponse, Task,
+    BackgroundExecutor, ForegroundExecutor, NotificationPermission, SharedString,
+    SystemNotification, SystemNotificationResponse, Task,
 };
+use parking_lot::Mutex;
 
 /// The XDG action key invoked when the user activates the notification body
 /// rather than a specific action button.
@@ -22,6 +25,35 @@ pub(crate) struct SystemNotificationState {
     response_receiver: Option<mpsc::UnboundedReceiver<SystemNotificationResponse>>,
     callback: ResponseCallback,
     _response_task: Option<Task<()>>,
+    /// The server's id of each tag's notification while it is shown (Astryx patch R48): a
+    /// notification with the same tag replaces it, and dismissing closes it.
+    ids: NotificationIds,
+}
+
+/// The server's notification ids by tag.
+#[derive(Clone, Default)]
+struct NotificationIds(Arc<Mutex<FxHashMap<SharedString, u32>>>);
+
+impl NotificationIds {
+    fn get(&self, tag: &str) -> Option<u32> {
+        self.0.lock().get(tag).copied()
+    }
+
+    fn record(&self, tag: SharedString, id: u32) {
+        self.0.lock().insert(tag, id);
+    }
+
+    /// Forgets a closed notification, unless a newer one took its tag.
+    fn closed(&self, tag: &str, id: u32) {
+        let mut ids = self.0.lock();
+        if ids.get(tag) == Some(&id) {
+            ids.remove(tag);
+        }
+    }
+
+    fn take(&self, tag: &str) -> Option<u32> {
+        self.0.lock().remove(tag)
+    }
 }
 
 impl SystemNotificationState {
@@ -32,6 +64,7 @@ impl SystemNotificationState {
             response_receiver: Some(response_receiver),
             callback: Rc::new(RefCell::new(None)),
             _response_task: None,
+            ids: NotificationIds::default(),
         }
     }
 
@@ -44,6 +77,10 @@ impl SystemNotificationState {
             .summary(&notification.title)
             .body(&notification.body)
             .action(DEFAULT_ACTION, DEFAULT_ACTION);
+        // The server replaces the notification it showed for this tag.
+        if let Some(id) = self.ids.get(&notification.tag) {
+            builder.id(id);
+        }
         let mut action_ids = FxHashMap::default();
         for (index, action) in notification.actions.iter().enumerate() {
             let transport_id = format!("gpui-action-{index}");
@@ -54,12 +91,16 @@ impl SystemNotificationState {
 
         let sender = self.response_sender.clone();
         let tag = notification.tag.clone();
+        let ids = self.ids.clone();
         // `show` connects to the session bus and `wait_for_action` blocks
         // until the notification closes, so both run off the UI thread.
         let spawn_result = std::thread::Builder::new()
             .name("system-notification".to_string())
             .spawn(move || match built.show() {
-                Ok(handle) => handle.wait_for_action(|action| {
+                Ok(handle) => {
+                    let id = handle.id();
+                    ids.record(tag.clone(), id);
+                    handle.wait_for_action(|action| {
                     let action_id = match action {
                         // Sent by `notify-rust` when the notification closes
                         // without being activated.
@@ -76,9 +117,14 @@ impl SystemNotificationState {
                         }
                     };
                     sender
-                        .unbounded_send(SystemNotificationResponse { tag, action_id })
+                        .unbounded_send(SystemNotificationResponse {
+                            tag: tag.clone(),
+                            action_id,
+                        })
                         .ok();
-                }),
+                    });
+                    ids.closed(&tag, id);
+                }
                 Err(error) => log::warn!("failed to show system notification: {error}"),
             });
         if let Err(error) = spawn_result {
@@ -86,10 +132,17 @@ impl SystemNotificationState {
         }
     }
 
-    pub(crate) fn dismiss(&self, _tag: &str) {
-        // The XDG notifications protocol only allows closing via the
-        // server-assigned id on a live handle, which `wait_for_action`
-        // consumes; stale notifications simply age out of the shade.
+    /// Closes the tag's notification through the server's `CloseNotification` (Astryx patch
+    /// R48); one already closed is left alone.
+    pub(crate) fn dismiss(&self, executor: &BackgroundExecutor, tag: &str) -> Task<()> {
+        let Some(id) = self.ids.take(tag) else {
+            return Task::ready(());
+        };
+        executor.spawn(async move {
+            if let Err(error) = close_notification(id).await {
+                log::warn!("failed to dismiss system notification: {error}");
+            }
+        })
     }
 
     pub(crate) fn on_response(
@@ -118,6 +171,34 @@ impl SystemNotificationState {
     }
 }
 
+async fn close_notification(id: u32) -> zbus::Result<()> {
+    let connection = zbus::Connection::session().await?;
+    connection
+        .call_method(
+            Some("org.freedesktop.Notifications"),
+            "/org/freedesktop/Notifications",
+            Some("org.freedesktop.Notifications"),
+            "CloseNotification",
+            &(id,),
+        )
+        .await
+        .map(drop)
+}
+
+/// Whether a notification server runs on the session bus (Astryx patch R48); the XDG protocol
+/// asks no permission.
+pub(crate) fn permission(executor: &BackgroundExecutor) -> Task<NotificationPermission> {
+    executor.spawn(async {
+        match notify_rust::get_server_information() {
+            Ok(_) => NotificationPermission::Granted,
+            Err(error) => {
+                log::info!("no notification server: {error}");
+                NotificationPermission::Unsupported
+            }
+        }
+    })
+}
+
 fn response_action_id(
     transport_id: &str,
     action_ids: &FxHashMap<String, SharedString>,
@@ -132,6 +213,23 @@ fn response_action_id(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // Astryx patch R48: a tag's notification id is kept while it shows, for a replacement or a
+    // dismissal; an older notification's closing doesn't forget a newer one's id.
+    #[test]
+    fn notification_ids_follow_their_tags() {
+        let ids = NotificationIds::default();
+        ids.record("alert".into(), 7);
+        assert_eq!(ids.get("alert"), Some(7));
+        ids.record("alert".into(), 8);
+        ids.closed("alert", 7);
+        assert_eq!(ids.get("alert"), Some(8), "the replacement keeps its id");
+        assert_eq!(ids.take("alert"), Some(8));
+        assert_eq!(ids.take("alert"), None, "dismissed once");
+        ids.record("other".into(), 9);
+        ids.closed("other", 9);
+        assert_eq!(ids.get("other"), None);
+    }
 
     #[test]
     fn caller_action_ids_do_not_collide_with_transport_action_ids() {

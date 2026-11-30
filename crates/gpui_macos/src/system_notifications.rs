@@ -18,8 +18,8 @@ use block2::RcBlock;
 use futures::StreamExt as _;
 use futures::channel::{mpsc, oneshot};
 use gpui::{
-    BackgroundExecutor, ForegroundExecutor, SharedString, SystemNotification,
-    SystemNotificationAction, SystemNotificationResponse, Task,
+    BackgroundExecutor, ForegroundExecutor, NotificationPermission, SharedString,
+    SystemNotification, SystemNotificationAction, SystemNotificationResponse, Task,
 };
 use objc2::rc::{Retained, autoreleasepool};
 use objc2::runtime::{Bool, ProtocolObject};
@@ -157,6 +157,47 @@ impl SystemNotificationState {
             }
         }));
     }
+}
+
+/// Asks for permission to show notifications, or hears the answer given before, without waiting
+/// on the main thread (Astryx patch R48). The notification center asks the person once; later
+/// requests report that answer.
+pub(crate) fn request_permission(executor: &BackgroundExecutor) -> Task<NotificationPermission> {
+    // UserNotifications aborts outside an app bundle.
+    if NSBundle::mainBundle().bundleIdentifier().is_none() {
+        return Task::ready(NotificationPermission::Unsupported);
+    }
+    executor.spawn(async move {
+        let answer = {
+            let (sender, answer) = oneshot::channel();
+            let sender = std::sync::Mutex::new(Some(sender));
+            let completion = RcBlock::new(move |granted: Bool, error: *mut NSError| {
+                // SAFETY: when non-null, `error` is a valid `NSError` for the duration of the
+                // callback.
+                if let Some(error) = unsafe { error.as_ref() } {
+                    log::warn!(
+                        "system notification authorization failed: {}",
+                        error.localizedDescription()
+                    );
+                }
+                if let Some(sender) = sender.lock().ok().and_then(|mut sender| sender.take()) {
+                    sender.send(granted.as_bool()).ok();
+                }
+            });
+            autoreleasepool(|_| {
+                UNUserNotificationCenter::currentNotificationCenter()
+                    .requestAuthorizationWithOptions_completionHandler(
+                        UNAuthorizationOptions::Alert | UNAuthorizationOptions::Sound,
+                        &completion,
+                    );
+            });
+            answer
+        };
+        match answer.await {
+            Ok(true) => NotificationPermission::Granted,
+            Ok(false) | Err(_) => NotificationPermission::Denied,
+        }
+    })
 }
 
 struct NotificationCenter {

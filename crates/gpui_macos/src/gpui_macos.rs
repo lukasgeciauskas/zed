@@ -12,6 +12,8 @@ mod native_picker;
 mod pasteboard;
 mod quick_look;
 mod system_notifications;
+/// Astryx patch R47: the tray icon.
+mod tray;
 
 #[cfg(feature = "screen-capture")]
 mod screen_capture;

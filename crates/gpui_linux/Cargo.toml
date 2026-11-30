@@ -81,6 +81,9 @@ oo7 = { workspace = true, features = [
 calloop = "0.14.3"
 notify-rust.workspace = true
 raw-window-handle.workspace = true
+# Astryx patch R47: the tray icon as a StatusNotifierItem (zbus is already in the tree through
+# notify-rust, ashpd and accesskit_unix).
+zbus = { version = "5", default-features = false, features = ["async-io"] }
 
 # Used in both windowing options
 ashpd = { workspace = true, optional = true }
@@ -135,6 +138,8 @@ xim = { git = "https://github.com/zed-industries/xim-rs.git", rev = "16f35a2c881
 
 [target.'cfg(any(target_os = "linux", target_os = "freebsd"))'.dev-dependencies]
 gpui = { workspace = true, features = ["test-support"] }
+# Astryx patch R47: the tray's objects tested over a peer-to-peer connection.
+zbus = { version = "5", default-features = false, features = ["async-io", "p2p"] }
 
 [package.metadata.cargo-shear]
 ignored = ["scap"]

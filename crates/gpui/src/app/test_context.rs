@@ -519,6 +519,44 @@ impl TestAppContext {
             .simulate_system_notification_response(response);
     }
 
+    /// Sets what the platform answers when the app asks for permission to show notifications
+    /// (Astryx patch R48); it grants it unless a test says otherwise.
+    pub fn set_notification_permission(&self, permission: crate::NotificationPermission) {
+        self.test_platform.set_notification_permission(permission);
+    }
+
+    /// How many times the app asked for permission to show notifications (Astryx patch R48).
+    pub fn notification_permission_requests(&self) -> usize {
+        self.test_platform.notification_permission_requests()
+    }
+
+    /// How many times the app asked the platform to quit ([`App::quit`], or its last window
+    /// closing under [`crate::QuitMode::LastWindowClosed`]).
+    pub fn quit_requests(&self) -> usize {
+        self.test_platform.quit_requests()
+    }
+
+    /// Turns the test platform's system tray on (the default) or off (Astryx patch R47).
+    pub fn set_tray_supported(&self, supported: bool) {
+        self.test_platform.set_tray_supported(supported);
+    }
+
+    /// The tray icon the platform shows, if any (Astryx patch R47).
+    pub fn tray_icon(&self) -> Option<crate::TrayIcon> {
+        self.test_platform.tray_icon()
+    }
+
+    /// Every tray icon the platform was given, in order, with `None` for a removal (Astryx
+    /// patch R47).
+    pub fn tray_icon_history(&self) -> Vec<Option<crate::TrayIcon>> {
+        self.test_platform.tray_icon_history()
+    }
+
+    /// Simulates a click on the tray icon or a choice from its menu (Astryx patch R47).
+    pub fn simulate_tray_event(&self, event: crate::TrayEvent) {
+        self.test_platform.simulate_tray_event(event);
+    }
+
     /// Simulates the user resizing the window to the new size.
     pub fn simulate_window_resize(&self, window_handle: AnyWindowHandle, size: Size<Pixels>) {
         self.test_window(window_handle).simulate_resize(size);
@@ -2141,5 +2179,276 @@ mod clipboard_write_tests {
         let write = cx.update(|cx| cx.write_to_clipboard_async(last.clone()));
         assert_eq!(write.await, Ok(()));
         assert_eq!(cx.read_from_clipboard(), Some(last));
+    }
+}
+
+#[cfg(test)]
+mod tray_tests {
+    use std::{cell::RefCell, rc::Rc};
+
+    use crate::{
+        AppContext as _, Empty, TestAppContext, TrayEvent, TrayIcon, TrayIconImage, TrayMenuItem,
+    };
+
+    fn icon(colour: [u8; 4]) -> TrayIcon {
+        TrayIcon::new(TrayIconImage::from_rgba(2, 2, colour.repeat(4)).unwrap())
+            .tooltip("LAM ASM: 2 of 2 accounts connected")
+            .menu([
+                TrayMenuItem::action("open", "Open LAM ASM"),
+                TrayMenuItem::action("dashboard", "Open dashboard"),
+                TrayMenuItem::separator(),
+                TrayMenuItem::action("close", "Close the window"),
+            ])
+    }
+
+    // Astryx patch R47: the app shows its icon, changes its colour and tooltip at run time, and
+    // removes it; setting the icon already shown sends nothing to the platform.
+    #[gpui::test]
+    fn a_tray_icon_is_shown_changed_and_removed(cx: &mut TestAppContext) {
+        let green = icon([0x3f, 0xb9, 0x50, 0xff]);
+        cx.update(|cx| {
+            assert!(cx.tray_icon_supported());
+            cx.set_tray_icon(green.clone()).unwrap();
+            cx.set_tray_icon(green.clone()).unwrap();
+        });
+        assert_eq!(cx.tray_icon(), Some(green.clone()));
+        assert_eq!(
+            cx.tray_icon_history().len(),
+            1,
+            "an unchanged icon is not sent again"
+        );
+
+        let amber = TrayIconImage::from_rgba(2, 2, [0xd2, 0x99, 0x22, 0xff].repeat(4)).unwrap();
+        cx.update(|cx| {
+            cx.update_tray_icon(|icon| {
+                icon.image = amber.clone();
+                icon.tooltip = "LAM ASM: connecting".into();
+            })
+            .unwrap();
+            assert_eq!(cx.tray_icon().unwrap().image, amber);
+        });
+        let shown = cx.tray_icon().unwrap();
+        assert_eq!(shown.image, amber);
+        assert_eq!(shown.tooltip.as_ref(), "LAM ASM: connecting");
+        assert_eq!(shown.menu, green.menu, "the menu stays as it was");
+
+        cx.update(|cx| {
+            cx.remove_tray_icon();
+            cx.remove_tray_icon();
+            assert!(cx.tray_icon().is_none());
+            assert!(
+                cx.update_tray_icon(|_| {}).is_err(),
+                "there is no icon left to change"
+            );
+        });
+        assert_eq!(cx.tray_icon(), None);
+        assert_eq!(cx.tray_icon_history().len(), 3);
+        assert_eq!(cx.tray_icon_history().last(), Some(&None));
+    }
+
+    // Clicks and menu choices reach the app's handler, which can change the icon from there.
+    #[gpui::test]
+    fn clicks_and_menu_choices_reach_the_handler(cx: &mut TestAppContext) {
+        let events = Rc::new(RefCell::new(Vec::new()));
+        cx.update(|cx| {
+            cx.set_tray_icon(icon([0x3f, 0xb9, 0x50, 0xff])).unwrap();
+            cx.on_tray_event({
+                let events = events.clone();
+                move |event, cx| {
+                    if event == TrayEvent::MenuItem("close".into()) {
+                        cx.update_tray_icon(|icon| icon.tooltip = "closed".into())
+                            .unwrap();
+                    }
+                    events.borrow_mut().push(event);
+                }
+            });
+        });
+
+        cx.simulate_tray_event(TrayEvent::Click);
+        cx.simulate_tray_event(TrayEvent::DoubleClick);
+        cx.simulate_tray_event(TrayEvent::MenuItem("close".into()));
+        assert_eq!(
+            events.borrow().as_slice(),
+            &[
+                TrayEvent::Click,
+                TrayEvent::DoubleClick,
+                TrayEvent::MenuItem("close".into()),
+            ]
+        );
+        assert_eq!(cx.tray_icon().unwrap().tooltip.as_ref(), "closed");
+    }
+
+    // With a tray icon the app stays open when its last window closes (hide to tray); without
+    // one, the default quits on Windows and Linux as before.
+    #[gpui::test]
+    fn an_app_in_the_tray_keeps_running_without_windows(cx: &mut TestAppContext) {
+        let quits_without_tray = usize::from(cfg!(not(target_os = "macos")));
+
+        cx.update(|cx| cx.set_tray_icon(icon([0x3f, 0xb9, 0x50, 0xff])).unwrap());
+        let window = cx.add_window(|_, _| Empty);
+        cx.update_window(window.into(), |_, window, _| window.remove_window())
+            .unwrap();
+        cx.run_until_parked();
+        assert!(cx.windows().is_empty());
+        assert_eq!(cx.quit_requests(), 0, "the app stays in the tray");
+
+        cx.update(|cx| cx.remove_tray_icon());
+        let window = cx.add_window(|_, _| Empty);
+        cx.update_window(window.into(), |_, window, _| window.remove_window())
+            .unwrap();
+        cx.run_until_parked();
+        assert_eq!(cx.quit_requests(), quits_without_tray);
+    }
+
+    // Quitting removes the icon, so Windows keeps no dead icon in the notification area.
+    #[gpui::test]
+    fn quitting_removes_the_tray_icon(cx: &mut TestAppContext) {
+        cx.update(|cx| cx.set_tray_icon(icon([0xf8, 0x51, 0x49, 0xff])).unwrap());
+        cx.update(|cx| cx.shutdown());
+        assert_eq!(cx.tray_icon(), None);
+        assert_eq!(cx.tray_icon_history().last(), Some(&None));
+    }
+
+    // Where there is no tray (the browser), showing an icon fails and the app keeps none.
+    #[gpui::test]
+    fn without_a_tray_no_icon_is_kept(cx: &mut TestAppContext) {
+        cx.set_tray_supported(false);
+        cx.update(|cx| {
+            assert!(!cx.tray_icon_supported());
+            assert!(cx.set_tray_icon(icon([0x3f, 0xb9, 0x50, 0xff])).is_err());
+            assert!(cx.tray_icon().is_none());
+        });
+        assert!(cx.tray_icon_history().is_empty());
+    }
+}
+
+#[cfg(test)]
+mod notification_tests {
+    use std::{cell::RefCell, rc::Rc};
+
+    use crate::{
+        NotificationPermission, SharedString, SystemNotificationAction, SystemNotificationResponse,
+        TestAppContext,
+    };
+
+    type Responses = Rc<RefCell<Vec<Option<SharedString>>>>;
+
+    fn show(cx: &mut TestAppContext, title: &str, responses: &Responses) -> SharedString {
+        let responses = responses.clone();
+        let title = title.to_string();
+        cx.update(move |cx| {
+            cx.show_notification(
+                title,
+                "Check that its MetaTrader terminal is open.",
+                [SystemNotificationAction {
+                    id: "open".into(),
+                    label: "Open LAM ASM".into(),
+                }],
+                move |action, _cx| responses.borrow_mut().push(action),
+            )
+        })
+    }
+
+    // Astryx patch R48: a notification shown with a callback hears its own click, once; later
+    // responses for it, and responses to other notifications, go to the app's handler.
+    #[gpui::test]
+    fn a_notification_reports_its_click_to_its_own_callback(cx: &mut TestAppContext) {
+        let handled = Rc::new(RefCell::new(Vec::new()));
+        cx.update(|cx| {
+            cx.set_app_identity("com.lamasm.desktop", "LAM ASM");
+            cx.on_system_notification_response({
+                let handled = handled.clone();
+                move |response, _cx| handled.borrow_mut().push(response)
+            });
+        });
+        let responses = Responses::default();
+        let tag = show(cx, "Demo stopped reporting", &responses);
+
+        let shown = cx.shown_system_notifications();
+        assert_eq!(shown.len(), 1);
+        assert_eq!(shown[0].tag, tag);
+        assert_eq!(shown[0].title.as_ref(), "Demo stopped reporting");
+        assert_eq!(shown[0].actions[0].id.as_ref(), "open");
+
+        let other = show(cx, "Live is back", &Responses::default());
+        assert_ne!(tag, other, "each notification has a tag of its own");
+
+        cx.simulate_system_notification_response(SystemNotificationResponse {
+            tag: tag.clone(),
+            action_id: Some("open".into()),
+        });
+        assert_eq!(responses.borrow().as_slice(), &[Some("open".into())]);
+        assert!(handled.borrow().is_empty());
+
+        let again = SystemNotificationResponse {
+            tag,
+            action_id: None,
+        };
+        cx.simulate_system_notification_response(again.clone());
+        let unknown = SystemNotificationResponse {
+            tag: "from-an-earlier-run".into(),
+            action_id: None,
+        };
+        cx.simulate_system_notification_response(unknown.clone());
+        assert_eq!(responses.borrow().len(), 1, "a callback hears one response");
+        assert_eq!(handled.borrow().as_slice(), &[again, unknown]);
+    }
+
+    // Dismissing a notification drops its callback; only the last 100 callbacks are kept.
+    #[gpui::test]
+    fn dismissed_and_old_notifications_lose_their_callbacks(cx: &mut TestAppContext) {
+        let handled = Rc::new(RefCell::new(0));
+        cx.update(|cx| {
+            cx.set_app_identity("com.lamasm.desktop", "LAM ASM");
+            cx.on_system_notification_response({
+                let handled = handled.clone();
+                move |_response, _cx| *handled.borrow_mut() += 1
+            });
+        });
+        let responses = Responses::default();
+        let dismissed = show(cx, "Dismissed", &responses);
+        cx.update(|cx| cx.dismiss_system_notification(&dismissed))
+            .detach();
+        assert_eq!(
+            cx.dismissed_system_notifications(),
+            std::slice::from_ref(&dismissed)
+        );
+        cx.simulate_system_notification_response(SystemNotificationResponse {
+            tag: dismissed,
+            action_id: None,
+        });
+        assert!(responses.borrow().is_empty());
+        assert_eq!(*handled.borrow(), 1);
+
+        let first = show(cx, "First", &responses);
+        let mut last = first.clone();
+        for index in 0..100 {
+            last = show(cx, &format!("Notification {index}"), &responses);
+        }
+        cx.simulate_system_notification_response(SystemNotificationResponse {
+            tag: first,
+            action_id: None,
+        });
+        assert!(
+            responses.borrow().is_empty(),
+            "the oldest callback was dropped"
+        );
+        assert_eq!(*handled.borrow(), 2);
+        cx.simulate_system_notification_response(SystemNotificationResponse {
+            tag: last,
+            action_id: None,
+        });
+        assert_eq!(responses.borrow().as_slice(), &[None]);
+    }
+
+    // The app asks the platform for permission and hears its answer.
+    #[gpui::test]
+    async fn permission_is_asked_of_the_platform(cx: &mut TestAppContext) {
+        let granted = cx.update(|cx| cx.request_notification_permission()).await;
+        assert_eq!(granted, NotificationPermission::Granted);
+        cx.set_notification_permission(NotificationPermission::Denied);
+        let denied = cx.update(|cx| cx.request_notification_permission()).await;
+        assert_eq!(denied, NotificationPermission::Denied);
+        assert_eq!(cx.notification_permission_requests(), 2);
     }
 }

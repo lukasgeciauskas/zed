@@ -606,6 +606,34 @@ pub trait Platform: 'static {
         _ = callback;
     }
 
+    /// Asks the person for permission to show system notifications where the platform asks,
+    /// and resolves with the answer (Astryx patch R48): macOS's notification center and the
+    /// browser's `Notification.requestPermission` ask once; Windows reports whether toasts are
+    /// enabled for the app; Linux whether a notification server runs.
+    fn request_notification_permission(&self) -> Task<NotificationPermission> {
+        Task::ready(NotificationPermission::Unsupported)
+    }
+
+    /// Whether this platform can show a tray icon (Astryx patch R47).
+    fn tray_icon_supported(&self) -> bool {
+        false
+    }
+
+    /// Shows the app's tray icon, changes it to this one, or with `None` removes it (Astryx
+    /// patch R47). Platforms without a tray fail to show one.
+    fn set_tray_icon(&self, icon: Option<&crate::TrayIcon>) -> Result<()> {
+        match icon {
+            Some(_) => Err(anyhow::anyhow!("this platform has no system tray")),
+            None => Ok(()),
+        }
+    }
+
+    /// Registers the callback invoked on the main thread when the tray icon is clicked or an item
+    /// of its menu is chosen (Astryx patch R47).
+    fn on_tray_event(&self, callback: Box<dyn FnMut(crate::TrayEvent)>) {
+        _ = callback;
+    }
+
     fn compositor_name(&self) -> &'static str {
         ""
     }
@@ -766,6 +794,21 @@ pub struct SystemNotificationResponse {
     /// The pressed action button's [`SystemNotificationAction::id`], or
     /// `None` when the user activated the notification body itself.
     pub action_id: Option<SharedString>,
+}
+
+/// Whether the app may show system notifications, as
+/// [`App::request_notification_permission`] reports it (Astryx patch R48).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum NotificationPermission {
+    /// Notifications can be shown.
+    Granted,
+    /// The person or a policy turned them off, or dismissed the browser's question without
+    /// answering it.
+    Denied,
+    /// The platform has no notifications here: no notification server on Linux, an app outside
+    /// a bundle on macOS, a Windows app without an identity (see [`App::set_app_identity`]), a
+    /// browser without the Notification API.
+    Unsupported,
 }
 
 /// The operating system's preference for energy use versus performance.

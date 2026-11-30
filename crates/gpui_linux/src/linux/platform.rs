@@ -101,6 +101,8 @@ pub(crate) struct LinuxCommon {
     pub(crate) menus: Vec<OwnedMenu>,
     app_name: Option<String>,
     system_notifications: crate::linux::system_notifications::SystemNotificationState,
+    /// The tray icon (Astryx patch R47).
+    tray: crate::linux::tray::LinuxTray,
     #[cfg_attr(
         not(all(target_os = "linux", any(feature = "wayland", feature = "x11"))),
         allow(dead_code)
@@ -153,6 +155,7 @@ impl LinuxCommon {
             app_name: None,
             system_notifications: crate::linux::system_notifications::SystemNotificationState::new(
             ),
+            tray: crate::linux::tray::LinuxTray::new(),
             power_sender,
             power_listener_started: false,
             power_mode: PowerMode::Unknown,
@@ -1009,8 +1012,39 @@ impl Platform for LinuxPlatform {
     }
 
     fn dismiss_system_notification(&self, tag: &str) -> Task<()> {
-        self.with_common(|common| common.system_notifications.dismiss(tag));
-        Task::ready(())
+        self.with_common(|common| {
+            let executor = common.background_executor.clone();
+            common.system_notifications.dismiss(&executor, tag)
+        })
+    }
+
+    fn request_notification_permission(&self) -> Task<gpui::NotificationPermission> {
+        self.with_common(|common| {
+            crate::linux::system_notifications::permission(&common.background_executor)
+        })
+    }
+
+    fn tray_icon_supported(&self) -> bool {
+        true
+    }
+
+    fn set_tray_icon(&self, icon: Option<&gpui::TrayIcon>) -> anyhow::Result<()> {
+        self.with_common(|common| {
+            let executor = common.background_executor.clone();
+            let title = common
+                .app_name
+                .clone()
+                .unwrap_or_else(|| "GPUI".to_string());
+            common.tray.set(&executor, &title, icon);
+        });
+        Ok(())
+    }
+
+    fn on_tray_event(&self, callback: Box<dyn FnMut(gpui::TrayEvent)>) {
+        self.with_common(|common| {
+            let executor = common.foreground_executor.clone();
+            common.tray.on_event(&executor, callback);
+        });
     }
 
     fn on_system_notification_response(
