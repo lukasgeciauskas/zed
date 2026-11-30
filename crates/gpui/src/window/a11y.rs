@@ -879,6 +879,18 @@ impl A11yNodeBuilder {
         }
         self.resolve_relations();
 
+        // Astryx patch R44: the focused node names its active descendant, as
+        // `aria-activedescendant` does, so an adapter that keeps the platform's focus on the
+        // focused element (the web's, whose DOM focus stays on the element that takes the
+        // keys) finds the element and its descendant; AccessKit's consumers read it the same.
+        if let (Some(container), Some(descendant)) = (self.focus, self.active_descendant)
+            && container != descendant
+            && self.has_node(descendant)
+            && let Some((_, node)) = self.all_nodes.iter_mut().find(|(id, _)| *id == container)
+        {
+            node.set_active_descendant(descendant);
+        }
+
         let focus = match self.active_descendant {
             Some(id) if self.has_node(id) => id,
             Some(id) => {
@@ -1059,6 +1071,45 @@ mod tests {
         builder.pop(); // container
         let update = builder.finalize();
         assert_eq!(update.focus, item);
+    }
+
+    // Astryx patch R44: the focused node names its active descendant, as
+    // `aria-activedescendant` does, for an adapter that keeps the focus on it.
+    #[test]
+    fn the_focused_node_names_its_active_descendant() {
+        let mut builder = new_builder();
+        let (container, item) = (NodeId(1), NodeId(2));
+        assert!(builder.push(container, test_node()));
+        builder.set_focus(container);
+        assert!(builder.push(item, test_node()));
+        builder.set_active_descendant(item);
+        builder.pop();
+        builder.pop();
+        let update = builder.finalize();
+        assert_eq!(update.focus, item);
+        let node = |id| {
+            update
+                .nodes
+                .iter()
+                .find(|(own, _)| *own == id)
+                .map(|(_, node)| node)
+                .unwrap()
+        };
+        assert_eq!(node(container).active_descendant(), Some(item));
+        assert_eq!(node(item).active_descendant(), None);
+
+        // Without one, nothing names it.
+        let mut builder = new_builder();
+        assert!(builder.push(container, test_node()));
+        builder.set_focus(container);
+        builder.pop();
+        let update = builder.finalize();
+        assert!(
+            update
+                .nodes
+                .iter()
+                .all(|(_, node)| node.active_descendant().is_none())
+        );
     }
 
     #[test]

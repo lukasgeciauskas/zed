@@ -1,0 +1,38 @@
+# A page that checks Astryx patches R44 to R46 in headless Chrome; see check.mjs.
+#
+# Its own workspace, as hello_web is, with the fork's lockfile but wasm-bindgen at the
+# version of the wasm-bindgen CLI that Rustryx's lockfile pins (0.2.130), so the CLI can
+# bind it.
+
+[workspace]
+
+[package]
+name = "browser_check"
+version = "0.1.0"
+edition = "2024"
+publish = false
+license = "Apache-2.0"
+
+[[bin]]
+name = "astryx-web-check"
+path = "main.rs"
+
+[dependencies]
+accesskit = { version = "0.24.0", features = ["enumn"] }
+gpui = { path = "../../../gpui" }
+gpui_platform = { path = "../../../gpui_platform", default-features = false }
+gpui_web = { path = "../..", default-features = false }
+wasm-bindgen = "0.2"
+web-sys = { version = "0.3", features = ["Document", "Element", "Window"] }
+
+# The fork's patches this page's crates use, so they resolve as they do there.
+[patch.crates-io]
+async-process = { git = "https://github.com/zed-industries/async-process.git", rev = "0b6d6713570af61806e1e5cb40e0f757cb93fd9d" }
+async-task = { git = "https://github.com/smol-rs/async-task", rev = "41fd3359c75e221bd8b187a8ee361aa309c1714c" }
+windows-capture = { git = "https://github.com/zed-industries/windows-capture.git", rev = "f0d6c1b6691db75461b732f6d5ff56eed002eeb9" }
+calloop = { git = "https://github.com/zed-industries/calloop", rev = "3759371fee14c40066d64777e2a36b6ffcc22590" }
+khronos-egl = { git = "https://github.com/zed-industries/khronos-egl", rev = "42214b36347b108fd9630ca6254b96dde59e04fe" }
+
+[profile.dev]
+# The check needs no debugger; a smaller module loads faster.
+debug = false

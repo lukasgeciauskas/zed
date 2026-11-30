@@ -83,6 +83,9 @@ pub(crate) struct ImeMirror {
     selection_import_rejected: Cell<bool>,
     /// The keyboard the focused field asks for (Astryx patch R11).
     input_mode: Cell<TextInputMode>,
+    /// The ARIA of the text field it stands for while that field has the focus, and where
+    /// it is placed for it (Astryx patch R44).
+    described: RefCell<(Vec<(&'static str, String)>, Option<[f64; 4]>)>,
 }
 
 impl ImeMirror {
@@ -132,6 +135,7 @@ impl ImeMirror {
             sync_scheduled: Cell::new(false),
             selection_import_rejected: Cell::new(false),
             input_mode: Cell::new(TextInputMode::Text),
+            described: RefCell::new((Vec::new(), None)),
         };
         // Until an input handler asks otherwise, the element is an IME
         // conduit, not a form field: browser-side text assistance would
@@ -191,6 +195,48 @@ impl ImeMirror {
             Some(hint) => element.set_attribute("enterkeyhint", hint).ok(),
             None => element.remove_attribute("enterkeyhint").ok(),
         };
+    }
+
+    /// Astryx patch R44: describes the textarea to assistive technology as the text field
+    /// whose keys it takes (`attributes`, from its accessibility node), placed over it
+    /// (`place`: left, top, width and height in the viewport's CSS pixels), or as nothing
+    /// in particular.
+    pub(crate) fn describe(
+        &self,
+        attributes: Vec<(&'static str, String)>,
+        place: Option<[f64; 4]>,
+    ) {
+        let mut described = self.described.borrow_mut();
+        if described.0 != attributes {
+            let (set, remove) = crate::a11y_map::attribute_changes(&described.0, &attributes);
+            let element: &web_sys::Element = self.element.as_ref();
+            for name in remove {
+                element.remove_attribute(name).ok();
+            }
+            for (name, value) in set {
+                element.set_attribute(name, value).ok();
+            }
+            described.0 = attributes;
+        }
+        if described.1 != place {
+            let style = self.element.style();
+            let [left, top, width, height] = place.unwrap_or([0., 0., 1., 1.]);
+            // Its padding and border inside the field's box while it stands for the field.
+            if place.is_some() {
+                style.set_property("box-sizing", "border-box").ok();
+            } else {
+                style.remove_property("box-sizing").ok();
+            }
+            for (property, value) in [
+                ("left", left),
+                ("top", top),
+                ("width", width.max(1.)),
+                ("height", height.max(1.)),
+            ] {
+                style.set_property(property, &format!("{value}px")).ok();
+            }
+            described.1 = place;
+        }
     }
 
     pub(crate) fn event_target(&self) -> &web_sys::EventTarget {

@@ -70,15 +70,21 @@ use std::{
 use uuid::Uuid;
 
 pub(crate) mod a11y;
+mod dom_overlay;
+#[cfg(test)]
+mod dom_overlay_tests;
 mod native_view;
 mod prompts;
 
 pub use a11y::A11ySubtreeBuilder;
+pub use dom_overlay::{
+    CredentialField, CredentialInput, CredentialPurpose, DomOverlay, DomOverlayEvent, DomOverlayId,
+    DomOverlayKind, credential_overlay_id, dom_host_overlay_id,
+};
 use native_view::NativeViewState;
 pub use native_view::{NativeView, NativeViewId};
 
 use self::a11y::A11y;
-#[cfg(not(target_family = "wasm"))]
 use self::a11y::ROOT_NODE_ID;
 use crate::util::{
     atomic_incr_if_not_zero, ceil_to_device_pixel, floor_to_device_pixel, round_half_toward_zero,
@@ -1122,6 +1128,9 @@ pub(crate) struct Frame {
     /// The text each element painted, for `Window::text_content` and the accessibility
     /// tree (Astryx patch R41).
     pub(crate) text: crate::text_content::FrameText,
+    /// The platform elements painted over the window, in paint order (Astryx patches R45
+    /// and R46).
+    pub(crate) dom_overlays: Vec<dom_overlay::DomOverlayEntry>,
 }
 
 #[derive(Clone, Default)]
@@ -1148,6 +1157,7 @@ pub(crate) struct PaintIndex {
     tab_handle_index: usize,
     focus_bounds_index: usize,
     programmatic_clicks_index: usize,
+    dom_overlays_index: usize,
     text_index: crate::text_content::FrameTextIndex,
     /// Where the accessibility action listeners stand (Astryx patch R15's addition).
     a11y_actions_index: usize,
@@ -1195,6 +1205,7 @@ impl Frame {
             focus_bounds: Vec::new(),
             programmatic_clicks: Vec::new(),
             text: Default::default(),
+            dom_overlays: Vec::new(),
         }
     }
 
@@ -1225,6 +1236,7 @@ impl Frame {
         self.focus_bounds.clear();
         self.programmatic_clicks.clear();
         self.text.clear();
+        self.dom_overlays.clear();
         self.focus = None;
 
         #[cfg(any(test, feature = "test-support"))]
@@ -1393,6 +1405,10 @@ pub struct Window {
     /// input session can restart the IME connection).
     last_text_input_configuration: Option<TextInputConfiguration>,
     focused_text_input: Option<FocusId>,
+    /// Whether the platform shows platform elements over the window, and what it was last
+    /// given (Astryx patches R45 and R46).
+    dom_overlays_supported: bool,
+    dom_overlay_state: dom_overlay::DomOverlays,
     pub(crate) image_cache_stack: Vec<AnyImageCache>,
     pub(crate) rendered_frame: Frame,
     pub(crate) next_frame: Frame,
@@ -1909,7 +1925,9 @@ impl Window {
         let accessibility_force_disabled = cx.accessibility_force_disabled;
         let a11y_active_flag = Arc::new(AtomicBool::new(false));
 
-        #[cfg(not(target_family = "wasm"))]
+        // Astryx patch R44: the web has an adapter too (a hidden ARIA DOM). The channels are
+        // unbounded, so `try_send` fails only when closed, as `send_blocking` would, and it
+        // exists on the web.
         if !accessibility_force_disabled {
             let mut initial_root_node = accesskit::Node::new(accesskit::Role::Window);
             if let Some(title) = &initial_window_title {
@@ -1933,7 +1951,8 @@ impl Window {
                         log::info!("Accessibility activated");
                         active_flag.store(true, SeqCst);
                         activation_sender
-                            .send_blocking(())
+                            .try_send(())
+                            .map_err(|_| anyhow::anyhow!("the window's channel is closed"))
                             .with_context(|| {
                                 format!(
                                     "queuing accessibility activation for window {:?}",
@@ -1946,7 +1965,8 @@ impl Window {
                 },
                 action: Box::new(move |request| {
                     action_sender
-                        .send_blocking(request)
+                        .try_send(request)
+                        .map_err(|_| anyhow::anyhow!("the window's channel is closed"))
                         .with_context(|| {
                             format!(
                                 "queuing accessibility action for window {:?}",
@@ -1961,7 +1981,8 @@ impl Window {
                         log::info!("Accessibility deactivated");
                         active_flag.store(false, SeqCst);
                         deactivation_sender
-                            .send_blocking(())
+                            .try_send(())
+                            .map_err(|_| anyhow::anyhow!("the window's channel is closed"))
                             .with_context(|| {
                                 format!(
                                     "queuing accessibility deactivation for window {:?}",
@@ -2440,6 +2461,24 @@ impl Window {
                     .log_err();
             }
         }));
+        // Astryx patches R45 and R46: what happens in the platform's elements over the window.
+        let dom_overlays_supported = platform_window.supports_dom_overlays();
+        if dom_overlays_supported {
+            let mut cx = cx.to_async();
+            platform_window.on_dom_overlay_event(Box::new(move |event| {
+                handle
+                    .update(&mut cx, |_, window, cx| {
+                        window.handle_dom_overlay_event(event, cx)
+                    })
+                    .with_context(|| {
+                        format!(
+                            "handling a platform element's event for window {:?}",
+                            handle.window_id()
+                        )
+                    })
+                    .log_err();
+            }));
+        }
         platform_window.on_input({
             let mut cx = cx.to_async();
             Box::new(move |event| {
@@ -2628,6 +2667,8 @@ impl Window {
             requested_autoscroll: None,
             last_text_input_configuration: None,
             focused_text_input: None,
+            dom_overlays_supported,
+            dom_overlay_state: Default::default(),
             rendered_frame: Frame::new(DispatchTree::new(cx.keymap.clone(), cx.actions.clone())),
             next_frame: Frame::new(DispatchTree::new(cx.keymap.clone(), cx.actions.clone())),
             next_frame_callbacks,
@@ -4369,6 +4410,8 @@ impl Window {
                 .unwrap()
                 .clear_if_scale_factor_changed(self.scale_factor);
             self.draw_roots(cx);
+            // Astryx patches R45 and R46: the platform elements the frame painted.
+            self.send_dom_overlays();
             #[cfg(feature = "profiler")]
             {
                 let viewport_size = self.viewport_size;
@@ -5019,6 +5062,7 @@ impl Window {
             tab_handle_index: self.next_frame.tab_stops.paint_index(),
             focus_bounds_index: self.next_frame.focus_bounds.len(),
             programmatic_clicks_index: self.next_frame.programmatic_clicks.len(),
+            dom_overlays_index: self.next_frame.dom_overlays.len(),
             text_index: self.text_index(),
             a11y_actions_index: self.a11y.action_index(),
             line_layout_index: self.text_system.layout_index(),
@@ -5039,6 +5083,20 @@ impl Window {
                 [range.start.programmatic_clicks_index..range.end.programmatic_clicks_index]
                 .iter()
                 .cloned(),
+        );
+        // And the platform elements they painted (R45, R46), at the scene's new place: the
+        // scene's range is replayed at its end below.
+        let scene_start = self.next_frame.scene.len();
+        self.next_frame.dom_overlays.extend(
+            self.rendered_frame.dom_overlays
+                [range.start.dom_overlays_index..range.end.dom_overlays_index]
+                .iter()
+                .map(|entry| {
+                    let mut entry = entry.clone();
+                    entry.scene_index =
+                        entry.scene_index.saturating_sub(range.start.scene_index) + scene_start;
+                    entry
+                }),
         );
         // And the text they painted (R41).
         self.reuse_text(range.start.text_index..range.end.text_index);
@@ -8646,7 +8704,6 @@ impl Window {
             .add_action_listener(node_id, action, Box::new(listener));
     }
 
-    #[cfg(not(target_family = "wasm"))]
     pub(crate) fn handle_a11y_action(&mut self, request: accesskit::ActionRequest, cx: &mut App) {
         // Take each matching listener out while it runs so it can borrow Window
         // mutably, then put it back.

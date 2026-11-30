@@ -8,11 +8,17 @@ pub mod canvas_fallback;
 pub use canvas_fallback::CanvasFontFallback;
 
 #[cfg(target_family = "wasm")]
+mod a11y;
+#[cfg(any(target_family = "wasm", test))]
+mod a11y_map;
+#[cfg(target_family = "wasm")]
 mod canvas_text;
 #[cfg(target_family = "wasm")]
 mod dispatcher;
 #[cfg(target_family = "wasm")]
 mod display;
+#[cfg(target_family = "wasm")]
+mod dom_overlays;
 #[cfg(target_family = "wasm")]
 mod events;
 #[cfg(any(target_family = "wasm", test))]
@@ -25,6 +31,8 @@ mod ime_mirror;
 mod keyboard;
 #[cfg(target_family = "wasm")]
 mod logging;
+#[cfg(any(target_family = "wasm", test))]
+mod overlay_map;
 #[cfg(target_family = "wasm")]
 mod platform;
 #[cfg(any(target_family = "wasm", test))]
@@ -42,6 +50,8 @@ mod window;
 pub use dispatcher::WebDispatcher;
 #[cfg(target_family = "wasm")]
 pub use display::WebDisplay;
+#[cfg(target_family = "wasm")]
+pub use dom_overlays::dom_host;
 #[cfg(target_family = "wasm")]
 pub use gpui_wgpu::WebBackendPreference;
 #[cfg(target_family = "wasm")]

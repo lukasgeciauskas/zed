@@ -16,6 +16,28 @@ pub struct WebEventListeners {
     _handles: Vec<EventListenerHandle>,
 }
 
+/// The element a keyboard listener is on.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum KeySource {
+    /// The hidden textarea IMEs edit.
+    Ime,
+    /// The accessibility mirror's root (Astryx patch R44).
+    Mirror,
+    /// The layer of platform elements (Astryx patches R45 and R46).
+    Overlay,
+}
+
+/// What a key was pressed in.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum KeyTarget {
+    Ime,
+    Mirror,
+    /// A credential field's input (R45).
+    Credential,
+    /// A DOM host (R46).
+    Host,
+}
+
 /// A DOM event listener that is removed from its target when dropped.
 ///
 /// Dropping the `Closure` alone would leave the listener attached to the DOM
@@ -161,8 +183,14 @@ impl WebWindowInner {
             self.register_dragover(),
             self.register_dragleave(),
             self.register_drop(),
-            self.register_key_down(),
-            self.register_key_up(),
+            self.register_key_down(self.ime_mirror.event_target(), KeySource::Ime),
+            self.register_key_up(self.ime_mirror.event_target(), KeySource::Ime),
+            // Astryx patch R44: keys pressed on the accessibility mirror's elements.
+            self.register_key_down(self.a11y.root().as_ref(), KeySource::Mirror),
+            self.register_key_up(self.a11y.root().as_ref(), KeySource::Mirror),
+            // Astryx patches R45 and R46: in credential fields' inputs and DOM hosts.
+            self.register_key_down(self.overlays.root().as_ref(), KeySource::Overlay),
+            self.register_key_up(self.overlays.root().as_ref(), KeySource::Overlay),
             self.register_before_input(),
             self.register_input(),
             self.register_paste(),
@@ -174,12 +202,55 @@ impl WebWindowInner {
             self.register_pointer_enter(),
         ];
         handles.extend(self.register_selection_change());
+        handles.extend(self.register_a11y_listeners());
+        handles.extend(self.register_overlay_listeners());
         handles.extend(self.register_visibility_change());
         handles.extend(self.register_appearance_change());
         handles.extend(self.register_fullscreen_change());
         handles.extend(self.register_viewport_changes());
 
         WebEventListeners { _handles: handles }
+    }
+
+    /// What a key event's target is, for the element its listener is on, or `None` when
+    /// GPUI doesn't take that key there (Astryx patches R44 to R46): every key from the IME
+    /// textarea, the accessibility mirror and a credential field's input; only Tab and
+    /// Shift-Tab from a DOM host, so GPUI moves the focus on. A credential field GPUI hasn't
+    /// drawn focused yet (typed into at once after a click) keeps its keys: GPUI's text
+    /// input is still the field focused before it, and the input reports what it takes.
+    fn key_target(&self, event: &web_sys::KeyboardEvent, source: KeySource) -> Option<KeyTarget> {
+        match source {
+            KeySource::Ime => Some(KeyTarget::Ime),
+            KeySource::Mirror => Some(KeyTarget::Mirror),
+            KeySource::Overlay => {
+                let (id, credential) = self.overlays.overlay_of(&event.target()?)?;
+                if credential {
+                    self.overlays
+                        .is_focused(id)
+                        .then_some(KeyTarget::Credential)
+                } else {
+                    (event.key() == "Tab").then_some(KeyTarget::Host)
+                }
+            }
+        }
+    }
+
+    /// Whether the browser's focus is on an element that takes keys for GPUI other than the
+    /// textarea: a mirrored element (R44) or a credential field's input (R45).
+    pub(crate) fn keyboard_focus_is_held(&self) -> bool {
+        let Some(active) = self
+            .browser_window
+            .document()
+            .and_then(|document| document.active_element())
+        else {
+            return false;
+        };
+        let root: &web_sys::Node = self.a11y.root().as_ref();
+        root.contains(Some(&active))
+            || self
+                .overlays
+                .overlay_of(active.as_ref())
+                .is_some_and(|(_, credential)| credential)
     }
 
     fn register_viewport_changes(self: &Rc<Self>) -> Vec<EventListenerHandle> {
@@ -318,7 +389,14 @@ impl WebWindowInner {
                 );
             }
 
-            this.ime_mirror.focus();
+            // Astryx patches R44 and R45: while a mirrored element or a credential field's
+            // input holds the focus for GPUI, a press leaves it there and the focus follows
+            // GPUI's after the frame; otherwise the textarea takes it, so keys reach GPUI.
+            if this.keyboard_focus_is_held() {
+                this.schedule_focus_sync();
+            } else {
+                this.ime_mirror.focus();
+            }
         })
     }
 
@@ -674,31 +752,39 @@ impl WebWindowInner {
 
             let mouse_event: &web_sys::MouseEvent = event.as_ref();
             let position = mouse_position_in_element(mouse_event);
-            let modifiers = modifiers_from_wheel_event(mouse_event, this.is_mac);
-
-            let delta_mode = event.delta_mode();
-            let delta = if delta_mode == 1 {
-                ScrollDelta::Lines(point(-event.delta_x() as f32, -event.delta_y() as f32))
-            } else {
-                ScrollDelta::Pixels(point(
-                    px(-event.delta_x() as f32),
-                    px(-event.delta_y() as f32),
-                ))
-            };
-
-            {
-                let mut current_state = this.state.borrow_mut();
-                current_state.modifiers = modifiers;
-            }
-
-            this.dispatch_input(PlatformInput::Scroll(ScrollEvent {
-                position,
-                delta,
-                modifiers,
-                touch_phase: TouchPhase::Moved,
-                source: ScrollSource::Pointer,
-            }));
+            this.dispatch_wheel(&event, position);
         })
+    }
+
+    /// A wheel event at `position` in the canvas, as GPUI's scroll (Astryx patch R46 sends
+    /// the wheel over a DOM host here too).
+    pub(crate) fn dispatch_wheel(&self, event: &web_sys::WheelEvent, position: Point<Pixels>) {
+        let this = self;
+        let mouse_event: &web_sys::MouseEvent = event.as_ref();
+        let modifiers = modifiers_from_wheel_event(mouse_event, this.is_mac);
+
+        let delta_mode = event.delta_mode();
+        let delta = if delta_mode == 1 {
+            ScrollDelta::Lines(point(-event.delta_x() as f32, -event.delta_y() as f32))
+        } else {
+            ScrollDelta::Pixels(point(
+                px(-event.delta_x() as f32),
+                px(-event.delta_y() as f32),
+            ))
+        };
+
+        {
+            let mut current_state = this.state.borrow_mut();
+            current_state.modifiers = modifiers;
+        }
+
+        this.dispatch_input(PlatformInput::Scroll(ScrollEvent {
+            position,
+            delta,
+            modifiers,
+            touch_phase: TouchPhase::Moved,
+            source: ScrollSource::Pointer,
+        }));
     }
 
     /// Astryx patch R22: the browser's own context menu (with Inspect) opens on a right
@@ -784,10 +870,17 @@ impl WebWindowInner {
         })
     }
 
-    fn register_key_down(self: &Rc<Self>) -> EventListenerHandle {
+    fn register_key_down(
+        self: &Rc<Self>,
+        target: &web_sys::EventTarget,
+        source: KeySource,
+    ) -> EventListenerHandle {
         let this = Rc::clone(self);
-        self.listen_input("keydown", move |event: JsValue| {
+        EventListenerHandle::add(target, "keydown", move |event: JsValue| {
             let event: web_sys::KeyboardEvent = event.unchecked_into();
+            let Some(target) = this.key_target(&event, source) else {
+                return;
+            };
 
             let modifiers = modifiers_from_keyboard_event(&event, this.is_mac);
             let capslock = capslock_from_keyboard_event(&event);
@@ -810,10 +903,19 @@ impl WebWindowInner {
 
             // The software keyboard must edit the mirror itself: cancelling
             // keydown prevents iOS from updating its autocorrect context and
-            // from delivering the corresponding beforeinput/input events.
-            if this.touch_input
-                && this.ime_mirror.virtual_keyboard_enabled()
-                && this.state.borrow().input_handler.is_some()
+            // from delivering the corresponding beforeinput/input events. A
+            // credential field's input is edited by its software keyboard too,
+            // and its `input` events take the edit to GPUI (Astryx patch R45).
+            let soft_keyboard_edits = match target {
+                KeyTarget::Ime => {
+                    this.touch_input
+                        && this.ime_mirror.virtual_keyboard_enabled()
+                        && this.state.borrow().input_handler.is_some()
+                }
+                KeyTarget::Credential => this.touch_input,
+                KeyTarget::Mirror | KeyTarget::Host => false,
+            };
+            if soft_keyboard_edits
                 && !modifiers.platform
                 && !modifiers.control
                 && !modifiers.alt
@@ -852,6 +954,10 @@ impl WebWindowInner {
                     return;
                 }
             }
+            // A DOM host keeps every key GPUI leaves (Astryx patch R46).
+            if target == KeyTarget::Host {
+                return;
+            }
 
             if this.is_composing.get() || event.is_composing() {
                 event.prevent_default();
@@ -861,23 +967,34 @@ impl WebWindowInner {
             if keystroke_inserts_text(&modifiers, this.is_mac)
                 && let Some(text) = key_char
             {
-                this.with_input_handler(|handler| {
+                let inserted = this.with_input_handler(|handler| {
                     handler.replace_text_in_range(None, &text);
                 });
                 // The character went into the input handler; suppress browser
                 // side-effects for the same keystroke (space scrolling the
                 // page, quick-find, etc.). Everything not handled above falls
-                // through so browser shortcuts keep their defaults.
-                event.prevent_default();
+                // through so browser shortcuts keep their defaults. A credential
+                // field whose GPUI field takes no text input of its own is typed
+                // into as an input, which reports the edit (Astryx patch R45).
+                if inserted.is_some() || target != KeyTarget::Credential {
+                    event.prevent_default();
+                }
             }
             this.schedule_ime_mirror_sync();
         })
     }
 
-    fn register_key_up(self: &Rc<Self>) -> EventListenerHandle {
+    fn register_key_up(
+        self: &Rc<Self>,
+        target: &web_sys::EventTarget,
+        source: KeySource,
+    ) -> EventListenerHandle {
         let this = Rc::clone(self);
-        self.listen_input("keyup", move |event: JsValue| {
+        EventListenerHandle::add(target, "keyup", move |event: JsValue| {
             let event: web_sys::KeyboardEvent = event.unchecked_into();
+            if this.key_target(&event, source).is_none() {
+                return;
+            }
 
             let modifiers = modifiers_from_keyboard_event(&event, this.is_mac);
             let capslock = capslock_from_keyboard_event(&event);

@@ -190,6 +190,17 @@ impl Scene {
         self.paint_operations.len()
     }
 
+    /// The primitives painted from paint operation `index` on, in paint order: what covers
+    /// a platform element painted at `index` (Astryx patches R45 and R46).
+    pub(crate) fn primitives_from(&self, index: usize) -> impl Iterator<Item = &Primitive> {
+        self.paint_operations[index.min(self.paint_operations.len())..]
+            .iter()
+            .filter_map(|operation| match operation {
+                PaintOperation::Primitive(primitive) => Some(primitive),
+                _ => None,
+            })
+    }
+
     pub fn push_layer(&mut self) {
         if let Some(build) = self.offscreen_stack.last_mut() {
             build.scene.push_layer();
@@ -1243,6 +1254,29 @@ impl Primitive {
         self.transformation()
             .transform_bounds(*self.bounds())
             .intersect(&self.content_mask().bounds)
+    }
+
+    /// Where this primitive draws over what is under it, or `None` when it draws nothing
+    /// there (a transparent quad without a border, a transparent shadow): the part of a
+    /// platform element it covers (Astryx patches R45 and R46).
+    pub(crate) fn covering_bounds(&self) -> Option<Bounds<ScaledPixels>> {
+        let invisible = match self {
+            Primitive::Quad(quad) => {
+                quad.background.is_transparent()
+                    && (quad.border_color.is_transparent()
+                        || (quad.border_widths.top.0 <= 0.
+                            && quad.border_widths.right.0 <= 0.
+                            && quad.border_widths.bottom.0 <= 0.
+                            && quad.border_widths.left.0 <= 0.))
+            }
+            Primitive::Shadow(shadow) => shadow.color.is_transparent(),
+            _ => false,
+        };
+        if invisible {
+            return None;
+        }
+        let bounds = self.clipped_bounds();
+        (bounds.size.width.0 > 0. && bounds.size.height.0 > 0.).then_some(bounds)
     }
 
     pub fn content_mask(&self) -> &ContentMask<ScaledPixels> {

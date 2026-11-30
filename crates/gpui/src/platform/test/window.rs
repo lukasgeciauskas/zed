@@ -73,6 +73,11 @@ pub(crate) struct TestWindowState {
     a11y_callbacks: Option<crate::A11yCallbacks>,
     #[cfg(not(target_family = "wasm"))]
     last_a11y_update: Option<accesskit::TreeUpdate>,
+    /// The platform elements the window last gave, and its listener for their events
+    /// (Astryx patches R45 and R46).
+    dom_overlays: Vec<crate::DomOverlay>,
+    dom_overlay_updates: usize,
+    dom_overlay_callback: Option<Box<dyn FnMut(crate::DomOverlayEvent)>>,
 }
 
 #[derive(Clone)]
@@ -160,6 +165,9 @@ impl TestWindow {
             a11y_callbacks: None,
             #[cfg(not(target_family = "wasm"))]
             last_a11y_update: None,
+            dom_overlays: Vec::new(),
+            dom_overlay_updates: 0,
+            dom_overlay_callback: None,
         })))
     }
 
@@ -194,6 +202,28 @@ impl TestWindow {
     #[cfg(not(target_family = "wasm"))]
     pub fn last_a11y_update(&self) -> Option<accesskit::TreeUpdate> {
         self.0.lock().last_a11y_update.clone()
+    }
+
+    /// The platform elements the window last gave (Astryx patches R45 and R46).
+    pub fn dom_overlays(&self) -> Vec<crate::DomOverlay> {
+        self.0.lock().dom_overlays.clone()
+    }
+
+    /// How many times the window gave its platform elements: only when they change.
+    pub fn dom_overlay_updates(&self) -> usize {
+        self.0.lock().dom_overlay_updates
+    }
+
+    /// Reports what happened in a platform element, as the web does (Astryx patches R45
+    /// and R46). False when the window listens for none.
+    pub fn simulate_dom_overlay_event(&self, event: crate::DomOverlayEvent) -> bool {
+        let callback = self.0.lock().dom_overlay_callback.take();
+        let Some(mut callback) = callback else {
+            return false;
+        };
+        callback(event);
+        self.0.lock().dom_overlay_callback = Some(callback);
+        true
     }
 
     pub fn simulate_close(&self) {
@@ -799,6 +829,22 @@ impl PlatformWindow for TestWindow {
     #[cfg(not(target_family = "wasm"))]
     fn a11y_tree_update(&self, tree_update: accesskit::TreeUpdate) {
         self.0.lock().last_a11y_update = Some(tree_update);
+    }
+
+    /// The test platform records platform elements as the web shows them (Astryx patches
+    /// R45 and R46).
+    fn supports_dom_overlays(&self) -> bool {
+        true
+    }
+
+    fn update_dom_overlays(&self, overlays: Vec<crate::DomOverlay>) {
+        let mut state = self.0.lock();
+        state.dom_overlays = overlays;
+        state.dom_overlay_updates += 1;
+    }
+
+    fn on_dom_overlay_event(&self, callback: Box<dyn FnMut(crate::DomOverlayEvent)>) {
+        self.0.lock().dom_overlay_callback = Some(callback);
     }
 
     fn as_test(&mut self) -> Option<&mut TestWindow> {

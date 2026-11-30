@@ -1614,6 +1614,19 @@ pub trait PlatformWindow: HasWindowHandle + HasDisplayHandle {
     /// Inform the adapter of updated window bounds.
     fn a11y_update_window_bounds(&self) {}
 
+    /// Whether the platform shows platform elements over the window at elements' bounds
+    /// (Astryx patches R45 and R46): the web's DOM elements over its canvas.
+    fn supports_dom_overlays(&self) -> bool {
+        false
+    }
+
+    /// The platform elements the last frame painted, given when they change (Astryx patches
+    /// R45 and R46).
+    fn update_dom_overlays(&self, _overlays: Vec<crate::DomOverlay>) {}
+
+    /// Called with what happens in a platform element (Astryx patches R45 and R46).
+    fn on_dom_overlay_event(&self, _callback: Box<dyn FnMut(crate::DomOverlayEvent)>) {}
+
     #[cfg(any(test, feature = "test-support", feature = "bench-support"))]
     fn as_test(&mut self) -> Option<&mut TestWindow> {
         None

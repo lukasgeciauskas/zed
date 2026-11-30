@@ -6,6 +6,7 @@ mod deferred;
 #[cfg(test)]
 mod direction_tests;
 mod div;
+mod dom_host;
 mod image_cache;
 mod img;
 mod layout_glide;
@@ -26,6 +27,7 @@ pub use canvas::*;
 pub use container_query::*;
 pub use deferred::*;
 pub use div::*;
+pub use dom_host::{DomHost, dom_host};
 pub use image_cache::*;
 pub use img::*;
 pub use layout_glide::LayoutGlide;
