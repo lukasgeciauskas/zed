@@ -4360,6 +4360,34 @@ impl Window {
         self.rendered_frame.focus_bounds(focus)
     }
 
+    /// The focus handles of the elements that painted inside `bounds` in the last frame, in
+    /// paint order (an element before its children, siblings in order: document order), each
+    /// once: what a query for an element's focusable descendants finds, as
+    /// `querySelector` does (Astryx patch R30). An element painted partly outside `bounds`
+    /// is left out; an element whose own box is `bounds` is in.
+    pub fn focus_handles_within(&self, bounds: Bounds<Pixels>, cx: &App) -> Vec<FocusHandle> {
+        // Half a pixel of slack for layout rounding.
+        let slack = px(0.5);
+        let inside = |b: &Bounds<Pixels>| {
+            b.left() >= bounds.left() - slack
+                && b.top() >= bounds.top() - slack
+                && b.right() <= bounds.right() + slack
+                && b.bottom() <= bounds.bottom() + slack
+        };
+        let mut seen: Vec<FocusId> = Vec::new();
+        let mut handles = Vec::new();
+        for (id, painted) in &self.rendered_frame.focus_bounds {
+            if seen.contains(id) || !inside(painted) {
+                continue;
+            }
+            seen.push(*id);
+            if let Some(handle) = FocusHandle::for_id(*id, &cx.focus_handles) {
+                handles.push(handle);
+            }
+        }
+        handles
+    }
+
     /// Determine whether the given action is available along the dispatch path to the currently
     /// focused element, or is handled by a global action listener.
     pub fn is_action_available(&self, action: &dyn Action, cx: &App) -> bool {
@@ -13094,6 +13122,57 @@ mod inspector_tests {
             }
         })
         .expect("closed inspector has no bookkeeping and no style overrides");
+    }
+}
+
+#[cfg(test)]
+mod focus_handles_within_tests {
+    use crate::{
+        Context, FocusHandle, InteractiveElement, IntoElement, ParentElement, Render, Styled,
+        TestAppContext, Window, div, px,
+    };
+
+    struct View {
+        cell: FocusHandle,
+        first: FocusHandle,
+        second: FocusHandle,
+        outside: FocusHandle,
+    }
+
+    impl Render for View {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div()
+                .flex()
+                .child(
+                    div()
+                        .id("cell")
+                        .debug_selector(|| "cell".into())
+                        .track_focus(&self.cell)
+                        .flex()
+                        .size(px(100.))
+                        .child(div().id("a").track_focus(&self.first).size(px(20.)))
+                        .child(div().id("b").track_focus(&self.second).size(px(20.))),
+                )
+                .child(div().id("c").track_focus(&self.outside).size(px(20.)))
+        }
+    }
+
+    // Astryx patch R30: the focusable elements inside a box, in document order.
+    #[crate::test]
+    fn the_handles_inside_a_box_come_in_document_order(cx: &mut TestAppContext) {
+        let (view, cx) = cx.add_window_view(|_, cx| View {
+            cell: cx.focus_handle(),
+            first: cx.focus_handle(),
+            second: cx.focus_handle(),
+            outside: cx.focus_handle(),
+        });
+        cx.run_until_parked();
+        let bounds = cx.debug_bounds("cell").expect("the cell painted");
+        let found = cx.update(|window, cx| window.focus_handles_within(bounds, cx));
+        let (cell, first, second) = view.read_with(cx, |v, _| {
+            (v.cell.clone(), v.first.clone(), v.second.clone())
+        });
+        assert_eq!(found, vec![cell, first, second]);
     }
 }
 
