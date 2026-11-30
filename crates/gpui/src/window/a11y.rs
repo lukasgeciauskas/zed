@@ -101,6 +101,7 @@
 use crate::*;
 
 pub(crate) mod debug;
+mod text;
 
 use crate::{App, Bounds, FocusId, Pixels, SharedString, Window};
 use accesskit::{Action, NodeId, TreeUpdate};
@@ -304,8 +305,15 @@ impl A11y {
     }
 
     /// Finalize the tree and produce a [`TreeUpdate`] for the platform adapter.
-    pub(crate) fn end_frame(&mut self, frame: debug::FrameDebugInfo) -> TreeUpdate {
-        let update = self.nodes.finalize();
+    pub(crate) fn end_frame(
+        &mut self,
+        frame: debug::FrameDebugInfo,
+        text: &crate::text_content::FrameText,
+        scale_factor: f32,
+    ) -> TreeUpdate {
+        let mut update = self.nodes.finalize();
+        // Astryx patch R41: names from contents and relations, and text nodes.
+        text::apply(&mut update, text, scale_factor);
         self.debug.capture(
             &update,
             self.nodes.focus,
@@ -1046,7 +1054,7 @@ mod tests {
         a11y.nodes.pop(); // c
         a11y.nodes.pop(); // b
 
-        let update = a11y.end_frame(Default::default());
+        let update = a11y.end_frame(Default::default(), &Default::default(), 1.0);
         assert_eq!(update.focus, a);
     }
 }

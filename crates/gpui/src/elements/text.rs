@@ -289,7 +289,7 @@ impl Element for &'static str {
         window: &mut Window,
         cx: &mut App,
     ) {
-        text_layout.paint(self, window, cx)
+        text_layout.paint(&SharedString::new_static(self), window, cx)
     }
 }
 
@@ -355,7 +355,7 @@ impl Element for SharedString {
         window: &mut Window,
         cx: &mut App,
     ) {
-        text_layout.paint(self.as_ref(), window, cx)
+        text_layout.paint(self, window, cx)
     }
 }
 
@@ -896,7 +896,7 @@ impl TextLayout {
         element_state.bounds = Some(bounds);
     }
 
-    fn paint(&self, text: &str, window: &mut Window, cx: &mut App) {
+    fn paint(&self, text: &SharedString, window: &mut Window, cx: &mut App) {
         // Astryx patch R26: what headless tools read.
         #[cfg(any(test, feature = "test-support"))]
         if window.records_painted_elements() {
@@ -911,7 +911,7 @@ impl TextLayout {
             });
             if let Some((bounds, color, line_height)) = recorded {
                 let mut element = window.painted_element("text", bounds);
-                element.text = Some(SharedString::from(text.to_string()));
+                element.text = Some(text.clone());
                 element.line_height = line_height;
                 if let Some(color) = color {
                     element.text_color = match window.inherited_paint().forced {
@@ -921,6 +921,12 @@ impl TextLayout {
                 }
                 window.record_painted_element(element, false);
             }
+        }
+        // Astryx patch R41: the whole text, before wrapping and truncation, as innerText
+        // reads it.
+        let bounds = self.0.borrow().as_ref().and_then(|inner| inner.bounds);
+        if let Some(bounds) = bounds {
+            window.record_text_content(text.clone(), bounds);
         }
         self.paint_lines(TextPaintPass::All, window, cx)
             .with_context(|| format!("failed to paint {text}"))
@@ -934,8 +940,14 @@ impl TextLayout {
         self.paint_lines(TextPaintPass::Background, window, cx)
     }
 
-    /// Paints the glyphs and decorations of the text without the run backgrounds.
+    /// Paints the glyphs and decorations of the text without the run backgrounds. Like
+    /// painting the element, it records the text for `Window::text_content` (Astryx patch
+    /// R41).
     pub fn paint_foreground(&self, window: &mut Window, cx: &mut App) -> anyhow::Result<()> {
+        let bounds = self.0.borrow().as_ref().and_then(|inner| inner.bounds);
+        if let Some(bounds) = bounds {
+            window.record_text_content(self.text(), bounds);
+        }
         self.paint_lines(TextPaintPass::Foreground, window, cx)
     }
 

@@ -121,6 +121,13 @@ pub trait Element: 'static + Sized {
         false
     }
 
+    /// Whether this element and everything inside it is hidden from assistive technology
+    /// (Astryx patch R41), as `aria-hidden="true"`: out of the accessibility tree, and no
+    /// accessible name or text node reads its text.
+    fn is_aria_hidden(&self) -> bool {
+        false
+    }
+
     /// Write accessibility properties to the given node.
     /// Called only when `a11y_role()` returns `Some`.
     ///
@@ -451,7 +458,15 @@ impl<E: Element> Drawable<E> {
                 if inert {
                     window.inert_depth += 1;
                 }
-                if window.a11y.is_active() && window.inert_depth == 0 {
+                // Patch R41: so does an `aria_hidden` one.
+                let aria_hidden = self.element.is_aria_hidden();
+                if aria_hidden {
+                    window.aria_hidden_depth += 1;
+                }
+                if window.a11y.is_active()
+                    && window.inert_depth == 0
+                    && window.aria_hidden_depth == 0
+                {
                     if let Some(global_id) = global_id.as_ref() {
                         if let Some(role) = self.element.a11y_role() {
                             let node_id = global_id.accesskit_node_id();
@@ -500,6 +515,9 @@ impl<E: Element> Drawable<E> {
                 window.next_frame.dispatch_tree.pop_node();
                 if inert {
                     window.inert_depth -= 1;
+                }
+                if aria_hidden {
+                    window.aria_hidden_depth -= 1;
                 }
 
                 if pushed_a11y_node {
@@ -570,6 +588,15 @@ impl<E: Element> Drawable<E> {
                 if inert {
                     window.inert_depth += 1;
                 }
+                let aria_hidden = self.element.is_aria_hidden();
+                if aria_hidden {
+                    window.aria_hidden_depth += 1;
+                }
+                // Astryx patch R41: the text an element with an id paints, its own and its
+                // descendants', is found by its id.
+                let text_span = global_id
+                    .as_ref()
+                    .map(|global_id| window.open_text_span(Some(global_id.accesskit_node_id().0)));
                 self.element.paint(
                     global_id.as_ref(),
                     inspector_id.as_ref(),
@@ -579,6 +606,12 @@ impl<E: Element> Drawable<E> {
                     window,
                     cx,
                 );
+                if let Some(text_span) = text_span {
+                    window.close_text_span(text_span);
+                }
+                if aria_hidden {
+                    window.aria_hidden_depth -= 1;
+                }
                 if inert {
                     window.inert_depth -= 1;
                 }

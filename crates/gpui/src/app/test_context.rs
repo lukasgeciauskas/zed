@@ -1765,14 +1765,18 @@ mod accessibility_tests {
         cx.update(|window, _| window.refresh());
         cx.run_until_parked();
         let tree = cx.accessibility_tree().expect("a tree");
-        let id_of = |label: &str| {
+        // By role too: since R41 the dialog takes its name from its title.
+        let id_of = |role: accesskit::Role, label: &str| {
             tree.nodes
                 .iter()
-                .find(|(_, node)| node.label() == Some(label))
+                .find(|(_, node)| node.role() == role && node.label() == Some(label))
                 .map(|(id, _)| *id)
                 .expect(label)
         };
-        let (title, body) = (id_of("Settings"), id_of("Changes save at once"));
+        let (title, body) = (
+            id_of(accesskit::Role::Heading, "Settings"),
+            id_of(accesskit::Role::Paragraph, "Changes save at once"),
+        );
         let (_, dialog) = tree
             .nodes
             .iter()
