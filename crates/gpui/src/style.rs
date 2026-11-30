@@ -242,6 +242,12 @@ pub struct Style {
     /// the scrollport's edge, the element stays there, never leaving its parent.
     #[refineable]
     pub sticky: Edges<Option<Pixels>>,
+    /// Whether this element's clip bounds its sticky descendants (Astryx patch R18), as
+    /// Astryx's ScrollableArea `stickyContainment`: `Always`, the default, or
+    /// `WhenScrollable`, only while its content overflows an axis it clips. While its
+    /// content fits it still clips, as CSS `overflow: clip` does, without being their
+    /// scrollport, so they stick to the scroller outside it.
+    pub sticky_containment: StickyContainment,
     /// Whether scrolling should be restricted to the input gesture's axis.
     ///
     /// Pixel-based scroll gestures are locked to their initially dominant axis. The lock may be
@@ -624,17 +630,17 @@ pub struct TextStyle {
     /// The line height to use, in pixels or fractions
     pub line_height: DefiniteLength,
 
-    /// The font weight, e.g. bold
-    pub font_weight: FontWeight,
-
-    /// The font style, e.g. italic
-    pub font_style: FontStyle,
-
     /// The space added after each character (CSS `letter-spacing`, Astryx patch R38): in
     /// pixels or rems, or as a fraction of the font size (an `em`). Zero is CSS's `normal`.
     /// [`Window::text_style`] resolves it to pixels where it is declared, against the font
     /// size there, as CSS computes it, so children that change the font size keep it.
     pub letter_spacing: DefiniteLength,
+
+    /// The font weight, e.g. bold
+    pub font_weight: FontWeight,
+
+    /// The font style, e.g. italic
+    pub font_style: FontStyle,
 
     /// The background color of the text
     pub background_color: Option<Hsla>,
@@ -668,13 +674,13 @@ impl Default for TextStyle {
             font_fallbacks: None,
             font_size: rems(1.).into(),
             line_height: phi(),
+            letter_spacing: px(0.).into(),
             font_weight: FontWeight::default(),
             font_style: FontStyle::default(),
             background_color: None,
             underline: None,
             strikethrough: None,
             white_space: WhiteSpace::Normal,
-            letter_spacing: px(0.).into(),
             text_overflow: None,
             text_align: TextAlign::default(),
             line_clamp: None,
@@ -732,21 +738,21 @@ impl TextStyle {
         self.line_height.to_pixels(self.font_size, rem_size).round()
     }
 
-    /// Convert this text style into a [`TextRun`], for the given length of the text.
-    pub fn to_run(&self, len: usize) -> TextRun {
-        TextRun {
-            len,
-            font: Font {
-                family: self.font_family.clone(),
     /// The letter spacing in pixels (R38): an `em` resolves against the font size.
     pub fn letter_spacing_in_pixels(&self, rem_size: Pixels) -> Pixels {
         self.letter_spacing.to_pixels(self.font_size, rem_size)
     }
 
-                features: self.font_features.clone(),
+    /// Convert this text style into a [`TextRun`], for the given length of the text.
     ///
     /// A style from [`Window::text_style`] holds its letter spacing in pixels; any other
     /// resolves rems against GPUI's default rem size of 16 pixels.
+    pub fn to_run(&self, len: usize) -> TextRun {
+        TextRun {
+            len,
+            font: Font {
+                family: self.font_family.clone(),
+                features: self.font_features.clone(),
                 fallbacks: self.font_fallbacks.clone(),
                 weight: self.font_weight,
                 style: self.font_style,
@@ -755,13 +761,13 @@ impl TextStyle {
             background_color: self.background_color,
             underline: self.underline,
             strikethrough: self.strikethrough,
+            letter_spacing: self.letter_spacing_in_pixels(px(16.)),
         }
     }
 }
 
 /// A highlight style to apply, similar to a `TextStyle` except
 /// for a single font, uniformly sized and spaced text.
-            letter_spacing: self.letter_spacing_in_pixels(px(16.)),
 #[derive(Copy, Clone, Debug, Default, PartialEq)]
 pub struct HighlightStyle {
     /// The color of the text
@@ -1088,6 +1094,7 @@ impl Default for Style {
             scrollbar_color: None,
             overscroll_contain: Point { x: false, y: false },
             sticky: Edges::default(),
+            sticky_containment: StickyContainment::Always,
             restrict_scroll_to_axis: false,
             scrollbar_width: AbsoluteLength::default(),
             position: Position::Relative,
@@ -1600,6 +1607,19 @@ pub enum ScrollbarSize {
     Thin,
     /// No scrollbars; the element still scrolls.
     None,
+}
+
+/// Whether a clipping element is the scrollport of its sticky descendants (Astryx patch R18),
+/// as Astryx's ScrollableArea `stickyContainment`.
+#[derive(Copy, Clone, PartialEq, Eq, Debug, Default, Serialize, Deserialize, JsonSchema)]
+pub enum StickyContainment {
+    /// Always, as every clip in GPUI.
+    #[default]
+    Always,
+    /// Only while its content overflows an axis it clips. While the content fits, its sticky
+    /// descendants stick to the scroller outside it, and it still clips their paint
+    /// (ScrollableArea's FR6: `overflow: clip` on both axes).
+    WhenScrollable,
 }
 
 /// A scrollbar's thumb and track colors, as CSS `scrollbar-color` (Astryx patch R17).
