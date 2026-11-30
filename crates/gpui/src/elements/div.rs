@@ -15,6 +15,8 @@
 //! and Tailwind-like styling that you can use to build your own custom elements. Div is
 //! constructed by combining these two systems into an all-in-one element.
 
+use super::scroll_snap::SnapStrategy;
+use super::smooth_scroll::{InputOutcome, ScrollMotion, offset_of, position_of};
 use crate::{
     Action, AnyDrag, AnyElement, AnyTooltip, AnyView, App, BackGestureEvent, Bounds, ClickEvent,
     DispatchPhase, Display, Element, ElementId, Entity, EntityId, ExternalDragPayload,
@@ -2549,6 +2551,8 @@ pub struct Interactivity {
     pub(crate) scroll_max: Option<Rc<Cell<Point<Pixels>>>>,
     /// Its scrollbars' state (Astryx patch R17).
     pub(crate) scrollbar: Option<Rc<RefCell<super::scrollbars::ScrollbarState>>>,
+    /// Its smooth scrolling and snapping (Astryx patches R42 and R43).
+    pub(crate) scroll_motion: Option<Rc<RefCell<ScrollMotion>>>,
     /// This frame's scrollbar hitboxes, above the children.
     pub(crate) scrollbar_hitboxes: Vec<(crate::Axis, Hitbox)>,
     pub(crate) group: Option<SharedString>,
@@ -2695,6 +2699,7 @@ impl Interactivity {
                     let scroll_handle_state = scroll_handle.0.borrow();
                     self.scroll_offset = Some(scroll_handle_state.offset.clone());
                     self.ongoing_scroll = Some(scroll_handle_state.ongoing_scroll.clone());
+                    self.scroll_motion = Some(scroll_handle_state.motion.clone());
                 } else if (self.base_style.overflow.x == Some(Overflow::Scroll)
                     || self.base_style.overflow.y == Some(Overflow::Scroll))
                     && let Some(element_state) = element_state.as_mut()
@@ -2709,6 +2714,12 @@ impl Interactivity {
                         element_state
                             .ongoing_scroll
                             .get_or_insert_with(|| Rc::new(RefCell::new(OngoingScroll::default())))
+                            .clone(),
+                    );
+                    self.scroll_motion = Some(
+                        element_state
+                            .scroll_motion
+                            .get_or_insert_with(Rc::default)
                             .clone(),
                     );
                 }
@@ -2770,6 +2781,10 @@ impl Interactivity {
 
         if let Some(focus_handle) = self.tracked_focus_handle.as_ref() {
             window.set_focus_handle(focus_handle, cx);
+            // Astryx patch R42: a snap area holding focus is preferred.
+            if focus_handle.is_focused(window) {
+                window.snap_focus_count += 1;
+            }
 
             if window.a11y.is_active() {
                 if let Some(global_id) = global_id {
@@ -2923,6 +2938,16 @@ impl Interactivity {
 
                                         let scroll_offset =
                                             self.clamp_scroll_position(bounds, &style, window, cx);
+                                        // Astryx patch R42: this element as a snap area of the
+                                        // scroll container around it, and as a container itself.
+                                        let snap_area =
+                                            self.begin_snap_area(global_id, bounds, &style, window);
+                                        let snap_frame = self.begin_snap_frame(
+                                            bounds,
+                                            &style,
+                                            scroll_offset,
+                                            window,
+                                        );
                                         let result =
                                             window.with_element_opacity(style.opacity, |window| {
                                                 window.with_sticky_scrollport(
@@ -2932,6 +2957,15 @@ impl Interactivity {
                                                     },
                                                 )
                                             });
+                                        if snap_frame {
+                                            self.end_snap_frame(
+                                                bounds,
+                                                &style,
+                                                scroll_offset,
+                                                window,
+                                            );
+                                        }
+                                        self.end_snap_area(snap_area, window);
                                         self.insert_scrollbar_hitboxes(
                                             bounds,
                                             &style,
@@ -2978,6 +3012,196 @@ impl Interactivity {
             || window.is_inspector_picking(cx)
     }
 
+    /// Astryx patch R42: records this element as a snap area of the scroll container
+    /// prepainting around it, if it aligns on an axis and that container snaps. Returns its
+    /// place in the container's list and the focus count before its descendants.
+    fn begin_snap_area(
+        &self,
+        global_id: Option<&GlobalElementId>,
+        bounds: Bounds<Pixels>,
+        style: &Style,
+        window: &mut Window,
+    ) -> Option<(usize, u64)> {
+        let align = style.scroll_snap_align;
+        if align.block == crate::SnapAlign::None && align.inline == crate::SnapAlign::None {
+            return None;
+        }
+        let margin = style.scroll_margin.to_pixels(window.rem_size());
+        let focused = self
+            .tracked_focus_handle
+            .as_ref()
+            .is_some_and(|handle| handle.is_focused(window));
+        let focus_count = window.snap_focus_count;
+        let frame = window
+            .snap_frames
+            .last_mut()
+            .filter(|frame| frame.collect)?;
+        let rect = super::scroll_snap::SnapRect::new(
+            f32::from(bounds.left() - margin.left - frame.origin.x),
+            f32::from(bounds.top() - margin.top - frame.origin.y),
+            f32::from(bounds.size.width + margin.left + margin.right),
+            f32::from(bounds.size.height + margin.top + margin.bottom),
+        );
+        let index = frame.areas.len();
+        let inline = if frame.rtl {
+            super::scroll_snap::flip(align.inline)
+        } else {
+            align.inline
+        };
+        frame.areas.push(super::scroll_snap::SnapArea {
+            align: point(inline, align.block),
+            rect,
+            stop: style.scroll_snap_stop,
+            focus_within: focused,
+            id: global_id.map_or(super::scroll_snap::UNNAMED_AREA | index as u64, |id| {
+                id.accesskit_node_id().0
+            }),
+            parent_offset: frame.open.last().map_or(0, |parent| index - parent),
+        });
+        frame.open.push(index);
+        Some((index, focus_count))
+    }
+
+    /// Astryx patch R42: closes this element's snap area; it holds focus when a focused
+    /// element prepainted inside it.
+    fn end_snap_area(&self, area: Option<(usize, u64)>, window: &mut Window) {
+        let Some((index, focus_count)) = area else {
+            return;
+        };
+        let focus_within = window.snap_focus_count != focus_count;
+        if let Some(frame) = window.snap_frames.last_mut() {
+            frame.open.pop();
+            if let Some(area) = frame.areas.get_mut(index) {
+                area.focus_within |= focus_within;
+            }
+        }
+    }
+
+    /// Astryx patch R42: a scroll container collects the snap areas among its descendants
+    /// while they prepaint; one that doesn't snap still keeps them from the containers
+    /// around it. Returns whether it pushed a frame.
+    fn begin_snap_frame(
+        &self,
+        bounds: Bounds<Pixels>,
+        style: &Style,
+        scroll_offset: Point<Pixels>,
+        window: &mut Window,
+    ) -> bool {
+        if self.scroll_offset.is_none()
+            || (style.overflow.x != Overflow::Scroll && style.overflow.y != Overflow::Scroll)
+        {
+            return false;
+        }
+        let collect =
+            style.scroll_snap_axis != crate::ScrollSnapAxis::None && self.scroll_motion.is_some();
+        if !collect && let Some(motion) = self.scroll_motion.as_ref() {
+            motion.borrow_mut().snap = None;
+        }
+        let rtl = window.text_direction() == crate::TextDirection::Rtl;
+        // Children land on the device pixel grid by their whole offset (`layout_bounds`).
+        let element_offset = window.element_offset();
+        let origin = bounds.origin + window.pixel_snap_point(element_offset + scroll_offset)
+            - window.pixel_snap_point(element_offset);
+        window.snap_frames.push(super::scroll_snap::SnapFrame {
+            origin,
+            element_offset,
+            collect,
+            rtl,
+            areas: Vec::new(),
+            open: Vec::new(),
+        });
+        true
+    }
+
+    /// Astryx patch R42: the snapport in the element's own coordinates, as Blink's
+    /// `SnapCoordinator` takes it: the padding box less the scroll padding.
+    fn snapport(
+        bounds: Bounds<Pixels>,
+        style: &Style,
+        rem_size: Pixels,
+    ) -> super::scroll_snap::SnapRect {
+        let border = style.border_widths.to_pixels(rem_size);
+        let padding = style.scroll_padding.to_pixels(bounds.size.into(), rem_size);
+        super::scroll_snap::SnapRect::new(
+            f32::from(border.left + padding.left),
+            f32::from(border.top + padding.top),
+            f32::from(
+                (bounds.size.width - border.left - border.right - padding.left - padding.right)
+                    .max(px(0.)),
+            ),
+            f32::from(
+                (bounds.size.height - border.top - border.bottom - padding.top - padding.bottom)
+                    .max(px(0.)),
+            ),
+        )
+    }
+
+    /// Astryx patch R42: builds this frame's snap container from the areas its descendants
+    /// recorded, and snaps again after a layout change (`SnapAfterLayout`): back to the
+    /// areas it was snapped to, at once, when nothing else is moving it.
+    fn end_snap_frame(
+        &self,
+        bounds: Bounds<Pixels>,
+        style: &Style,
+        frame_offset: Point<Pixels>,
+        window: &mut Window,
+    ) {
+        let Some(frame) = window.snap_frames.pop() else {
+            return;
+        };
+        let (Some(motion), Some(offset), true) = (
+            self.scroll_motion.as_ref(),
+            self.scroll_offset.as_ref(),
+            frame.collect,
+        ) else {
+            return;
+        };
+        let snapport = Self::snapport(bounds, style, window.rem_size());
+        let max = self
+            .scroll_max
+            .as_ref()
+            .map_or(Point::default(), |max| max.get());
+        let mut container = super::scroll_snap::SnapContainer::new(
+            style.scroll_snap_axis,
+            style.scroll_snap_strictness,
+            snapport,
+            point(f32::from(max.x), f32::from(max.y)),
+        );
+        // An element that moved its own offset while its children prepainted (a uniform
+        // list scrolling to an item) placed them by the new one.
+        let scroll_offset = *offset.borrow();
+        let shift = window.pixel_snap_point(frame.element_offset + scroll_offset)
+            - window.pixel_snap_point(frame.element_offset + frame_offset);
+        for mut area in frame.areas {
+            area.rect.x -= f32::from(shift.x);
+            area.rect.y -= f32::from(shift.y);
+            container.add_area(area);
+        }
+        let dragging = self
+            .scrollbar
+            .as_ref()
+            .is_some_and(|scrollbar| scrollbar.borrow().drag.is_some());
+        let mut motion = motion.borrow_mut();
+        motion.viewport = crate::size(snapport.width, snapport.height);
+        let previous = motion.snap.take();
+        if let Some(previous) = previous.as_ref() {
+            container.carry_targets(previous.targets());
+        }
+        let changed = previous.as_ref() != Some(&container);
+        motion.snap = Some(container);
+        if changed && !dragging && !motion.is_animating() && !motion.gesture.pending_end {
+            let current = position_of(scroll_offset);
+            if let Some(target) =
+                motion.snap_position(&super::scroll_snap::SnapStrategy::target_element(current))
+                && target != current
+            {
+                *offset.borrow_mut() = offset_of(target);
+                // This frame's children are already in place: draw again at the snap.
+                window.request_animation_frame();
+            }
+        }
+    }
+
     /// Whether this element's content overflows an axis it clips, by this frame's layout
     /// (Astryx patch R18).
     fn overflows(&self, bounds: Bounds<Pixels>, style: &Style, window: &Window) -> bool {
@@ -3020,7 +3244,7 @@ impl Interactivity {
         bounds: Bounds<Pixels>,
         style: &Style,
         window: &mut Window,
-        _cx: &mut App,
+        cx: &mut App,
     ) -> Point<Pixels> {
         if let Some(scroll_offset) = self.scroll_offset.as_ref() {
             let mut scroll_to_bottom = false;
@@ -3032,6 +3256,9 @@ impl Interactivity {
                     // What the handle remembers is from the last frame, and is
                     // empty the first time the element is drawn.
                     scroll_handle_state.bounds = bounds;
+                    // Astryx patch R43: a smooth scroll to an item aims inside this frame's
+                    // range.
+                    scroll_handle_state.max_offset = self.scroll_max(bounds, style, window);
                     scroll_to_bottom = mem::take(&mut scroll_handle_state.scroll_to_bottom);
                 }
                 scroll_handle.scroll_to_active_item();
@@ -3045,6 +3272,26 @@ impl Interactivity {
             // Clamp scroll offset in case scroll max is smaller now (e.g., if children
             // were removed or the bounds became larger).
             let mut scroll_offset = scroll_offset.borrow_mut();
+
+            // Astryx patches R42 and R43: a smooth scroll, a snap or a snap fling moves the
+            // offset frame by frame.
+            if let Some(motion) = self.scroll_motion.as_ref() {
+                let now = cx.background_executor().now();
+                let mut motion = motion.borrow_mut();
+                motion.reduce_motion = cx.reduce_motion();
+                motion.smooth_style = style.scroll_behavior == crate::ScrollBehavior::Smooth;
+                let snapport = Self::snapport(bounds, style, window.rem_size());
+                motion.viewport = size(snapport.width, snapport.height);
+                if let Some(position) = motion.tick(now, position_of(*scroll_offset)) {
+                    *scroll_offset = offset_of(position);
+                    if let Some(scrollbar) = self.scrollbar.as_ref() {
+                        scrollbar.borrow_mut().last_activity = Some(now);
+                    }
+                }
+                if motion.is_animating() {
+                    window.request_animation_frame();
+                }
+            }
 
             scroll_offset.x = scroll_offset.x.clamp(-scroll_max.x, px(0.));
             if scroll_to_bottom {
@@ -4225,8 +4472,13 @@ impl Interactivity {
                 });
             }
             // A press takes the thumb, or pages toward the press.
-            let (state, offset, max, geometry) =
-                (state.clone(), offset.clone(), max.clone(), geometry.clone());
+            let (state, offset, max, geometry, motion) = (
+                state.clone(),
+                offset.clone(),
+                max.clone(),
+                geometry.clone(),
+                self.scroll_motion.clone(),
+            );
             window.on_mouse_event(move |event: &MouseDownEvent, phase, window, cx| {
                 if phase != DispatchPhase::Bubble
                     || event.button != MouseButton::Left
@@ -4243,10 +4495,15 @@ impl Interactivity {
                 let thumb_len = along(axis, bar.thumb.size.into());
                 if at >= thumb_start && at <= thumb_start + thumb_len {
                     state.borrow_mut().drag = Some((axis, at - thumb_start));
+                    // Astryx patch R43: the user takes over from a smooth scroll.
+                    if let Some(motion) = motion.as_ref() {
+                        motion.borrow_mut().cancel();
+                    }
                 } else {
                     let viewport = along(axis, bounds.size.into());
                     let page = viewport * PAGE_FRACTION;
                     let mut offset = offset.borrow_mut();
+                    let before = *offset;
                     let max = max.get();
                     match axis {
                         Axis::Vertical => {
@@ -4258,6 +4515,27 @@ impl Interactivity {
                             offset.x = (offset.x + step).clamp(-max.x, px(0.));
                         }
                     }
+                    // Astryx patch R42: in a snap container the page goes to its snap
+                    // position (`AdjustScrollDeltaForScrollbarSnap`).
+                    if let Some(motion) = motion.as_ref()
+                        && motion.borrow().snaps()
+                    {
+                        let sign = if at < thumb_start { -1. } else { 1. };
+                        let direction = match axis {
+                            Axis::Vertical => point(0., sign),
+                            Axis::Horizontal => point(sign, 0.),
+                        };
+                        let snapped = motion
+                            .borrow_mut()
+                            .page_snap(position_of(before), direction);
+                        if let Some(target) = snapped {
+                            let target = offset_of(target);
+                            *offset = point(
+                                target.x.clamp(-max.x, px(0.)),
+                                target.y.clamp(-max.y, px(0.)),
+                            );
+                        }
+                    }
                 }
                 state.borrow_mut().last_activity = Some(cx.background_executor().now());
                 cx.notify(current_view);
@@ -4267,6 +4545,7 @@ impl Interactivity {
         // A dragged thumb follows the pointer anywhere in the window until release.
         if state.borrow().drag.is_some() {
             let state_move = state.clone();
+            let (end_offset, end_motion) = (offset.clone(), self.scroll_motion.clone());
             window.on_mouse_event(move |event: &MouseMoveEvent, phase, _window, cx| {
                 if phase != DispatchPhase::Capture {
                     return;
@@ -4290,8 +4569,18 @@ impl Interactivity {
             window.on_mouse_event(move |event: &MouseUpEvent, phase, _window, cx| {
                 if phase == DispatchPhase::Capture && event.button == MouseButton::Left {
                     let mut state = state.borrow_mut();
-                    state.drag = None;
+                    let dragged = state.drag.take();
                     state.last_activity = Some(cx.background_executor().now());
+                    // Astryx patch R42: the drag's end snaps on its axis (`SnapAtScrollEnd`).
+                    if let (Some((axis, _)), Some(motion)) = (dragged, end_motion.as_ref()) {
+                        let current = position_of(*end_offset.borrow());
+                        let jump = motion
+                            .borrow_mut()
+                            .end_drag(current, axis == Axis::Horizontal);
+                        if let Some(position) = jump {
+                            *end_offset.borrow_mut() = offset_of(position);
+                        }
+                    }
                     cx.notify(current_view);
                 }
             });
@@ -4309,6 +4598,7 @@ impl Interactivity {
             let ongoing_scroll = self.ongoing_scroll.clone();
             let scroll_max = self.scroll_max.clone();
             let scrollbar = self.scrollbar.clone();
+            let motion = self.scroll_motion.clone();
             let contain = style.overscroll_contain;
             let overflow = style.overflow;
             let allow_concurrent_scroll = style.allow_concurrent_scroll;
@@ -4327,8 +4617,6 @@ impl Interactivity {
                 if phase == DispatchPhase::Bubble
                     && (mine || (latched.is_none() && hitbox.should_handle_scroll(window)))
                 {
-                    let mut scroll_offset = scroll_offset.borrow_mut();
-                    let old_scroll_offset = *scroll_offset;
                     let mut delta = event.delta.pixel_delta(line_height);
 
                     if restrict_scroll_to_axis
@@ -4365,17 +4653,91 @@ impl Interactivity {
                             delta_x = Pixels::ZERO;
                         }
                     }
+                    let max = scroll_max.as_ref().map(|max| max.get());
+                    let precise = event.delta.precise();
+
+                    // Astryx patches R42 and R43: the user takes over from a smooth scroll; in
+                    // a snap container a wheel's notch heads for its snap position and
+                    // momentum for the one it predicts.
+                    let mut constrain = None;
+                    if let Some(motion) = motion.as_ref() {
+                        let now = cx.background_executor().now();
+                        let current = position_of(*scroll_offset.borrow());
+                        let max_position = max.map_or(point(f32::MAX, f32::MAX), |max| {
+                            point(f32::from(max.x), f32::from(max.y))
+                        });
+                        let serial = window.scroll_gesture.map(|gesture| gesture.serial);
+                        let outcome = motion.borrow_mut().user_scroll(
+                            now,
+                            current,
+                            max_position,
+                            point(-f32::from(delta_x), -f32::from(delta_y)),
+                            precise,
+                            event.touch_phase,
+                            serial,
+                        );
+                        match outcome {
+                            InputOutcome::Consumed(position) => {
+                                if let Some(position) = position {
+                                    *scroll_offset.borrow_mut() = offset_of(position);
+                                }
+                                if let Some(scrollbar) = scrollbar.as_ref() {
+                                    scrollbar.borrow_mut().last_activity = Some(now);
+                                }
+                                if let Some(gesture) = window.scroll_gesture.as_mut() {
+                                    gesture.target.get_or_insert(key);
+                                }
+                                if precise {
+                                    motion.borrow_mut().after_user_scroll(point(false, false));
+                                    arm_gesture_end(
+                                        motion,
+                                        &scroll_offset,
+                                        current_view,
+                                        window,
+                                        cx,
+                                    );
+                                }
+                                cx.stop_propagation();
+                                cx.notify(current_view);
+                                return;
+                            }
+                            InputOutcome::Apply(held) => constrain = held,
+                        }
+                    }
+
                     // Astryx patch R17: scroll chaining. The element takes what it can
                     // move; at its edge the scroll goes on to a scrolling ancestor, unless
                     // the element contains it on that axis.
-                    let max = scroll_max.as_ref().map(|max| max.get());
                     let clamp = |value: Pixels, max: Option<Pixels>| match max {
                         Some(max) => value.clamp(-max, px(0.)),
                         None => value,
                     };
-                    scroll_offset.y = clamp(scroll_offset.y + delta_y, max.map(|m| m.y));
-                    scroll_offset.x = clamp(scroll_offset.x + delta_x, max.map(|m| m.x));
-                    if *scroll_offset != old_scroll_offset {
+                    let old_scroll_offset = *scroll_offset.borrow();
+                    let mut new_offset = point(
+                        clamp(old_scroll_offset.x + delta_x, max.map(|m| m.x)),
+                        clamp(old_scroll_offset.y + delta_y, max.map(|m| m.y)),
+                    );
+                    if let Some((x, y)) = constrain {
+                        new_offset = offset_of(super::smooth_scroll::constrain_fling(
+                            position_of(old_scroll_offset),
+                            position_of(new_offset),
+                            x,
+                            y,
+                        ));
+                    }
+                    *scroll_offset.borrow_mut() = new_offset;
+                    let changed = new_offset != old_scroll_offset;
+                    if let Some(motion) = motion.as_ref()
+                        && precise
+                        && (changed || mine)
+                    {
+                        motion.borrow_mut().after_user_scroll(point(
+                            new_offset.x != old_scroll_offset.x,
+                            new_offset.y != old_scroll_offset.y,
+                        ));
+                        arm_gesture_end(motion, &scroll_offset, current_view, window, cx);
+                    }
+                    if changed {
                         if let Some(scrollbar) = scrollbar.as_ref() {
                             scrollbar.borrow_mut().last_activity =
                                 Some(cx.background_executor().now());
@@ -4679,6 +5041,7 @@ pub struct InteractiveElementState {
     ongoing_scroll: Option<Rc<RefCell<OngoingScroll>>>,
     scroll_max: Option<Rc<Cell<Point<Pixels>>>>,
     scrollbar: Option<Rc<RefCell<super::scrollbars::ScrollbarState>>>,
+    scroll_motion: Option<Rc<RefCell<ScrollMotion>>>,
     pub(crate) active_tooltip: Option<Rc<RefCell<Option<ActiveTooltip>>>>,
     long_press_tooltip_active: Option<Rc<Cell<bool>>>,
 }
@@ -5251,6 +5614,44 @@ where
     }
 }
 
+/// Astryx patch R42: a precise gesture ends after a pause without events (R37's), and a snap
+/// container then snaps (`SnapAtScrollEnd`). Each event pushes the end back; a finger still
+/// on the trackpad holds it until it lifts.
+fn arm_gesture_end(
+    motion: &Rc<RefCell<ScrollMotion>>,
+    offset: &Rc<RefCell<Point<Pixels>>>,
+    view: EntityId,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    if !motion.borrow().snaps() {
+        return;
+    }
+    let (ending, offset) = (motion.clone(), offset.clone());
+    let task = window.spawn(cx, async move |cx| {
+        cx.background_executor()
+            .timer(super::smooth_scroll::PRECISE_GESTURE_END)
+            .await;
+        cx.update(|window, cx| {
+            let serial = ending.borrow().gesture.serial;
+            if window
+                .scroll_gesture
+                .is_some_and(|gesture| gesture.serial == serial && gesture.touching)
+            {
+                return;
+            }
+            let current = position_of(*offset.borrow());
+            let jump = ending.borrow_mut().end_gesture(current);
+            if let Some(position) = jump {
+                *offset.borrow_mut() = offset_of(position);
+            }
+            cx.notify(view);
+        })
+        .ok();
+    });
+    motion.borrow_mut().end_task = Some(task);
+}
+
 /// Represents an element that can be scrolled *to* in its parent element.
 /// Contrary to [ScrollHandle::scroll_to_active_item], an anchored element does not have to be an immediate child of the parent.
 #[derive(Clone)]
@@ -5277,12 +5678,27 @@ impl ScrollAnchor {
             this.handle.set_offset(viewport_bounds.origin - self_bounds);
         });
     }
+
+    /// Scrolls to this item on the next frame as `behavior` says, as `scrollIntoView` with
+    /// `behavior` does (Astryx patch R43); a snap container snaps there (Astryx patch R42).
+    pub fn scroll_to_with(&self, behavior: crate::ScrollBehavior, window: &mut Window) {
+        let this = self.clone();
+        window.on_next_frame(move |window, _| {
+            let viewport_bounds = this.handle.bounds();
+            let self_bounds = *this.last_origin.borrow();
+            this.handle
+                .scroll_to_offset(viewport_bounds.origin - self_bounds, behavior);
+            window.refresh();
+        });
+    }
 }
 
 #[derive(Default, Debug)]
 struct ScrollHandleState {
     offset: Rc<RefCell<Point<Pixels>>>,
     ongoing_scroll: Rc<RefCell<OngoingScroll>>,
+    /// Smooth scrolling and snapping (Astryx patches R42 and R43).
+    motion: Rc<RefCell<ScrollMotion>>,
     bounds: Bounds<Pixels>,
     max_offset: Point<Pixels>,
     child_bounds: Vec<Bounds<Pixels>>,
@@ -5295,6 +5711,7 @@ struct ScrollHandleState {
 struct ScrollActiveItem {
     index: usize,
     strategy: ScrollStrategy,
+    behavior: crate::ScrollBehavior,
 }
 
 #[derive(Default, Debug, Clone, Copy)]
@@ -5302,6 +5719,37 @@ enum ScrollStrategy {
     #[default]
     FirstVisible,
     Top,
+}
+
+/// A keyboard scroll's unit, as Chromium's `ScrollGranularity` for keys (Astryx patch R42).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ScrollGranularity {
+    /// An arrow key: 40 px.
+    Line,
+    /// Page Up, Page Down and Space: 87.5% of the snapport.
+    Page,
+    /// Home and End: the whole way.
+    Document,
+}
+
+/// Which way a keyboard scroll goes (Astryx patch R42).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ScrollDirection {
+    /// Toward the top.
+    Up,
+    /// Toward the bottom.
+    Down,
+    /// Toward the left.
+    Left,
+    /// Toward the right.
+    Right,
+}
+
+fn clamp_to(position: Point<f32>, max: Point<f32>) -> Point<f32> {
+    point(
+        position.x.clamp(0., max.x.max(0.)),
+        position.y.clamp(0., max.y.max(0.)),
+    )
 }
 
 /// A handle to the scrollable aspects of an element.
@@ -5382,20 +5830,33 @@ impl ScrollHandle {
 
     /// Update [ScrollHandleState]'s active item for scrolling to in prepaint
     pub fn scroll_to_item(&self, ix: usize) {
-        let mut state = self.0.borrow_mut();
-        state.active_item = Some(ScrollActiveItem {
-            index: ix,
-            strategy: ScrollStrategy::default(),
-        });
+        self.scroll_to_item_with(ix, crate::ScrollBehavior::Auto);
     }
 
     /// Update [ScrollHandleState]'s active item for scrolling to in prepaint
     /// This scrolls the minimal amount to ensure that the child is the first visible element
     pub fn scroll_to_top_of_item(&self, ix: usize) {
+        self.scroll_to_top_of_item_with(ix, crate::ScrollBehavior::Auto);
+    }
+
+    /// [`Self::scroll_to_item`] as `behavior` says, as `scrollIntoView({behavior})`
+    /// (Astryx patch R43); a snap container snaps there (Astryx patch R42).
+    pub fn scroll_to_item_with(&self, ix: usize, behavior: crate::ScrollBehavior) {
+        let mut state = self.0.borrow_mut();
+        state.active_item = Some(ScrollActiveItem {
+            index: ix,
+            strategy: ScrollStrategy::default(),
+            behavior,
+        });
+    }
+
+    /// [`Self::scroll_to_top_of_item`] as `behavior` says (Astryx patch R43).
+    pub fn scroll_to_top_of_item_with(&self, ix: usize, behavior: crate::ScrollBehavior) {
         let mut state = self.0.borrow_mut();
         state.active_item = Some(ScrollActiveItem {
             index: ix,
             strategy: ScrollStrategy::Top,
+            behavior,
         });
     }
 
@@ -5409,9 +5870,12 @@ impl ScrollHandle {
             return;
         };
 
+        let current = *state.offset.borrow();
+        let max = state.max_offset;
         let active_item = match state.child_bounds.get(active_item.index) {
             Some(bounds) => {
-                let mut scroll_offset = state.offset.borrow_mut();
+                let mut target = current;
+                let scroll_offset = &mut target;
 
                 match active_item.strategy {
                     ScrollStrategy::FirstVisible => {
@@ -5443,6 +5907,27 @@ impl ScrollHandle {
                         scroll_offset.x = state.bounds.right() - bounds.right();
                     }
                 }
+                // Astryx patches R42 and R43: as `scrollIntoView`, snapping as it does and
+                // smooth when asked.
+                let mut motion = state.motion.borrow_mut();
+                let smooth = motion.smooth_for(active_item.behavior);
+                let target_position = position_of(target);
+                let strategy = motion
+                    .snaps()
+                    .then(|| SnapStrategy::end_position(target_position, true, true));
+                // An instant scroll is clamped by the frame; a smooth one aims inside it.
+                let max = smooth.then(|| point(f32::from(max.x), f32::from(max.y)));
+                let jump = motion.programmatic(
+                    position_of(current),
+                    target_position,
+                    strategy,
+                    smooth,
+                    max,
+                );
+                drop(motion);
+                if let Some(position) = jump {
+                    *state.offset.borrow_mut() = offset_of(position);
+                }
                 None
             }
             None => Some(active_item),
@@ -5459,9 +5944,133 @@ impl ScrollHandle {
     /// Set the offset explicitly. The offset is the distance from the top left of the
     /// parent container to the top left of the first child.
     /// As you scroll further down the offset becomes more negative.
+    ///
+    /// In a snap container the offset snaps, as a script's `scrollTo` does (Astryx patch R42),
+    /// and a smooth scroll under way stops (Astryx patch R43).
     pub fn set_offset(&self, position: Point<Pixels>) {
         let state = self.0.borrow();
-        *state.offset.borrow_mut() = position;
+        let mut motion = state.motion.borrow_mut();
+        motion.cancel();
+        let snapped = if motion.snaps() {
+            let target = position_of(position);
+            motion.snap_position(&SnapStrategy::end_position(target, true, true))
+        } else {
+            None
+        };
+        *state.offset.borrow_mut() = snapped.map_or(position, offset_of);
+    }
+
+    /// Scrolls to `offset` (as [`Self::set_offset`] takes it) as `behavior` says: CSS
+    /// `scrollTo({left, top, behavior})` (Astryx patch R43). A smooth scroll eases as
+    /// Chromium's does and stops when the user scrolls; it starts on the next frame. In a snap
+    /// container it ends on the snap position nearest `offset` (Astryx patch R42).
+    pub fn scroll_to_offset(&self, offset: Point<Pixels>, behavior: crate::ScrollBehavior) {
+        let state = self.0.borrow();
+        let current = position_of(*state.offset.borrow());
+        let target = position_of(offset);
+        let max = self.known_max(&state);
+        let mut motion = state.motion.borrow_mut();
+        let smooth = motion.smooth_for(behavior);
+        let strategy = motion
+            .snaps()
+            .then(|| SnapStrategy::end_position(target, true, true));
+        let target = max.map_or(target, |max| clamp_to(target, max));
+        let jump = motion.programmatic(current, target, strategy, smooth, max);
+        drop(motion);
+        if let Some(position) = jump {
+            *state.offset.borrow_mut() = offset_of(position);
+        }
+    }
+
+    /// Scrolls by `delta` as `behavior` says: CSS `scrollBy({left, top, behavior})`, so a
+    /// positive delta scrolls toward the end, the offset growing more negative (Astryx patch
+    /// R43). In a snap container it ends on the snap position nearest the end of the move
+    /// that way (`CreateForDisplacement`, Astryx patch R42).
+    pub fn scroll_by(&self, delta: Point<Pixels>, behavior: crate::ScrollBehavior) {
+        let state = self.0.borrow();
+        let current = position_of(*state.offset.borrow());
+        let displacement = point(f32::from(delta.x), f32::from(delta.y));
+        let max = self.known_max(&state);
+        let mut motion = state.motion.borrow_mut();
+        let smooth = motion.smooth_for(behavior);
+        let strategy = motion
+            .snaps()
+            .then(|| SnapStrategy::displacement(current, displacement, true));
+        let target = current + displacement;
+        let target = max.map_or(target, |max| clamp_to(target, max));
+        let jump = motion.programmatic(current, target, strategy, smooth, max);
+        drop(motion);
+        if let Some(position) = jump {
+            *state.offset.borrow_mut() = offset_of(position);
+        }
+    }
+
+    /// Scrolls as a key does in a browser (Astryx patches R42 and R43): an arrow
+    /// ([`ScrollGranularity::Line`], 40 px), a page key ([`ScrollGranularity::Page`], 87.5%
+    /// of the snapport) or Home and End ([`ScrollGranularity::Document`]), animated unless
+    /// `behavior` is [`crate::ScrollBehavior::Instant`] or motion is reduced. In a snap
+    /// container it goes to the next snap position that way (`SnapForDirection`), the page's
+    /// (`SnapForPageScroll`) or the last one (`SnapForDocumentScroll`). Returns `false` when
+    /// it cannot scroll that way, so the key can go on to an ancestor.
+    pub fn scroll_by_keyboard(
+        &self,
+        granularity: ScrollGranularity,
+        direction: ScrollDirection,
+        behavior: crate::ScrollBehavior,
+    ) -> bool {
+        let state = self.0.borrow();
+        let current = position_of(*state.offset.borrow());
+        let max = point(f32::from(state.max_offset.x), f32::from(state.max_offset.y));
+        let unit = match direction {
+            ScrollDirection::Up => point(0., -1.),
+            ScrollDirection::Down => point(0., 1.),
+            ScrollDirection::Left => point(-1., 0.),
+            ScrollDirection::Right => point(1., 0.),
+        };
+        let step = match granularity {
+            ScrollGranularity::Line => super::smooth_scroll::KeyStep::Line,
+            ScrollGranularity::Page => super::smooth_scroll::KeyStep::Page,
+            ScrollGranularity::Document => super::smooth_scroll::KeyStep::Document,
+        };
+        let outcome = state.motion.borrow_mut().keyboard(
+            current,
+            max,
+            step,
+            unit,
+            behavior != crate::ScrollBehavior::Instant,
+        );
+        match outcome {
+            None => false,
+            Some(jump) => {
+                if let Some(position) = jump {
+                    *state.offset.borrow_mut() = offset_of(position);
+                }
+                true
+            }
+        }
+    }
+
+    /// Whether a smooth scroll or a snap is moving this scroller (Astryx patches R42, R43).
+    pub fn is_scroll_animating(&self) -> bool {
+        self.0.borrow().motion.borrow().is_animating()
+    }
+
+    /// Where the scroller is headed: the running animation's offset, or the offset itself.
+    pub fn target_offset(&self) -> Point<Pixels> {
+        let state = self.0.borrow();
+        let target = state.motion.borrow().animation_target();
+        target.map_or(*state.offset.borrow(), offset_of)
+    }
+
+    /// Stops a smooth scroll or a snap where it is (Astryx patch R43).
+    pub fn stop_scroll_animation(&self) {
+        self.0.borrow().motion.borrow_mut().cancel();
+    }
+
+    /// The largest scroll position, once the element has been laid out.
+    fn known_max(&self, state: &ScrollHandleState) -> Option<Point<f32>> {
+        (state.bounds.size != Size::default())
+            .then(|| point(f32::from(state.max_offset.x), f32::from(state.max_offset.y)))
     }
 
     /// Get the logical scroll top, based on a child index and a pixel offset.
@@ -5982,7 +6591,7 @@ mod tests {
             state.overflow.x = Overflow::Scroll;
             state.active_item = Some(ScrollActiveItem {
                 index: 0,
-                strategy: ScrollStrategy::default(),
+                ..Default::default()
             });
         }
 
@@ -6001,7 +6610,7 @@ mod tests {
             state.overflow.y = Overflow::Scroll;
             state.active_item = Some(ScrollActiveItem {
                 index: 0,
-                strategy: ScrollStrategy::default(),
+                ..Default::default()
             });
         }
 

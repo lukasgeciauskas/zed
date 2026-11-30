@@ -248,6 +248,27 @@ pub struct Style {
     /// content fits it still clips, as CSS `overflow: clip` does, without being their
     /// scrollport, so they stick to the scroller outside it.
     pub sticky_containment: StickyContainment,
+    /// The axes this scroll container snaps on, CSS `scroll-snap-type`'s axis (Astryx patch
+    /// R42). `None` (the default) does not snap.
+    pub scroll_snap_axis: ScrollSnapAxis,
+    /// How strictly this scroll container snaps, `scroll-snap-type`'s `mandatory` or
+    /// `proximity` (the default) (Astryx patch R42).
+    pub scroll_snap_strictness: ScrollSnapStrictness,
+    /// Where this element rests in its scroll container's snapport, CSS `scroll-snap-align`
+    /// (Astryx patch R42). The nearest scrolling ancestor is the container.
+    pub scroll_snap_align: ScrollSnapAlign,
+    /// Whether a scroll may pass this snap area, CSS `scroll-snap-stop` (Astryx patch R42).
+    pub scroll_snap_stop: ScrollSnapStop,
+    /// Insets of this scroll container's snapport, CSS `scroll-padding` (Astryx patch R42).
+    /// A percentage is of the scrollport's size on its axis.
+    #[refineable]
+    pub scroll_padding: Edges<DefiniteLength>,
+    /// Outsets of this snap area, CSS `scroll-margin` (Astryx patch R42).
+    #[refineable]
+    pub scroll_margin: Edges<AbsoluteLength>,
+    /// How this scroll container's programmatic scrolls move when they ask for
+    /// [`ScrollBehavior::Auto`], CSS `scroll-behavior` (Astryx patch R43).
+    pub scroll_behavior: ScrollBehavior,
     /// Whether scrolling should be restricted to the input gesture's axis.
     ///
     /// Pixel-based scroll gestures are locked to their initially dominant axis. The lock may be
@@ -1095,6 +1116,13 @@ impl Default for Style {
             overscroll_contain: Point { x: false, y: false },
             sticky: Edges::default(),
             sticky_containment: StickyContainment::Always,
+            scroll_snap_axis: ScrollSnapAxis::None,
+            scroll_snap_strictness: ScrollSnapStrictness::Proximity,
+            scroll_snap_align: ScrollSnapAlign::default(),
+            scroll_snap_stop: ScrollSnapStop::Normal,
+            scroll_padding: Edges::<DefiniteLength>::zero(),
+            scroll_margin: Edges::<AbsoluteLength>::zero(),
+            scroll_behavior: ScrollBehavior::Auto,
             restrict_scroll_to_axis: false,
             scrollbar_width: AbsoluteLength::default(),
             position: Position::Relative,
@@ -1620,6 +1648,79 @@ pub enum StickyContainment {
     /// descendants stick to the scroller outside it, and it still clips their paint
     /// (ScrollableArea's FR6: `overflow: clip` on both axes).
     WhenScrollable,
+}
+
+/// The axes a scroll container snaps on, CSS `scroll-snap-type`'s axis (Astryx patch R42).
+#[derive(Copy, Clone, PartialEq, Eq, Debug, Default, Hash, Serialize, Deserialize, JsonSchema)]
+pub enum ScrollSnapAxis {
+    /// No snapping, `scroll-snap-type: none`.
+    #[default]
+    None,
+    /// The horizontal axis.
+    X,
+    /// The vertical axis.
+    Y,
+    /// Both axes.
+    Both,
+}
+
+/// How strictly a scroll container snaps, CSS `scroll-snap-type`'s strictness (Astryx patch
+/// R42).
+#[derive(Copy, Clone, PartialEq, Eq, Debug, Default, Hash, Serialize, Deserialize, JsonSchema)]
+pub enum ScrollSnapStrictness {
+    /// A scroll that ends near a snap position, within a third of the snapport, rests there.
+    #[default]
+    Proximity,
+    /// A scroll always rests on a snap position.
+    Mandatory,
+}
+
+/// Where a snap area aligns with its container's snapport on one axis (Astryx patch R42).
+#[derive(Copy, Clone, PartialEq, Eq, Debug, Default, Hash, Serialize, Deserialize, JsonSchema)]
+pub enum SnapAlign {
+    /// No snap position on this axis.
+    #[default]
+    None,
+    /// The area's start edge on the snapport's (in a right-to-left container, its right).
+    Start,
+    /// The area's center on the snapport's.
+    Center,
+    /// The area's end edge on the snapport's.
+    End,
+}
+
+/// CSS `scroll-snap-align` (Astryx patch R42): `block` is the vertical axis and `inline`
+/// the horizontal, as in a horizontal writing mode.
+#[derive(Copy, Clone, PartialEq, Eq, Debug, Default, Hash, Serialize, Deserialize, JsonSchema)]
+pub struct ScrollSnapAlign {
+    /// On the vertical axis.
+    pub block: SnapAlign,
+    /// On the horizontal axis.
+    pub inline: SnapAlign,
+}
+
+/// CSS `scroll-snap-stop` (Astryx patch R42).
+#[derive(Copy, Clone, PartialEq, Eq, Debug, Default, Hash, Serialize, Deserialize, JsonSchema)]
+pub enum ScrollSnapStop {
+    /// A fling or a long scroll may pass this area.
+    #[default]
+    Normal,
+    /// A directional scroll stops here at the latest.
+    Always,
+}
+
+/// How a programmatic scroll moves, CSS `scroll-behavior` and `ScrollToOptions.behavior`
+/// (Astryx patch R43).
+#[derive(Copy, Clone, PartialEq, Eq, Debug, Default, Hash, Serialize, Deserialize, JsonSchema)]
+pub enum ScrollBehavior {
+    /// As the scroll container's style says: `Smooth` with `scroll_smooth()`, else instant.
+    /// On a style, the default.
+    #[default]
+    Auto,
+    /// At once.
+    Instant,
+    /// Animated as Chromium animates a smooth scroll, unless motion is reduced.
+    Smooth,
 }
 
 /// A scrollbar's thumb and track colors, as CSS `scrollbar-color` (Astryx patch R17).
