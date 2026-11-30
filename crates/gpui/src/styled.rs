@@ -261,6 +261,148 @@ pub trait Styled: Sized {
         self
     }
 
+    /// This scroll container snaps on the horizontal axis, CSS `scroll-snap-type: x`
+    /// (Astryx patch R42). Strictness stays as set, `proximity` by default.
+    fn snap_x(mut self) -> Self {
+        self.style().scroll_snap_axis = Some(crate::ScrollSnapAxis::X);
+        self
+    }
+
+    /// This scroll container snaps on the vertical axis, CSS `scroll-snap-type: y`.
+    fn snap_y(mut self) -> Self {
+        self.style().scroll_snap_axis = Some(crate::ScrollSnapAxis::Y);
+        self
+    }
+
+    /// This scroll container snaps on both axes, CSS `scroll-snap-type: both`.
+    fn snap_both(mut self) -> Self {
+        self.style().scroll_snap_axis = Some(crate::ScrollSnapAxis::Both);
+        self
+    }
+
+    /// This scroll container does not snap, CSS `scroll-snap-type: none`.
+    fn snap_none(mut self) -> Self {
+        self.style().scroll_snap_axis = Some(crate::ScrollSnapAxis::None);
+        self
+    }
+
+    /// A scroll always rests on a snap position, `scroll-snap-type`'s `mandatory`.
+    fn snap_mandatory(mut self) -> Self {
+        self.style().scroll_snap_strictness = Some(crate::ScrollSnapStrictness::Mandatory);
+        self
+    }
+
+    /// A scroll rests on a snap position only near one, `scroll-snap-type`'s `proximity`.
+    fn snap_proximity(mut self) -> Self {
+        self.style().scroll_snap_strictness = Some(crate::ScrollSnapStrictness::Proximity);
+        self
+    }
+
+    /// This element's start edges rest on its scroll container's snapport's, CSS
+    /// `scroll-snap-align: start` (Astryx patch R42).
+    fn snap_start(self) -> Self {
+        self.snap_align(crate::SnapAlign::Start, crate::SnapAlign::Start)
+    }
+
+    /// This element's center rests on its scroll container's snapport's, CSS
+    /// `scroll-snap-align: center`.
+    fn snap_center(self) -> Self {
+        self.snap_align(crate::SnapAlign::Center, crate::SnapAlign::Center)
+    }
+
+    /// This element's end edges rest on its scroll container's snapport's, CSS
+    /// `scroll-snap-align: end`.
+    fn snap_end(self) -> Self {
+        self.snap_align(crate::SnapAlign::End, crate::SnapAlign::End)
+    }
+
+    /// CSS `scroll-snap-align: <block> <inline>`: vertical, then horizontal.
+    fn snap_align(mut self, block: crate::SnapAlign, inline: crate::SnapAlign) -> Self {
+        self.style().scroll_snap_align = Some(crate::ScrollSnapAlign { block, inline });
+        self
+    }
+
+    /// A directional scroll stops at this snap area at the latest, CSS
+    /// `scroll-snap-stop: always`.
+    fn snap_always(mut self) -> Self {
+        self.style().scroll_snap_stop = Some(crate::ScrollSnapStop::Always);
+        self
+    }
+
+    /// A scroll may pass this snap area, CSS `scroll-snap-stop: normal`.
+    fn snap_normal(mut self) -> Self {
+        self.style().scroll_snap_stop = Some(crate::ScrollSnapStop::Normal);
+        self
+    }
+
+    /// Insets this scroll container's snapport on every side, CSS `scroll-padding`.
+    fn scroll_padding(mut self, length: impl Into<DefiniteLength>) -> Self {
+        let length = length.into();
+        let padding = &mut self.style().scroll_padding;
+        padding.top = Some(length);
+        padding.right = Some(length);
+        padding.bottom = Some(length);
+        padding.left = Some(length);
+        self
+    }
+
+    /// Insets this scroll container's snapport on its left and right, CSS
+    /// `scroll-padding-inline`.
+    fn scroll_padding_x(mut self, length: impl Into<DefiniteLength>) -> Self {
+        let length = length.into();
+        let padding = &mut self.style().scroll_padding;
+        padding.right = Some(length);
+        padding.left = Some(length);
+        self
+    }
+
+    /// Insets this scroll container's snapport at its top and bottom, CSS
+    /// `scroll-padding-block`.
+    fn scroll_padding_y(mut self, length: impl Into<DefiniteLength>) -> Self {
+        let length = length.into();
+        let padding = &mut self.style().scroll_padding;
+        padding.top = Some(length);
+        padding.bottom = Some(length);
+        self
+    }
+
+    /// Insets this scroll container's snapport at its top, CSS `scroll-padding-top`.
+    fn scroll_padding_top(mut self, length: impl Into<DefiniteLength>) -> Self {
+        self.style().scroll_padding.top = Some(length.into());
+        self
+    }
+
+    /// Insets this scroll container's snapport at its bottom, CSS `scroll-padding-bottom`.
+    fn scroll_padding_bottom(mut self, length: impl Into<DefiniteLength>) -> Self {
+        self.style().scroll_padding.bottom = Some(length.into());
+        self
+    }
+
+    /// Outsets this snap area on every side, CSS `scroll-margin`.
+    fn scroll_margin(mut self, length: impl Into<AbsoluteLength>) -> Self {
+        let length = length.into();
+        let margin = &mut self.style().scroll_margin;
+        margin.top = Some(length);
+        margin.right = Some(length);
+        margin.bottom = Some(length);
+        margin.left = Some(length);
+        self
+    }
+
+    /// This scroll container's programmatic scrolls animate when they ask for
+    /// [`crate::ScrollBehavior::Auto`], CSS `scroll-behavior: smooth` (Astryx patch R43).
+    fn scroll_smooth(mut self) -> Self {
+        self.style().scroll_behavior = Some(crate::ScrollBehavior::Smooth);
+        self
+    }
+
+    /// This scroll container's programmatic scrolls asking for
+    /// [`crate::ScrollBehavior::Auto`] move at once, CSS `scroll-behavior: auto`.
+    fn scroll_auto(mut self) -> Self {
+        self.style().scroll_behavior = Some(crate::ScrollBehavior::Auto);
+        self
+    }
+
     /// Sets the whitespace of the element to `normal`.
     /// [Docs](https://tailwindcss.com/docs/whitespace#normal)
     fn whitespace_normal(mut self) -> Self {

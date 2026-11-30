@@ -813,6 +813,9 @@ pub(crate) struct ScrollGesture {
     pub(crate) target: Option<usize>,
     pub(crate) touching: bool,
     pub(crate) last: Instant,
+    /// Which gesture this is: each new one counts up (Astryx patch R42, which snaps when one
+    /// ends).
+    pub(crate) serial: u64,
 }
 
 impl HitboxId {
@@ -1651,6 +1654,14 @@ pub struct Window {
     pub(crate) keyboard_hides_hover: Rc<Cell<bool>>,
     /// The scroll gesture under way and the scroller it latched to (Astryx patch R37).
     pub(crate) scroll_gesture: Option<ScrollGesture>,
+    /// The last scroll gesture's serial (Astryx patch R42).
+    scroll_gesture_serial: u64,
+    /// The scroll containers prepainting now, innermost last, each collecting its snap
+    /// areas (Astryx patch R42).
+    pub(crate) snap_frames: Vec<crate::elements::SnapFrame>,
+    /// Counts the focused elements prepainted this frame, so a snap area knows it holds focus
+    /// (Astryx patch R42).
+    pub(crate) snap_focus_count: u64,
     touch_gestures: TouchGestureRecognizer,
     touch_prediction_enabled: bool,
     long_press_timer: Option<Task<()>>,
@@ -2874,6 +2885,9 @@ impl Window {
             last_input_modality: InputModality::Mouse,
             keyboard_hides_hover: cx.keyboard_hides_hover.clone(),
             scroll_gesture: None,
+            scroll_gesture_serial: 0,
+            snap_frames: Vec::new(),
+            snap_focus_count: 0,
             touch_gestures: TouchGestureRecognizer::new(
                 cx.platform
                     .gestures()
@@ -4423,10 +4437,18 @@ impl Window {
             crate::TouchPhase::Ended | crate::TouchPhase::Cancelled => false,
             crate::TouchPhase::Moved => ongoing.is_some_and(|gesture| gesture.touching),
         };
+        let serial = match ongoing {
+            Some(gesture) => gesture.serial,
+            None => {
+                self.scroll_gesture_serial += 1;
+                self.scroll_gesture_serial
+            }
+        };
         self.scroll_gesture = Some(ScrollGesture {
             target: ongoing.and_then(|gesture| gesture.target),
             touching,
             last: now,
+            serial,
         });
     }
 

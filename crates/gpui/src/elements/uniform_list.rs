@@ -14,6 +14,7 @@ use smallvec::SmallVec;
 use std::{cell::RefCell, cmp, ops::Range, rc::Rc};
 
 use super::ListHorizontalSizingBehavior;
+use super::smooth_scroll::{offset_of, position_of};
 
 /// uniform_list provides lazy rendering for a set of items that are of uniform height.
 /// When rendered into a container with overflow-y: hidden and a fixed (or max) height,
@@ -108,6 +109,8 @@ pub struct DeferredScrollToItem {
     /// The offset in number of items
     pub offset: usize,
     pub scroll_strict: bool,
+    /// Instant or smooth (Astryx patch R43).
+    pub behavior: crate::ScrollBehavior,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -148,11 +151,40 @@ impl UniformListScrollHandle {
     /// If the item is out of view, it scrolls the minimum amount to bring it into view according
     /// to the strategy.
     pub fn scroll_to_item(&self, ix: usize, strategy: ScrollStrategy) {
+        self.scroll_to_item_with(ix, strategy, crate::ScrollBehavior::Auto);
+    }
+
+    /// [`Self::scroll_to_item`] as `behavior` says, as `scrollIntoView({behavior})` (Astryx
+    /// patch R43): a smooth scroll eases as Chromium's does and stops when the user scrolls;
+    /// a snap container snaps there (Astryx patch R42).
+    pub fn scroll_to_item_with(
+        &self,
+        ix: usize,
+        strategy: ScrollStrategy,
+        behavior: crate::ScrollBehavior,
+    ) {
         self.0.borrow_mut().deferred_scroll_to_item = Some(DeferredScrollToItem {
             item_index: ix,
             strategy,
             offset: 0,
             scroll_strict: false,
+            behavior,
+        });
+    }
+
+    /// [`Self::scroll_to_item_strict`] as `behavior` says (Astryx patch R43).
+    pub fn scroll_to_item_strict_with(
+        &self,
+        ix: usize,
+        strategy: ScrollStrategy,
+        behavior: crate::ScrollBehavior,
+    ) {
+        self.0.borrow_mut().deferred_scroll_to_item = Some(DeferredScrollToItem {
+            item_index: ix,
+            strategy,
+            offset: 0,
+            scroll_strict: true,
+            behavior,
         });
     }
 
@@ -166,6 +198,7 @@ impl UniformListScrollHandle {
             strategy,
             offset: 0,
             scroll_strict: true,
+            behavior: crate::ScrollBehavior::Auto,
         });
     }
 
@@ -185,6 +218,7 @@ impl UniformListScrollHandle {
             strategy,
             offset,
             scroll_strict: false,
+            behavior: crate::ScrollBehavior::Auto,
         });
     }
 
@@ -209,6 +243,7 @@ impl UniformListScrollHandle {
             strategy,
             offset,
             scroll_strict: true,
+            behavior: crate::ScrollBehavior::Auto,
         });
     }
 
@@ -369,6 +404,7 @@ impl Element for UniformList {
         };
 
         let shared_scroll_offset = self.interactivity.scroll_offset.clone().unwrap();
+        let motion = self.interactivity.scroll_motion.clone();
         let item_height = longest_item_size.height;
         let shared_scroll_to_item = self.scroll_handle.as_mut().and_then(|handle| {
             let mut handle = handle.0.borrow_mut();
@@ -418,12 +454,14 @@ impl Element for UniformList {
                         mut strategy,
                         offset,
                         scroll_strict,
+                        behavior,
                     }) = shared_scroll_to_item
                     {
                         if y_flipped {
                             item_index = self.item_count.saturating_sub(item_index + 1);
                         }
                         let list_height = padded_bounds.size.height;
+                        let current_offset = *shared_scroll_offset.borrow();
                         let mut updated_scroll_offset = shared_scroll_offset.borrow_mut();
                         let item_top = item_height * item_index;
                         let item_bottom = item_top + item_height;
@@ -465,6 +503,31 @@ impl Element for UniformList {
                                 }
                                 ScrollStrategy::Nearest => {
                                     // Nearest, but the item is visible -> no scroll is required
+                                }
+                            }
+                            // Astryx patches R42 and R43: as `scrollIntoView`, snapping as it
+                            // does, and smooth when asked: the list stays put this frame and
+                            // eases there from the next.
+                            if let Some(motion) = motion.as_ref() {
+                                let target = position_of(*updated_scroll_offset);
+                                *updated_scroll_offset = current_offset;
+                                let mut motion = motion.borrow_mut();
+                                let smooth = motion.smooth_for(behavior);
+                                let strategy = motion.snaps().then(|| {
+                                    super::scroll_snap::SnapStrategy::end_position(
+                                        target, true, true,
+                                    )
+                                });
+                                let max = point(f32::MAX, f32::from(max_scroll_offset));
+                                match motion.programmatic(
+                                    position_of(current_offset),
+                                    target,
+                                    strategy,
+                                    smooth,
+                                    Some(max),
+                                ) {
+                                    Some(position) => *updated_scroll_offset = offset_of(position),
+                                    None => window.request_animation_frame(),
                                 }
                             }
                         }
