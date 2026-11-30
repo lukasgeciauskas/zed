@@ -3198,10 +3198,16 @@ impl Window {
         let mut style = TextStyle::default();
         for refinement in &self.text_style_stack {
             style.refine(refinement);
+    ///
+    /// A letter spacing resolves to pixels where it is declared, against the font size there,
+    /// as CSS computes `letter-spacing` (Astryx patch R38).
         }
         style
     }
 
+            if refinement.letter_spacing.is_some() {
+                style.letter_spacing = style.letter_spacing_in_pixels(self.rem_size()).into();
+            }
     /// The forced palette this window paints with while forced colors are on (CSS
     /// `forced-colors: active`), else `None` (Astryx patch R25): the window's own
     /// ([`Self::set_forced_colors`]), else the app's ([`App::set_forced_colors`]).
@@ -12345,7 +12351,6 @@ mod tests {
                     canvas(
                         |_, _, _| {},
                         move |_, _, window, _| {
-                            let seen = seen.clone();
                             window.on_touch_event(move |event, _, _| {
                                 seen.borrow_mut().push((event.id.0, event.phase));
                                 // Claim the second finger only.

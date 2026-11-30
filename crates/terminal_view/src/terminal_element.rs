@@ -938,6 +938,7 @@ impl TerminalElement {
             },
             underline,
             strikethrough,
+            letter_spacing: Pixels::ZERO,
         };
 
         if let Some((style, range)) = hyperlink
