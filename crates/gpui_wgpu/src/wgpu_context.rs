@@ -90,6 +90,12 @@ pub enum WgpuBackend {
     Native(wgpu::Backend),
 }
 
+/// Astryx patch R50: whether this build can draw with GL: always off the web, and in a
+/// browser build only with the `webgl` feature (wgpu's WebGL2 backend, with wgpu-core and
+/// naga's WGSL-to-GLSL translation behind it). A constant, so a WebGPU-only build drops the
+/// WebGL2 shaders and paths.
+pub const WEBGL2_IN_THIS_BUILD: bool = cfg!(any(not(target_family = "wasm"), feature = "webgl"));
+
 #[cfg(target_family = "wasm")]
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum WebBackendPreference {
@@ -364,9 +370,19 @@ impl WgpuContext {
         canvas: &web_sys::HtmlCanvasElement,
         preference: WebBackendPreference,
     ) -> anyhow::Result<PreparedWebGraphics> {
+        // Astryx patch R50: without `webgl` there is no GL backend to ask for.
+        if preference == WebBackendPreference::WebGl && !WEBGL2_IN_THIS_BUILD {
+            anyhow::bail!(
+                "this build draws with WebGPU only: WebGL2 needs gpui_wgpu's `webgl` feature"
+            );
+        }
         let backends = match preference {
-            WebBackendPreference::Auto => wgpu::Backends::BROWSER_WEBGPU | wgpu::Backends::GL,
-            WebBackendPreference::WebGpu => wgpu::Backends::BROWSER_WEBGPU,
+            WebBackendPreference::Auto if WEBGL2_IN_THIS_BUILD => {
+                wgpu::Backends::BROWSER_WEBGPU | wgpu::Backends::GL
+            }
+            WebBackendPreference::Auto | WebBackendPreference::WebGpu => {
+                wgpu::Backends::BROWSER_WEBGPU
+            }
             WebBackendPreference::WebGl => wgpu::Backends::GL,
         };
         let descriptor = wgpu::InstanceDescriptor {
@@ -737,7 +753,8 @@ impl WgpuContext {
     }
 
     fn requires_texture_instance_data(adapter: &wgpu::Adapter) -> bool {
-        if adapter.get_info().backend != wgpu::Backend::Gl {
+        // Astryx patch R50: a browser build without `webgl` has no GL adapter to ask.
+        if !WEBGL2_IN_THIS_BUILD || adapter.get_info().backend != wgpu::Backend::Gl {
             return false;
         }
         !adapter

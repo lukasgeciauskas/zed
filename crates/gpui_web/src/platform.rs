@@ -227,6 +227,19 @@ impl WebPlatform {
     }
 }
 
+/// The event a page can cancel when no graphics backend could start (Astryx patch R50).
+pub const GRAPHICS_UNAVAILABLE_EVENT: &str = "gpui:graphics-unavailable";
+
+/// Dispatches [`GRAPHICS_UNAVAILABLE_EVENT`] on the browser window; true when a listener
+/// called `preventDefault`.
+fn graphics_unavailable_event_was_handled(browser_window: &web_sys::Window) -> bool {
+    let init = web_sys::EventInit::new();
+    init.set_cancelable(true);
+    web_sys::Event::new_with_event_init_dict(GRAPHICS_UNAVAILABLE_EVENT, &init)
+        .and_then(|event| browser_window.dispatch_event(&event))
+        .is_ok_and(|not_cancelled| !not_cancelled)
+}
+
 async fn initialize_graphics(
     browser_window: &web_sys::Window,
     preference: WebBackendPreference,
@@ -252,6 +265,12 @@ async fn initialize_graphics(
                 Err(webgpu_error) => {
                     let canvas: &web_sys::Element = webgpu_canvas.as_ref();
                     canvas.remove();
+                    // Astryx patch R50: a build without `webgl` has nothing to fall back to.
+                    if !gpui_wgpu::WEBGL2_IN_THIS_BUILD {
+                        return Err(anyhow::anyhow!(
+                            "No browser graphics backend could be initialized. This build                              draws with WebGPU only. WebGPU failure: {webgpu_error:#}"
+                        ));
+                    }
                     log::warn!(
                         "WebGPU initialization failed; falling back to WebGL2: {webgpu_error:#}"
                     );
@@ -345,7 +364,12 @@ impl Platform for WebPlatform {
                 Err(error) => {
                     window_lifecycle.set(WebWindowLifecycle::Unavailable);
                     log::error!("Failed to initialize browser graphics: {error:#}");
-                    show_graphics_unavailable_message(&browser_window, &error);
+                    // Astryx patch R50: a page with another build to offer (one with the
+                    // WebGL2 fallback, where this one draws with WebGPU only) hears of the
+                    // failure first, and cancels the event to take over from the message.
+                    if !graphics_unavailable_event_was_handled(&browser_window) {
+                        show_graphics_unavailable_message(&browser_window, &error);
+                    }
                 }
             }
         });
