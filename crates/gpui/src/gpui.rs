@@ -166,6 +166,7 @@ pub use styled::*;
 pub use subscription::*;
 pub use svg_renderer::*;
 pub use taffy::{AvailableSpace, LayoutId};
+pub use text_content::{TextPosition, TextRunId, TextSelection};
 pub use text_system::*;
 pub use tray::*;
 pub use util::{FutureExt, Timeout};

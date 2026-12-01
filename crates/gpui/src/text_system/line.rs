@@ -945,7 +945,7 @@ fn paint_line_background(
     })
 }
 
-fn aligned_origin_x(
+pub(crate) fn aligned_origin_x(
     origin: Point<Pixels>,
     align_width: Pixels,
     last_glyph_x: Pixels,
