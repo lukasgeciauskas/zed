@@ -38,7 +38,10 @@ impl VSyncProvider {
         Self { interval, f }
     }
 
-    pub(crate) fn wait_for_vsync(&self) -> FrameRequestSource {
+    /// Waits for the next vertical blank. `resumed` says the thread slept since
+    /// its last wait (Astryx patch R51): this wait then starts anywhere within a
+    /// frame, so a short one is no sign of a display that is asleep.
+    pub(crate) fn wait_for_vsync(&self, resumed: bool) -> FrameRequestSource {
         let vsync_start = Instant::now();
         let wait_succeeded = (self.f)();
         let elapsed = vsync_start.elapsed();
@@ -49,7 +52,7 @@ impl VSyncProvider {
         // Sleep() if it returns before that. This could happen during normal
         // operation for the first call after the vsync thread becomes non-idle,
         // but it shouldn't happen often.
-        if !wait_succeeded || elapsed < VSYNC_INTERVAL_THRESHOLD {
+        if !wait_succeeded || (elapsed < VSYNC_INTERVAL_THRESHOLD && !resumed) {
             log::trace!("VSyncProvider::wait_for_vsync() took less time than expected");
             std::thread::sleep(self.interval);
             FrameRequestSource::LocalSchedule
@@ -99,9 +102,31 @@ mod tests {
         };
 
         assert_eq!(
-            provider.wait_for_vsync(),
+            provider.wait_for_vsync(false),
             FrameRequestSource::NativeCallback
         );
+    }
+
+    #[test]
+    fn a_short_wait_after_a_sleep_is_a_vertical_blank() {
+        let provider = VSyncProvider {
+            // Long enough to show in the elapsed time if the fallback ran.
+            interval: Duration::from_millis(200),
+            f: Box::new(|| true),
+        };
+
+        let start = Instant::now();
+        assert_eq!(
+            provider.wait_for_vsync(true),
+            FrameRequestSource::NativeCallback
+        );
+        assert!(start.elapsed() < Duration::from_millis(100));
+        // Without the sleep before it, the same wait means the display is asleep.
+        assert_eq!(
+            provider.wait_for_vsync(false),
+            FrameRequestSource::LocalSchedule
+        );
+        assert!(start.elapsed() >= Duration::from_millis(200));
     }
 
     #[test]
@@ -114,6 +139,13 @@ mod tests {
             }),
         };
 
-        assert_eq!(provider.wait_for_vsync(), FrameRequestSource::LocalSchedule);
+        assert_eq!(
+            provider.wait_for_vsync(false),
+            FrameRequestSource::LocalSchedule
+        );
+        assert_eq!(
+            provider.wait_for_vsync(true),
+            FrameRequestSource::LocalSchedule
+        );
     }
 }

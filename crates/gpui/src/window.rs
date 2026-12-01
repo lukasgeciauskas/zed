@@ -2334,6 +2334,10 @@ impl Window {
                 if draw_in_progress() {
                     log::debug!("deferring re-entrant window draw request");
                     deferred_force_render |= request_frame_options.force_render;
+                    // Astryx patch R51: a platform that only requests the frames it
+                    // is asked for (Windows, since that patch) took this one for
+                    // served, so ask again. The waker touches no App state.
+                    invalidator.wake_platform();
                     #[cfg(feature = "profiler")]
                     profiler::journal::record_reentrant_frame_skipped(window_id, Instant::now());
                     return;
