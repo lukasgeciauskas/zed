@@ -610,6 +610,21 @@ enum TextPaintPass {
     Foreground,
 }
 
+/// A row of a laid-out text (Astryx patch R54).
+struct TextRow {
+    /// Byte indices into the whole displayed text.
+    start: usize,
+    end: usize,
+    /// Where its line starts in the whole text.
+    line_start: usize,
+    /// Where it starts and ends along its unwrapped line.
+    x0: Pixels,
+    x1: Pixels,
+    /// Its top left corner in the window, after alignment.
+    origin: Point<Pixels>,
+    layout: Arc<WrappedLineLayout>,
+}
+
 struct TextLayoutInner {
     len: usize,
     lines: SmallVec<[WrappedLine; 1]>,
@@ -990,10 +1005,10 @@ impl TextLayout {
             }
         }
         // Astryx patch R41: the whole text, before wrapping and truncation, as innerText
-        // reads it.
+        // reads it. R54: the part of it a text selection covers is painted behind it.
         let bounds = self.0.borrow().as_ref().and_then(|inner| inner.bounds);
         if let Some(bounds) = bounds {
-            window.record_text_content(text.clone(), bounds);
+            self.record_and_paint_selection(text.clone(), bounds, window);
         }
         self.paint_lines(TextPaintPass::All, window, cx)
             .with_context(|| format!("failed to paint {text}"))
@@ -1013,9 +1028,161 @@ impl TextLayout {
     pub fn paint_foreground(&self, window: &mut Window, cx: &mut App) -> anyhow::Result<()> {
         let bounds = self.0.borrow().as_ref().and_then(|inner| inner.bounds);
         if let Some(bounds) = bounds {
-            window.record_text_content(self.text(), bounds);
+            self.record_and_paint_selection(self.text().into(), bounds, window);
         }
         self.paint_lines(TextPaintPass::Foreground, window, cx)
+    }
+
+    /// Records this text for [`Window::text_content`] and text selection, and paints the
+    /// part of it the window's text selection covers (Astryx patch R54).
+    fn record_and_paint_selection(
+        &self,
+        text: SharedString,
+        bounds: Bounds<Pixels>,
+        window: &mut Window,
+    ) {
+        let align = window
+            .text_style()
+            .text_align
+            .resolve(window.layout_direction() == crate::TextDirection::Rtl);
+        if let Some((range, color)) = window.record_text_run(text, bounds, Some(self), align) {
+            for rect in self.rects_for_range(range, align) {
+                window.paint_quad(crate::fill(rect, color));
+            }
+        }
+    }
+
+    /// The rows this text is laid out in, each a line or the part of one between two soft
+    /// wraps, where painting puts them for `align` (Astryx patch R54).
+    fn rows(&self, align: crate::TextAlign) -> SmallVec<[TextRow; 1]> {
+        let mut rows = SmallVec::new();
+        let inner = self.0.borrow();
+        let Some(inner) = inner.as_ref() else {
+            return rows;
+        };
+        let Some(bounds) = inner.bounds else {
+            return rows;
+        };
+        let mut y = bounds.origin.y;
+        let mut line_start = 0;
+        for line in &inner.lines {
+            let unwrapped = &line.layout.unwrapped_layout;
+            let boundaries = &line.layout.wrap_boundaries;
+            let mut start = (0, crate::px(0.));
+            for row in 0..=boundaries.len() {
+                let boundary = boundaries.get(row);
+                let end = match boundary {
+                    Some(boundary) => {
+                        let glyph = &unwrapped.runs[boundary.run_ix].glyphs[boundary.glyph_ix];
+                        (glyph.index, glyph.position.x)
+                    }
+                    None => (unwrapped.len, unwrapped.width),
+                };
+                let x = crate::aligned_origin_x(
+                    bounds.origin,
+                    bounds.size.width,
+                    start.1,
+                    &align,
+                    unwrapped,
+                    boundary.as_ref(),
+                );
+                rows.push(TextRow {
+                    start: line_start + start.0,
+                    end: line_start + end.0,
+                    line_start,
+                    x0: start.1,
+                    x1: end.1,
+                    origin: crate::point(x, y),
+                    layout: line.layout.clone(),
+                });
+                y += inner.line_height;
+                start = end;
+            }
+            line_start += line.len() + 1;
+        }
+        rows
+    }
+
+    /// The byte index, into the text as it is displayed, of the character boundary closest
+    /// to `position`: in the row at its height (the first or the last when it is above or
+    /// below them), and at that row's start or end when it is beside it. Unlike
+    /// [`Self::index_for_position`] it follows the text's alignment. `None` before the
+    /// text is laid out and painted.
+    pub(crate) fn closest_index_for_point(
+        &self,
+        position: Point<Pixels>,
+        align: crate::TextAlign,
+    ) -> Option<usize> {
+        let line_height = self.0.borrow().as_ref()?.line_height;
+        let rows = self.rows(align);
+        let row = rows
+            .iter()
+            .find(|row| position.y < row.origin.y + line_height)
+            .or(rows.last())?;
+        let x = (position.x - row.origin.x + row.x0).max(row.x0).min(row.x1);
+        let index = row.layout.unwrapped_layout.closest_index_for_x(x) + row.line_start;
+        Some(index.max(row.start).min(row.end))
+    }
+
+    /// Whether `position` is on the text's characters: in one of its rows, between where
+    /// the row's first character starts and its last one ends.
+    pub(crate) fn has_characters_at(
+        &self,
+        position: Point<Pixels>,
+        align: crate::TextAlign,
+    ) -> bool {
+        let Some(line_height) = self.0.borrow().as_ref().map(|inner| inner.line_height) else {
+            return false;
+        };
+        self.rows(align).iter().any(|row| {
+            position.y >= row.origin.y
+                && position.y < row.origin.y + line_height
+                && position.x >= row.origin.x
+                && position.x < row.origin.x + (row.x1 - row.x0)
+        })
+    }
+
+    /// Where the characters of `range` (byte indices into the text as it is displayed) are
+    /// painted: one box for each row the range reaches.
+    pub(crate) fn rects_for_range(
+        &self,
+        range: Range<usize>,
+        align: crate::TextAlign,
+    ) -> SmallVec<[Bounds<Pixels>; 2]> {
+        let Some(line_height) = self.0.borrow().as_ref().map(|inner| inner.line_height) else {
+            return SmallVec::new();
+        };
+        self.rows(align)
+            .iter()
+            .filter_map(|row| {
+                let (start, end) = (range.start.max(row.start), range.end.min(row.end));
+                if start >= end {
+                    return None;
+                }
+                let x = |index: usize| {
+                    if index >= row.end {
+                        row.x1
+                    } else {
+                        row.layout
+                            .unwrapped_layout
+                            .x_for_index(index - row.line_start)
+                    }
+                };
+                let (from, to) = (x(start) - row.x0, x(end) - row.x0);
+                Some(Bounds::new(
+                    crate::point(row.origin.x + from.min(to), row.origin.y),
+                    crate::size((to - from).abs(), line_height),
+                ))
+            })
+            .collect()
+    }
+
+    /// The text as it is displayed (truncated, if it was), or `None` before it is laid out.
+    pub(crate) fn displayed_text(&self) -> Option<String> {
+        self.0
+            .borrow()
+            .as_ref()
+            .map(|inner| inner.lines.iter().map(|line| &line.text).join("\n"))
     }
 
     fn paint_lines(

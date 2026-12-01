@@ -834,6 +834,16 @@ pub trait InteractiveElement: Sized {
         self
     }
 
+    /// Whether a text selection can hold the text this element and everything inside it
+    /// paints (Astryx patch R54), as CSS's `user-select: none` (`false`) and
+    /// `user-select: text` (`true`). Without it an element is as its parent, except that a
+    /// control's text (the role of a button, a tab, a menu item, an option, a checkbox, a
+    /// switch, a slider or a text field) is left out, as a browser leaves out a button's.
+    fn user_select(mut self, selectable: bool) -> Self {
+        self.interactivity().user_select = Some(selectable);
+        self
+    }
+
     /// Keeps this element's look after each frame under `id` (Astryx patch
     /// R3): the element is drawn to an offscreen layer that the window keeps,
     /// so [`crate::layer_snapshot`] or [`Window::paint_layer_snapshot`] can
@@ -2600,6 +2610,9 @@ pub struct Interactivity {
     pub(crate) inert: bool,
     /// Astryx patch R41: this element and its subtree are hidden from assistive technology.
     pub(crate) aria_hidden: bool,
+    /// Astryx patch R54: whether text selections hold this element's text; `None` follows
+    /// its parent and its role.
+    pub(crate) user_select: Option<bool>,
     /// Where this element's offscreen layer is kept for snapshots (Astryx patch R3).
     pub(crate) retain_layer: Option<ElementId>,
     pub(crate) tab_group: bool,
@@ -3551,7 +3564,13 @@ impl Interactivity {
                                             // a cell sets around its text.
                                             let text_role =
                                                 window.enter_text_role(self.override_role);
+                                            let user_select = window.enter_user_select(
+                                                self.user_select,
+                                                self.override_role,
+                                                bounds,
+                                            );
                                             f(&style, window, cx);
+                                            window.leave_user_select(user_select);
                                             window.leave_text_role(text_role);
                                             #[cfg(any(test, feature = "test-support"))]
                                             if recording {
