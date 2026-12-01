@@ -251,6 +251,8 @@ impl WindowsWindowInner {
                 .callbacks
                 .request_frame
                 .set(Some(restore_from_minimized));
+            // Astryx patch R51: frames asked for while minimized went nowhere.
+            self.state.frame_demand.request();
         } else {
             should_resize_renderer = true;
         }
@@ -275,6 +277,8 @@ impl WindowsWindowInner {
             self.state
                 .invalidate_devices
                 .store(true, std::sync::atomic::Ordering::Release);
+            // The vsync thread recreates the devices; wake it (Astryx patch R51).
+            self.state.frame_demand.request();
         }
         if let Some(mut callback) = self.state.callbacks.resize.take() {
             callback(new_logical_size, scale_factor);
@@ -1304,6 +1308,11 @@ impl WindowsWindowInner {
             return None;
         }
         self.report_visibility();
+        // Astryx patch R51: a window that comes back draws what it has, since no
+        // frame is requested for it otherwise.
+        if self.visibility() == WindowVisibility::Visible {
+            self.state.frame_demand.request();
+        }
         Some(0)
     }
 
@@ -1453,11 +1462,12 @@ impl WindowsWindowInner {
             }
             // Validate the region so a nested message pump doesn't keep
             // re-dispatching WM_PAINT for the still-invalid region in a busy
-            // loop until the in-progress draw unwinds. The vsync thread
-            // re-invalidates every window on each vsync (see
-            // `begin_vsync_thread`), so the deferred frame still gets drawn,
-            // at most one vsync late.
+            // loop until the in-progress draw unwinds. The frame is asked for
+            // again (Astryx patch R51: the vsync thread only invalidates a
+            // window that wants one), so it still gets drawn, at most one
+            // vsync late.
             unsafe { ValidateRect(Some(handle), None).ok().log_err() };
+            self.state.frame_demand.request();
             return Some(0);
         };
         let mut request_frame = self.state.callbacks.request_frame.take()?;
@@ -1472,6 +1482,11 @@ impl WindowsWindowInner {
                 }
                 self.state.callbacks.input.set(Some(func));
             }
+        }
+        // Astryx patch R51: a touchpad gesture and its inertia arrive through the
+        // update above, once a frame, so frames keep coming while one runs.
+        if self.state.direct_manipulation.wants_frames() {
+            self.state.frame_demand.request();
         }
 
         let force_render = force_render || self.state.force_render_pending.take();

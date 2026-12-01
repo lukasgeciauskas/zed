@@ -1,5 +1,6 @@
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
+use std::time::{Duration, Instant};
 
 use anyhow::Result;
 use gpui::*;
@@ -18,6 +19,42 @@ use crate::*;
 /// visual output.
 const DEFAULT_VIEWPORT_SIZE: i32 = 1000;
 
+/// How long frames keep coming after a touchpad contact (Astryx patch R51): the
+/// viewport is updated by hand, once a frame, and a gesture that is starting only
+/// shows in an update.
+const FRAMES_AFTER_CONTACT: Duration = Duration::from_secs(1);
+/// How long frames keep coming after the viewport's status changed: the reset
+/// after a gesture is a second, short run of its own.
+const FRAMES_AFTER_STATUS_CHANGE: Duration = Duration::from_millis(250);
+
+/// What the viewport is doing, for the window to know whether to keep updating
+/// it (Astryx patch R51). The window draws on demand, so nothing calls
+/// [`DirectManipulationHandler::update`] unless this asks for frames.
+struct Activity {
+    status: Cell<DIRECTMANIPULATION_STATUS>,
+    frames_until: Cell<Instant>,
+    frame_demand: FrameDemand,
+}
+
+impl Activity {
+    /// Keeps frames coming for `duration` from now, and asks for the first.
+    fn keep_frames(&self, duration: Duration) {
+        let until = Instant::now() + duration;
+        if until > self.frames_until.get() {
+            self.frames_until.set(until);
+        }
+        self.frame_demand.request();
+    }
+
+    /// Whether a gesture or its inertia is running, or one may be starting.
+    fn wants_frames(&self) -> bool {
+        let status = self.status.get();
+        status == DIRECTMANIPULATION_RUNNING
+            || status == DIRECTMANIPULATION_INERTIA
+            || Instant::now() < self.frames_until.get()
+    }
+}
+
 pub(crate) struct DirectManipulationHandler {
     manager: IDirectManipulationManager,
     update_manager: IDirectManipulationUpdateManager,
@@ -26,10 +63,11 @@ pub(crate) struct DirectManipulationHandler {
     window: HWND,
     scale_factor: Rc<Cell<f32>>,
     pending_events: Rc<RefCell<Vec<PlatformInput>>>,
+    activity: Rc<Activity>,
 }
 
 impl DirectManipulationHandler {
-    pub fn new(window: HWND, scale_factor: f32) -> Result<Self> {
+    pub fn new(window: HWND, scale_factor: f32, frame_demand: FrameDemand) -> Result<Self> {
         unsafe {
             let manager: IDirectManipulationManager =
                 CoCreateInstance(&DirectManipulationManager, None, CLSCTX_INPROC_SERVER)?;
@@ -65,12 +103,18 @@ impl DirectManipulationHandler {
 
             let scale_factor = Rc::new(Cell::new(scale_factor));
             let pending_events = Rc::new(RefCell::new(Vec::new()));
+            let activity = Rc::new(Activity {
+                status: Cell::new(DIRECTMANIPULATION_READY),
+                frames_until: Cell::new(Instant::now()),
+                frame_demand,
+            });
 
             let event_handler: IDirectManipulationViewportEventHandler =
                 DirectManipulationEventHandler::new(
                     window,
                     Rc::clone(&scale_factor),
                     Rc::clone(&pending_events),
+                    Rc::clone(&activity),
                 )
                 .into();
 
@@ -86,6 +130,7 @@ impl DirectManipulationHandler {
                 window,
                 scale_factor,
                 pending_events,
+                activity,
             })
         }
     }
@@ -101,8 +146,16 @@ impl DirectManipulationHandler {
             if GetPointerType(pointer_id, &mut pointer_type).is_ok() && pointer_type == PT_TOUCHPAD
             {
                 self.viewport.SetContact(pointer_id).log_err();
+                self.activity.keep_frames(FRAMES_AFTER_CONTACT);
             }
         }
+    }
+
+    /// Whether the window should keep drawing frames, each of which calls
+    /// [`Self::update`]: a gesture or its inertia is running, or one may be
+    /// starting (Astryx patch R51).
+    pub fn wants_frames(&self) -> bool {
+        self.activity.wants_frames()
     }
 
     pub fn update(&self) {
@@ -143,6 +196,7 @@ struct DirectManipulationEventHandler {
     last_y_offset: Cell<f32>,
     scroll_phase: Cell<TouchPhase>,
     pending_events: Rc<RefCell<Vec<PlatformInput>>>,
+    activity: Rc<Activity>,
 }
 
 impl DirectManipulationEventHandler {
@@ -150,6 +204,7 @@ impl DirectManipulationEventHandler {
         window: HWND,
         scale_factor: Rc<Cell<f32>>,
         pending_events: Rc<RefCell<Vec<PlatformInput>>>,
+        activity: Rc<Activity>,
     ) -> Self {
         Self {
             window,
@@ -160,6 +215,7 @@ impl DirectManipulationEventHandler {
             last_y_offset: Cell::new(0.0),
             scroll_phase: Cell::new(TouchPhase::Started),
             pending_events,
+            activity,
         }
     }
 
@@ -214,6 +270,10 @@ impl IDirectManipulationViewportEventHandler_Impl for DirectManipulationEventHan
         if current == previous {
             return Ok(());
         }
+        // Astryx patch R51: the window keeps drawing while the viewport runs, and
+        // for a moment after any change.
+        self.activity.status.set(current);
+        self.activity.keep_frames(FRAMES_AFTER_STATUS_CHANGE);
 
         // A new gesture interrupted inertia, so end the old sequence.
         if current == DIRECTMANIPULATION_RUNNING && previous == DIRECTMANIPULATION_INERTIA {

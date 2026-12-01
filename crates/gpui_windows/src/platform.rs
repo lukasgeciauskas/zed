@@ -29,9 +29,17 @@ use windows::{
             Power::*,
             SystemInformation::*,
             SystemServices::{GUID_POWER_SAVING_STATUS, POWER_REQUEST_CONTEXT_VERSION},
-            Threading::{POWER_REQUEST_CONTEXT_SIMPLE_STRING, REASON_CONTEXT, REASON_CONTEXT_0},
+            Threading::{
+                GetCurrentProcessId, POWER_REQUEST_CONTEXT_SIMPLE_STRING, REASON_CONTEXT,
+                REASON_CONTEXT_0,
+            },
         },
-        UI::{Input::KeyboardAndMouse::*, Shell::*, WindowsAndMessaging::*},
+        UI::{
+            Accessibility::{HWINEVENTHOOK, SetWinEventHook, UnhookWinEvent},
+            Input::KeyboardAndMouse::*,
+            Shell::*,
+            WindowsAndMessaging::*,
+        },
     },
     core::*,
 };
@@ -42,6 +50,8 @@ use gpui::*;
 struct TrackedWindow {
     handle: SafeHwnd,
     frame_signal: Arc<PlatformFrameSignal>,
+    /// Whether the window wants a frame (Astryx patch R51).
+    frame_demand: FrameDemand,
     /// Whether the window was presentable at the last vsync. Only the vsync
     /// thread uses it.
     presentable: AtomicBool,
@@ -60,6 +70,11 @@ pub struct WindowsPlatform {
     initial_windowing: RefCell<Option<WindowingRequest>>,
     /// Set to stop the current `VSyncProvider` thread, which runs while windowed.
     vsync_stop: RefCell<Option<Arc<AtomicBool>>>,
+    /// Wakes the `VSyncProvider` thread, which sleeps while no window wants a frame
+    /// (Astryx patch R51).
+    frame_wake: Arc<VsyncWake>,
+    /// Reports a window that is cloaked or shown again, while windowed (Astryx patch R51).
+    cloak_hook: Cell<Option<HWINEVENTHOOK>>,
     // The below members will never change throughout the entire lifecycle of the app.
     /// Created with `headless()`: never windowed, and without a real text system.
     headless: bool,
@@ -278,6 +293,8 @@ impl WindowsPlatform {
             raw_window_handles,
             initial_windowing: RefCell::new(None),
             vsync_stop: RefCell::new(None),
+            frame_wake: VsyncWake::new()?,
+            cloak_hook: Cell::new(None),
             headless,
             icon,
             background_executor,
@@ -323,6 +340,7 @@ impl WindowsPlatform {
             directx_devices: self.inner.state.directx_devices.borrow().clone().unwrap(),
             invalidate_devices: self.invalidate_devices.clone(),
             draw_coordinator: self.inner.state.draw_coordinator.clone(),
+            frame_wake: self.frame_wake.clone(),
         }
     }
 
@@ -419,6 +437,7 @@ impl WindowsPlatform {
         let devices = DirectXDevices::new().context("Creating DirectX devices")?;
         *self.inner.state.directx_devices.borrow_mut() = Some(devices);
         self.begin_vsync_thread();
+        self.watch_cloaking();
         Ok(())
     }
 
@@ -428,8 +447,29 @@ impl WindowsPlatform {
             // Not joined: the thread can be sending this thread a message. It exits after its
             // next vsync, and drops its reference to the devices then.
             stop.store(true, Ordering::Release);
+            self.frame_wake.wake();
         }
+        self.unwatch_cloaking();
         self.inner.state.directx_devices.borrow_mut().take();
+    }
+
+    /// Astryx patch R51: cloaking a window, as switching virtual desktops does, sends it no
+    /// message. The vsync thread used to look at every window on every frame; it sleeps
+    /// now while none draws, so a WinEvent hook tells the window instead.
+    fn watch_cloaking(&self) {
+        if self.cloak_hook.get().is_some() {
+            return;
+        }
+        self.cloak_hook.set(watch_cloaking(CloakWatch {
+            windows: Arc::downgrade(&self.raw_window_handles),
+            validation_number: self.inner.validation_number,
+        }));
+    }
+
+    fn unwatch_cloaking(&self) {
+        if let Some(hook) = self.cloak_hook.take() {
+            unwatch_cloaking(hook);
+        }
     }
 
     fn begin_vsync_thread(&self) {
@@ -443,17 +483,43 @@ impl WindowsPlatform {
         let validation_number = self.inner.validation_number;
         let all_windows = Arc::downgrade(&self.raw_window_handles);
         let invalidate_devices = self.invalidate_devices.clone();
+        let frame_wake = self.frame_wake.clone();
 
         std::thread::Builder::new()
             .name("VSyncProvider".to_owned())
             .spawn(move || {
                 let vsync_provider = VSyncProvider::new();
+                let mut device_removed = DeviceRemovedEvent::new(&directx_device.device);
+                // Whether the thread slept since its last wait for a vertical blank.
+                let mut resumed = false;
                 loop {
-                    let signal_source = vsync_provider.wait_for_vsync();
-                    let signal_at = PlatformFrameSignal::capture(scheduler::Instant::now);
+                    let mut signal_source = vsync_provider.wait_for_vsync(resumed);
+                    resumed = false;
                     if stop.load(Ordering::Acquire) {
                         break;
                     }
+                    // Astryx patch R51: a vertical blank has passed and no window wants a
+                    // frame, so sleep until one does and serve it at once. Frames stay a
+                    // vertical blank apart, and an idle app runs no thread.
+                    let idle = {
+                        let Some(all_windows) = all_windows.upgrade() else {
+                            break;
+                        };
+                        !invalidate_devices.load(Ordering::Acquire)
+                            && !all_windows
+                                .read()
+                                .iter()
+                                .any(|window| window.frame_demand.is_wanted())
+                    };
+                    if idle {
+                        frame_wake.wait(device_removed.handle());
+                        if stop.load(Ordering::Acquire) {
+                            break;
+                        }
+                        resumed = true;
+                        signal_source = FrameRequestSource::LocalSchedule;
+                    }
+                    let signal_at = PlatformFrameSignal::capture(scheduler::Instant::now);
                     if check_device_lost(&directx_device.device)
                         || invalidate_devices.fetch_and(false, Ordering::Acquire)
                     {
@@ -465,6 +531,7 @@ impl WindowsPlatform {
                         ) {
                             panic!("Device lost: {err}");
                         }
+                        device_removed.watch(&directx_device.device);
                     }
                     let Some(all_windows) = all_windows.upgrade() else {
                         break;
@@ -481,6 +548,10 @@ impl WindowsPlatform {
                                 )
                             }
                             .log_err();
+                        }
+                        // Astryx patch R51: only a window that asked gets a frame.
+                        if !hwnd.frame_demand.take() {
+                            continue;
                         }
                         if let Some(signal_at) = signal_at {
                             if presentable {
@@ -771,8 +842,11 @@ impl Platform for WindowsPlatform {
         self.raw_window_handles.write().push(TrackedWindow {
             handle: handle.into(),
             frame_signal: window.state.frame_signal.clone(),
+            frame_demand: window.state.frame_demand.clone(),
             presentable: AtomicBool::new(false),
         });
+        // A frame the window asked for before it was listed: the vsync thread looks again.
+        self.frame_wake.wake();
 
         Ok(Box::new(window))
     }
@@ -1513,7 +1587,9 @@ impl Drop for WindowsPlatform {
     fn drop(&mut self) {
         if let Some(stop) = self.vsync_stop.borrow_mut().take() {
             stop.store(true, Ordering::Release);
+            self.frame_wake.wake();
         }
+        self.unwatch_cloaking();
         unsafe {
             if let Some(notification) = self.suspend_resume_notification.borrow_mut().take() {
                 // SAFETY: notification was returned by RegisterSuspendResumeNotification.
@@ -1546,6 +1622,88 @@ pub(crate) struct WindowCreationInfo {
     pub(crate) invalidate_devices: Arc<AtomicBool>,
     /// Shared with [`WindowsPlatformState::draw_coordinator`] and every other window.
     pub(crate) draw_coordinator: Rc<DrawCoordinator>,
+    /// Wakes the `VSyncProvider` thread when the window wants a frame (Astryx patch R51).
+    pub(crate) frame_wake: Arc<VsyncWake>,
+}
+
+/// The windows a cloak event can be about, and the number their messages carry.
+struct CloakWatch {
+    windows: std::sync::Weak<RwLock<SmallVec<[TrackedWindow; 4]>>>,
+    validation_number: usize,
+}
+
+thread_local! {
+    /// Set on the UI thread while it is windowed; the WinEvent callback runs there.
+    static CLOAK_WATCH: RefCell<Option<CloakWatch>> = const { RefCell::new(None) };
+}
+
+/// Has Windows tell this thread, from its message loop, when a window of this process is
+/// cloaked or shown again. `None` when the hook can't be set: a cloaked window's
+/// visibility is then reported with its next frame.
+fn watch_cloaking(watch: CloakWatch) -> Option<HWINEVENTHOOK> {
+    CLOAK_WATCH.with(|current| *current.borrow_mut() = Some(watch));
+    let hook = unsafe {
+        SetWinEventHook(
+            EVENT_OBJECT_CLOAKED,
+            EVENT_OBJECT_UNCLOAKED,
+            None,
+            Some(cloak_changed),
+            GetCurrentProcessId(),
+            0,
+            WINEVENT_OUTOFCONTEXT,
+        )
+    };
+    if hook.is_invalid() {
+        log::warn!("no hook for cloaked windows");
+        CLOAK_WATCH.with(|current| current.borrow_mut().take());
+        return None;
+    }
+    Some(hook)
+}
+
+fn unwatch_cloaking(hook: HWINEVENTHOOK) {
+    unsafe {
+        let _ = UnhookWinEvent(hook);
+    }
+    CLOAK_WATCH.with(|current| current.borrow_mut().take());
+}
+
+/// A window of this process was cloaked or shown again (Astryx patch R51): one of ours
+/// reports its visibility, as it does when the vsync thread sees the change.
+unsafe extern "system" fn cloak_changed(
+    _hook: HWINEVENTHOOK,
+    _event: u32,
+    hwnd: HWND,
+    object: i32,
+    child: i32,
+    _thread: u32,
+    _time: u32,
+) {
+    if object != OBJID_WINDOW.0 || child != CHILDID_SELF as i32 {
+        return;
+    }
+    CLOAK_WATCH.with(|watch| {
+        let Ok(watch) = watch.try_borrow() else {
+            return;
+        };
+        let Some(watch) = watch.as_ref() else {
+            return;
+        };
+        let Some(windows) = watch.windows.upgrade() else {
+            return;
+        };
+        if windows.read().iter().any(|window| window.as_raw() == hwnd) {
+            unsafe {
+                PostMessageW(
+                    Some(hwnd),
+                    WM_GPUI_PRESENTABILITY_CHANGED,
+                    WPARAM(watch.validation_number),
+                    LPARAM(0),
+                )
+            }
+            .log_err();
+        }
+    });
 }
 
 struct PlatformWindowCreateContext {
@@ -2171,5 +2329,128 @@ mod tests {
                 vec![6],
             )),
         );
+    }
+}
+
+#[cfg(test)]
+mod cloak_tests {
+    use super::*;
+
+    /// Windows tells a cloaked window nothing, and the vsync thread sleeps while no
+    /// window draws (Astryx patch R51): the hook is what reports it.
+    // `gpui::test` is in scope through the glob, so name the standard attribute.
+    #[core::prelude::v1::test]
+    fn a_cloaked_window_is_reported_through_the_hook() {
+        use std::time::{Duration, Instant};
+        use windows::Win32::Graphics::Dwm::{DWMWA_CLOAK, DwmSetWindowAttribute};
+
+        const VALIDATION_NUMBER: usize = 0x51;
+        thread_local! {
+            static REPORTS: Cell<usize> = const { Cell::new(0) };
+        }
+        unsafe extern "system" fn procedure(
+            hwnd: HWND,
+            message: u32,
+            wparam: WPARAM,
+            lparam: LPARAM,
+        ) -> LRESULT {
+            if message == WM_GPUI_PRESENTABILITY_CHANGED && wparam.0 == VALIDATION_NUMBER {
+                REPORTS.with(|reports| reports.set(reports.get() + 1));
+                return LRESULT(0);
+            }
+            unsafe { DefWindowProcW(hwnd, message, wparam, lparam) }
+        }
+        // Dispatches this thread's messages, which is also when the hook runs, until
+        // `reports` of them arrived.
+        fn pump_until(reports: usize) -> bool {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while REPORTS.with(|count| count.get()) < reports {
+                if Instant::now() > deadline {
+                    return false;
+                }
+                let mut message = MSG::default();
+                unsafe {
+                    while PeekMessageW(&mut message, None, 0, 0, PM_REMOVE).as_bool() {
+                        DispatchMessageW(&message);
+                    }
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            true
+        }
+        fn set_cloaked(hwnd: HWND, cloaked: bool) -> windows::core::Result<()> {
+            let value = BOOL::from(cloaked);
+            unsafe {
+                DwmSetWindowAttribute(
+                    hwnd,
+                    DWMWA_CLOAK,
+                    (&raw const value).cast(),
+                    std::mem::size_of::<BOOL>() as u32,
+                )
+            }
+        }
+
+        let class_name = w!("gpui_windows::cloak_test");
+        let class = WNDCLASSW {
+            lpfnWndProc: Some(procedure),
+            lpszClassName: class_name,
+            ..Default::default()
+        };
+        unsafe { RegisterClassW(&class) };
+        // Off every display, out of the taskbar and never activated: nothing shows.
+        let hwnd = unsafe {
+            CreateWindowExW(
+                WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+                class_name,
+                None,
+                WS_POPUP,
+                -32000,
+                -32000,
+                64,
+                64,
+                None,
+                None,
+                None,
+                None,
+            )
+        }
+        .unwrap();
+        unsafe {
+            let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+        }
+
+        let windows = Arc::new(RwLock::new(SmallVec::<[TrackedWindow; 4]>::new()));
+        windows.write().push(TrackedWindow {
+            handle: hwnd.into(),
+            frame_signal: Arc::new(PlatformFrameSignal::new()),
+            frame_demand: FrameDemand::new(VsyncWake::new().unwrap()),
+            presentable: AtomicBool::new(true),
+        });
+        let hook = watch_cloaking(CloakWatch {
+            windows: Arc::downgrade(&windows),
+            validation_number: VALIDATION_NUMBER,
+        })
+        .expect("the hook for cloaked windows");
+
+        if let Err(error) = set_cloaked(hwnd, true) {
+            // No compositor (a session without a desktop): nothing cloaks there.
+            eprintln!("skipped, this session cloaks no window: {error}");
+        } else {
+            assert!(pump_until(1), "no report of the window being cloaked");
+            assert!(!is_window_presentable(hwnd));
+            set_cloaked(hwnd, false).unwrap();
+            assert!(pump_until(2), "no report of the window being shown again");
+            assert!(is_window_presentable(hwnd));
+
+            // A window that isn't one of ours gets no message.
+            windows.write().clear();
+            set_cloaked(hwnd, true).unwrap();
+            assert!(!pump_until(3));
+        }
+
+        unwatch_cloaking(hook);
+        unsafe {
+            DestroyWindow(hwnd).unwrap();
+        }
     }
 }

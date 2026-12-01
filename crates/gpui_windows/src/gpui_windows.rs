@@ -11,6 +11,8 @@ mod directx_renderer;
 mod dispatcher;
 mod display;
 mod events;
+/// Astryx patch R51: frames on demand.
+mod frame_demand;
 mod keyboard;
 mod native_picker;
 mod platform;
@@ -32,6 +34,7 @@ pub(crate) use directx_renderer::*;
 pub(crate) use dispatcher::*;
 pub(crate) use display::*;
 pub(crate) use events::*;
+pub(crate) use frame_demand::*;
 pub(crate) use keyboard::*;
 pub(crate) use platform::*;
 pub(crate) use system_notifications::*;
