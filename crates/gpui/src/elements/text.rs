@@ -370,6 +370,8 @@ pub struct StyledText {
     delayed_highlights: Option<Vec<(Range<usize>, HighlightStyle)>>,
     delayed_font_family_overrides: Option<Vec<(Range<usize>, SharedString)>>,
     layout: TextLayout,
+    /// Sized by its box, not by its string (Astryx patch R53).
+    in_box: bool,
 }
 
 impl StyledText {
@@ -381,7 +383,22 @@ impl StyledText {
             delayed_highlights: None,
             delayed_font_family_overrides: None,
             layout: TextLayout::default(),
+            in_box: false,
         }
+    }
+
+    /// Lays this text out as a box that does not depend on its string (Astryx patch R53):
+    /// one line as wide as its parent allows and one line high, in which the text is
+    /// placed by the inherited text alignment when it is painted.
+    ///
+    /// For a value that changes in place, such as a number in a table cell. Text is
+    /// otherwise a measured node of the layout tree, so a new string lays out again
+    /// everything around it up to the window; this one changes nothing but its glyphs.
+    /// It does not wrap and is not truncated: what does not fit its box runs past it, or
+    /// is clipped by a parent that hides its overflow.
+    pub fn in_box(mut self) -> Self {
+        self.in_box = true;
+        self
     }
 
     /// Get the layout for this element. This can be used to map indices to pixels and vice versa.
@@ -547,7 +564,12 @@ impl Element for StyledText {
             Self::apply_font_family_overrides(runs, overrides);
         }
 
-        let layout_id = self.layout.layout(self.text.clone(), runs, window, cx);
+        let layout_id = if self.in_box {
+            self.layout
+                .layout_in_box(self.text.clone(), runs, window, cx)
+        } else {
+            self.layout.layout(self.text.clone(), runs, window, cx)
+        };
         (layout_id, ())
     }
 
@@ -851,6 +873,51 @@ impl TextLayout {
             TextMeasure::reuse_measurement,
             TextMeasure::measure,
         );
+        window.set_layout_baseline(layout_id, baseline);
+        layout_id
+    }
+
+    /// Astryx patch R53: shapes the text now, as one line, and asks for a box the width
+    /// of its parent and one line high. Nothing about the string reaches the layout tree,
+    /// so a text that changes dirties no node.
+    fn layout_in_box(
+        &self,
+        text: SharedString,
+        runs: Option<Vec<TextRun>>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> LayoutId {
+        let measurement = self.measurement(text, runs, window);
+        let first_font = measurement
+            .runs
+            .first()
+            .map(|run| run.font.clone())
+            .unwrap_or_else(|| measurement.text_style.font());
+        let text_system = window.text_system();
+        let baseline = text_system.baseline_offset(
+            text_system.resolve_font(&first_font),
+            measurement.font_size,
+            measurement.line_height,
+        );
+        let line_height = measurement.line_height;
+        // Unconstrained: the lines are kept for painting, as a final measurement's are.
+        measurement.measure(
+            Size {
+                width: None,
+                height: None,
+            },
+            Size {
+                width: crate::AvailableSpace::MaxContent,
+                height: crate::AvailableSpace::MaxContent,
+            },
+            true,
+            window,
+            cx,
+        );
+        let mut style = crate::Style::default();
+        style.size.width = crate::relative(1.).into();
+        style.size.height = line_height.into();
+        let layout_id = window.request_layout(style, [], cx);
         window.set_layout_baseline(layout_id, baseline);
         layout_id
     }

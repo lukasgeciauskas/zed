@@ -6812,6 +6812,11 @@ impl Window {
         self.layout_engine.as_ref().unwrap().node_count()
     }
 
+    #[cfg(test)]
+    pub(crate) fn layout_invalidations(&self) -> usize {
+        self.layout_engine.as_ref().unwrap().invalidations()
+    }
+
     /// Compute the layout for the given id within the given available space.
     /// This method is called for its side effect, typically by the framework prior to painting.
     /// After calling it, you can request the bounds of the given layout node id or any descendant.

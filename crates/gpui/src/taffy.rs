@@ -153,6 +153,10 @@ pub struct TaffyLayoutEngine {
     /// frame that requested them. A contents node is never attached to the tree: its
     /// children are attached to its parent in its place.
     contents: SecondaryMap<DefaultKey, (u64, SmallVec<[LayoutId; 8]>)>,
+    /// How many times a request invalidated a node's cached layout (and so its
+    /// ancestors'), for tests of what a frame lays out again.
+    #[cfg(test)]
+    invalidations: usize,
 }
 
 /// Layout nodes requested by elements under one element ID path, in request order.
@@ -209,6 +213,8 @@ impl TaffyLayoutEngine {
             layout_bounds_scratch_space: Vec::new(),
             baselines: SecondaryMap::new(),
             contents: SecondaryMap::new(),
+            #[cfg(test)]
+            invalidations: 0,
         }
     }
 
@@ -241,6 +247,20 @@ impl TaffyLayoutEngine {
     #[cfg(test)]
     pub(crate) fn node_count(&self) -> usize {
         self.taffy.total_node_count()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn invalidations(&self) -> usize {
+        self.invalidations
+    }
+
+    /// Drops what Taffy cached for a node and its ancestors.
+    fn invalidate(&mut self, id: NodeId) {
+        #[cfg(test)]
+        {
+            self.invalidations += 1;
+        }
+        self.taffy.mark_dirty(id).expect(EXPECT_MESSAGE);
     }
 
     /// Ends the frame: nodes that weren't requested during it are evicted.
@@ -286,7 +306,7 @@ impl TaffyLayoutEngine {
         };
         let id = self.acquire_node(scope, style, rem_size, scale_factor, children);
         if self.contexts.remove(node_key(id)).is_some() {
-            self.taffy.mark_dirty(id).expect(EXPECT_MESSAGE);
+            self.invalidate(id);
         }
         id.into()
     }
@@ -364,7 +384,7 @@ impl TaffyLayoutEngine {
             }
             let line = engine.acquire_node(line_scope, &line_style, rem_size, scale_factor, run);
             if engine.contexts.remove(node_key(line)).is_some() {
-                engine.taffy.mark_dirty(line).expect(EXPECT_MESSAGE);
+                engine.invalidate(line);
             }
             out.push(line.into());
             run.clear();
@@ -389,7 +409,7 @@ impl TaffyLayoutEngine {
         let frame = self.cache.frame;
         let previous = self.baselines.insert(node_key(id.0), (frame, value));
         if previous.is_none_or(|(_, previous)| previous != value) {
-            self.taffy.mark_dirty(id.0).expect(EXPECT_MESSAGE);
+            self.invalidate(id.0);
         }
     }
 
@@ -434,7 +454,7 @@ impl TaffyLayoutEngine {
             false
         };
         if !reused {
-            self.taffy.mark_dirty(id).expect(EXPECT_MESSAGE);
+            self.invalidate(id);
         }
         id.into()
     }
@@ -1801,6 +1821,84 @@ mod tests {
             measured, expected,
             "text measurements per frame: {measurements:?}"
         );
+    }
+
+    /// Astryx patch R53: a text laid out as a box takes the place and the line height an
+    /// ordinary text would, and a new string in it invalidates no layout node, where an
+    /// ordinary text invalidates its own and every ancestor's.
+    #[crate::test]
+    fn text_in_a_box_changes_without_invalidating_layout(cx: &mut TestAppContext) {
+        let text = |in_box: bool, text: &'static str| {
+            frame(move |_| {
+                let content = if in_box {
+                    crate::StyledText::new(text).in_box().into_any_element()
+                } else {
+                    text.into_any_element()
+                };
+                div()
+                    .flex()
+                    .child(
+                        div()
+                            .w(px(200.))
+                            .text_size(px(14.))
+                            .debug_selector(|| "wrapper".into())
+                            .child(content),
+                    )
+                    .child(div().size(px(10.)).debug_selector(|| "sibling".into()))
+                    .into_any_element()
+            })
+        };
+        // Opening the window draws the first frame, so drawing it again invalidates nothing.
+        let frames = [
+            (text(false, "1,204.50"), false),
+            (text(false, "1,204.50"), false),
+            (text(false, "98.10"), true),
+            // The node stops being measured: once.
+            (text(true, "98.10"), true),
+            (text(true, "1,204.50"), false),
+            (text(true, "7"), false),
+            (
+                text(true, "A much longer value than the box is wide, 1,204.50"),
+                false,
+            ),
+            (text(true, "7"), false),
+        ];
+        let expected = frames
+            .iter()
+            .map(|(_, invalidated)| *invalidated)
+            .collect::<Vec<_>>();
+        let before = Rc::new(Cell::new(0));
+        let observations = assert_frames_match_uncached_with(
+            cx,
+            frames.into_iter().map(|(frame, _)| frame).collect(),
+            {
+                let before = before.clone();
+                move |window| before.set(window.layout_invalidations())
+            },
+            |window| {
+                let wrapper = window
+                    .rendered_frame
+                    .debug_bounds
+                    .get("wrapper")
+                    .copied()
+                    .expect("the wrapper is drawn");
+                (
+                    window.layout_invalidations() - before.get(),
+                    wrapper.size.height,
+                )
+            },
+        );
+        let invalidated = observations
+            .iter()
+            .map(|(count, _)| *count > 0)
+            .collect::<Vec<_>>();
+        assert_eq!(invalidated, expected, "per frame: {observations:?}");
+        // One line high whatever it says, as the ordinary text was.
+        let height = observations[0].1;
+        assert!(height > px(0.));
+        for (_, wrapper_height) in &observations {
+            assert_eq!(*wrapper_height, height);
+        }
     }
 
     #[crate::test]
