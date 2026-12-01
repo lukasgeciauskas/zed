@@ -44,6 +44,8 @@ mod platform;
 mod run_replacements;
 #[cfg(target_family = "wasm")]
 mod text_system;
+/// Astryx patch R56: what a touchscreen's pinch does over the canvas.
+mod touch_zoom;
 #[cfg(target_family = "wasm")]
 mod viewport;
 #[cfg(target_family = "wasm")]
@@ -70,5 +72,6 @@ pub use platform::{WebPlatform, WebWindowError};
 // Astryx patch R50.
 #[cfg(target_family = "wasm")]
 pub use platform::GRAPHICS_UNAVAILABLE_EVENT;
+pub use touch_zoom::{TouchZoom, set_touch_zoom, touch_zoom};
 #[cfg(target_family = "wasm")]
 pub use window::WebWindow;

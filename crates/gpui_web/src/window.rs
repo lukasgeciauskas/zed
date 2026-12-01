@@ -130,13 +130,23 @@ impl WebWindow {
             .map_err(|error| anyhow::anyhow!("Created element is not a canvas: {error:?}"))?;
         canvas.set_tab_index(-1);
 
+        // Astryx patch R56: two fingers are the app's, or zoom the page where the app asked
+        // for that, in which case the page's viewport must be allowed to scale.
+        let touch_zoom = crate::touch_zoom();
+        if touch_zoom == crate::TouchZoom::Page
+            && let Ok(Some(meta)) = document.query_selector("meta[name=viewport]")
+        {
+            let content = meta.get_attribute("content").unwrap_or_default();
+            meta.set_attribute("content", &crate::touch_zoom::scalable_viewport(&content))
+                .ok();
+        }
         let style = canvas.style();
         for (property, value) in [
             ("width", "100%"),
             ("height", "100%"),
             ("display", "block"),
             ("outline", "none"),
-            ("touch-action", "none"),
+            ("touch-action", touch_zoom.touch_action()),
             ("-webkit-touch-callout", "none"),
             ("user-select", "none"),
             ("-webkit-user-select", "none"),
