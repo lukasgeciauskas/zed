@@ -12107,6 +12107,74 @@ mod tests {
             .unwrap();
     }
 
+    /// Astryx patch R52: a parent can have a cached view drawn again in the frame it is
+    /// rendering, and the view is cached again from that frame.
+    #[gpui::test]
+    fn a_cached_view_its_parent_calls_stale_draws_again_once(cx: &mut TestAppContext) {
+        struct Child {
+            renders: usize,
+        }
+
+        impl Render for Child {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                self.renders += 1;
+                div().size_full()
+            }
+        }
+
+        struct Root {
+            stale: bool,
+            child: crate::Entity<Child>,
+        }
+
+        impl Render for Root {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                div().size(px(200.)).child(
+                    self.child
+                        .clone()
+                        .cached(crate::StyleRefinement::default().size(px(100.)))
+                        .stale(self.stale),
+                )
+            }
+        }
+
+        let child = cx.new(|_| Child { renders: 0 });
+        let window = cx.add_window({
+            let child = child.clone();
+            move |_, _| Root {
+                stale: false,
+                child,
+            }
+        });
+        let draw_with = |stale: bool, cx: &mut TestAppContext| {
+            window
+                .update(cx, |root, _, cx| {
+                    root.stale = stale;
+                    cx.notify();
+                })
+                .unwrap();
+            cx.run_until_parked();
+            child.read_with(cx, |child, _| child.renders)
+        };
+        let first = draw_with(false, cx);
+        assert!(first >= 1);
+        assert_eq!(
+            draw_with(false, cx),
+            first,
+            "kept while its parent draws again"
+        );
+        assert_eq!(
+            draw_with(true, cx),
+            first + 1,
+            "drawn again when called stale"
+        );
+        assert_eq!(
+            draw_with(false, cx),
+            first + 1,
+            "and kept from that frame on"
+        );
+    }
+
     #[gpui::test]
     fn cached_view_follows_inherited_opacity(cx: &mut TestAppContext) {
         struct Child {
