@@ -10,8 +10,12 @@ autoexamples = false
 workspace = true
 
 [features]
-default = ["multithreaded"]
+default = ["multithreaded", "webgl"]
 multithreaded = ["dep:wasm_thread", "scheduler/wasm-threads"]
+# Astryx patch R50: the WebGL2 fallback for browsers without WebGPU (gpui_wgpu's `webgl`).
+# Without it the app draws with WebGPU only, and fails to start where there is none: serve
+# such a module only to browsers that have an adapter (`navigator.gpu.requestAdapter()`).
+webgl = ["gpui_wgpu/webgl"]
 
 [lib]
 path = "src/gpui_web.rs"
@@ -60,6 +64,9 @@ web-sys = { workspace = true, features = [
     "DomRect",
     "DragEvent",
     "Element",
+    # Astryx patch R50: the cancelable event a page hears when no graphics backend starts.
+    "Event",
+    "EventInit",
     "EventTarget",
     "File",
     "FocusOptions",

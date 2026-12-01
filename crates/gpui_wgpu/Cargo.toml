@@ -14,6 +14,11 @@ doctest = false
 
 [features]
 default = []
+# Astryx patch R50: the WebGL2 renderer in a browser build, for browsers without WebGPU. It
+# brings wgpu-core, wgpu-hal's GLES backend and naga, which reads WGSL and writes GLSL at
+# run time (about 0.3 MB of a compressed module). Without it a browser build draws with
+# WebGPU only. Other targets take no notice.
+webgl = ["wgpu/webgl"]
 bench-support = ["gpui/bench-support", "dep:image"]
 font-kit = ["dep:font-kit"]
 test-support = ["gpui/test-support", "dep:image"]
@@ -50,7 +55,6 @@ wgpu = { workspace = true, default-features = true }
 [target.'cfg(target_family = "wasm")'.dependencies]
 js-sys.workspace = true
 web-sys = { workspace = true, features = ["HtmlCanvasElement"] }
-wgpu = { workspace = true, features = ["webgl"] }
 
 [dev-dependencies]
 criterion.workspace = true

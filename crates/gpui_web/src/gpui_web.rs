@@ -67,5 +67,8 @@ pub use keyboard::WebKeyboardLayout;
 pub use logging::init_logging;
 #[cfg(target_family = "wasm")]
 pub use platform::{WebPlatform, WebWindowError};
+// Astryx patch R50.
+#[cfg(target_family = "wasm")]
+pub use platform::GRAPHICS_UNAVAILABLE_EVENT;
 #[cfg(target_family = "wasm")]
 pub use window::WebWindow;

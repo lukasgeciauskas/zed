@@ -814,11 +814,13 @@ impl WgpuRendererCore {
         }
         let dual_source_blending = dual_source_blending && device_has_feature;
 
-        let (shader_source, subpixel_shader_source) = if uses_texture_instance_data {
-            (WEBGL_SHADERS, SUBPIXEL_WEBGL_SHADERS)
-        } else {
-            (STORAGE_BUFFER_SHADERS, SUBPIXEL_STORAGE_BUFFER_SHADERS)
-        };
+        // Astryx patch R50: the constant lets a WebGPU-only browser build drop these sources.
+        let (shader_source, subpixel_shader_source) =
+            if crate::WEBGL2_IN_THIS_BUILD && uses_texture_instance_data {
+                (WEBGL_SHADERS, SUBPIXEL_WEBGL_SHADERS)
+            } else {
+                (STORAGE_BUFFER_SHADERS, SUBPIXEL_STORAGE_BUFFER_SHADERS)
+            };
         let shader_module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("gpui_shaders"),
             source: wgpu::ShaderSource::Wgsl(shader_source.into()),
