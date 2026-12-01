@@ -1877,6 +1877,118 @@ mod tests {
     use std::sync::Arc;
     use windows::Win32::Graphics::DirectWrite::{DWRITE_FONT_STRETCH_NORMAL, DWRITE_TEXT_METRICS};
 
+    /// Not a check: prints what shaping a short line costs and where the time goes, the
+    /// numbers behind Astryx patch R52. Run by hand:
+    /// `cargo test -p gpui_windows --features test-support --release -- --ignored shaping_cost --nocapture`
+    #[test]
+    #[ignore = "prints timings; run by hand"]
+    fn shaping_cost() -> Result<()> {
+        use gpui::FontRun;
+        use std::time::{Duration, Instant};
+        use windows::Win32::Graphics::DirectWrite::{DWRITE_LINE_METRICS, DWRITE_TEXT_RANGE};
+
+        let platform_text_system = DirectWriteTextSystem::new()?;
+        // Numbers as a dashboard shows them, no two alike.
+        let lines: Vec<String> = (0..4000u32)
+            .map(|i| {
+                format!(
+                    "{},{:03}.{:02}",
+                    100 + i % 900,
+                    (i * 37) % 1000,
+                    (i * 7) % 100
+                )
+            })
+            .collect();
+        // A face from a file, as an app brings its own: SHAPING_FONT_FILE and its family in
+        // SHAPING_FONT_FAMILY.
+        let mut families = vec!["Segoe UI".to_string(), "Consolas".to_string()];
+        if let (Ok(file), Ok(family)) = (
+            std::env::var("SHAPING_FONT_FILE"),
+            std::env::var("SHAPING_FONT_FAMILY"),
+        ) {
+            platform_text_system.add_fonts(vec![std::borrow::Cow::Owned(std::fs::read(file)?)])?;
+            families.push(family);
+        }
+        for family in families.iter().map(String::as_str) {
+            let font = Font {
+                family: family.to_string().into(),
+                ..Default::default()
+            };
+            let font_id = platform_text_system.font_id(&font)?;
+            let font_size = px(14.0);
+
+            let start = Instant::now();
+            let mut width = 0.0;
+            for line in &lines {
+                let layout = platform_text_system.layout_line(
+                    line,
+                    font_size,
+                    &[FontRun {
+                        len: line.len(),
+                        font_id,
+                    }],
+                );
+                width += layout.width.as_f32();
+            }
+            let whole = start.elapsed();
+
+            // The same steps by hand, each timed.
+            let state = platform_text_system.state.read();
+            let info = &state.fonts[font_id.0];
+            let factory = &platform_text_system.components.factory;
+            let (mut format_time, mut layout_time, mut typography_time, mut metrics_time) = (
+                Duration::ZERO,
+                Duration::ZERO,
+                Duration::ZERO,
+                Duration::ZERO,
+            );
+            for line in &lines {
+                let wide: Vec<u16> = line.encode_utf16().collect();
+                unsafe {
+                    let at = Instant::now();
+                    let format = factory.CreateTextFormat(
+                        &info.font_family_h,
+                        &info.font_collection,
+                        info.font_face.GetWeight(),
+                        info.font_face.GetStyle(),
+                        DWRITE_FONT_STRETCH_NORMAL,
+                        font_size.as_f32(),
+                        &platform_text_system.components.locale,
+                    )?;
+                    format_time += at.elapsed();
+                    let at = Instant::now();
+                    let layout =
+                        factory.CreateTextLayout(&wide, &format, f32::INFINITY, f32::INFINITY)?;
+                    layout_time += at.elapsed();
+                    let at = Instant::now();
+                    layout.SetTypography(
+                        &info.features,
+                        DWRITE_TEXT_RANGE {
+                            startPosition: 0,
+                            length: wide.len() as u32,
+                        },
+                    )?;
+                    typography_time += at.elapsed();
+                    let at = Instant::now();
+                    let mut metrics = [DWRITE_LINE_METRICS::default(); 4];
+                    let mut count = 0u32;
+                    layout.GetLineMetrics(Some(&mut metrics), &mut count)?;
+                    metrics_time += at.elapsed();
+                }
+            }
+            let micros = |d: Duration| d.as_secs_f64() * 1e6 / lines.len() as f64;
+            eprintln!(
+                "{family}: {:.1} µs a line (total width {width:.0}); by hand: format {:.1}, layout {:.1}, typography {:.1}, line metrics (the shaping) {:.1}",
+                micros(whole),
+                micros(format_time),
+                micros(layout_time),
+                micros(typography_time),
+                micros(metrics_time),
+            );
+        }
+        Ok(())
+    }
+
     #[test]
     fn tab_intervals_are_cached_by_font_and_size() -> Result<()> {
         let fonts = DirectWriteTextSystem::new()?;
