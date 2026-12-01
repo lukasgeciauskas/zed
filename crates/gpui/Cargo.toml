@@ -17,7 +17,28 @@ autobenches = false
 workspace = true
 
 [features]
-default = ["font-kit", "wayland", "x11", "windows-manifest"]
+default = ["font-kit", "wayland", "x11", "windows-manifest", "image-formats"]
+# Astryx patch R49: every raster format beyond PNG that `img` and the clipboard decode
+# (JPEG, GIF, WebP, BMP, TIFF, ICO, PNM, and the rest of Zed's `image` features), and raster
+# images inside SVGs. Without it only PNG decodes, and the decoders (about 0.2 MB of a
+# compressed browser module) are not built.
+image-formats = [
+    "image/bmp",
+    "image/dds",
+    "image/exr",
+    "image/ff",
+    "image/gif",
+    "image/hdr",
+    "image/ico",
+    "image/jpeg",
+    "image/pnm",
+    "image/qoi",
+    "image/rayon",
+    "image/tga",
+    "image/tiff",
+    "image/webp",
+    "resvg/raster-images",
+]
 test-support = [
     "bench_metrics?/test-support",
     "http_client/test-support",
@@ -74,7 +95,8 @@ gpui_macros.workspace = true
 gpui_shared_string.workspace = true
 http_client.workspace = true
 icu_segmenter.workspace = true
-image.workspace = true
+# Astryx patch R49: PNG always; the workspace's other formats come with `image-formats`.
+image = { version = "0.25.1", default-features = false, features = ["png"] }
 inventory.workspace = true
 itertools.workspace = true
 jiff.workspace = true

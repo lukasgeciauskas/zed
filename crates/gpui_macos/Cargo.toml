@@ -37,7 +37,9 @@ foreign-types.workspace = true
 futures.workspace = true
 gpui_apple.workspace = true
 gpui_util.workspace = true
-image.workspace = true
+# Astryx patch R49: gpui's `image-formats` feature decides which formats are built; the
+# system clipboard's own format stays either way.
+image = { version = "0.25.1", default-features = false, features = ["png", "tiff"] }
 itertools.workspace = true
 log.workspace = true
 objc2.workspace = true
