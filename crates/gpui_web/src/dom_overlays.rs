@@ -684,7 +684,7 @@ impl WebWindowInner {
                     gpui::px((f64::from(mouse_event.client_x()) - canvas.left()) as f32),
                     gpui::px((f64::from(mouse_event.client_y()) - canvas.top()) as f32),
                 );
-                this.dispatch_wheel(&event, position);
+                let _ = this.dispatch_wheel(&event, position);
             },
         ));
 

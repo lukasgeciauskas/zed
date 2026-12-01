@@ -4633,6 +4633,11 @@ impl Interactivity {
                 // further at its edge; while it lasts, no other scroller takes it.
                 let latched = window.scroll_gesture.and_then(|gesture| gesture.target);
                 let mine = latched == Some(key);
+                // Astryx patch R55: where Ctrl+wheel is the platform's zoom, it scrolls
+                // nothing.
+                if event.modifiers.control && window.ctrl_wheel_zooms() {
+                    return;
+                }
                 if phase == DispatchPhase::Bubble
                     && (mine || (latched.is_none() && hitbox.should_handle_scroll(window)))
                 {
@@ -7409,6 +7414,75 @@ mod tests {
             .unwrap();
 
         assert_eq!(scroll_handle.max_offset().y, px(0.));
+    }
+
+    /// Astryx patch R55: where Ctrl+wheel is the platform's zoom (a browser), a scroller
+    /// leaves it alone and lets it through; elsewhere it scrolls as any wheel.
+    #[gpui::test]
+    fn a_ctrl_wheel_scrolls_nothing_where_it_zooms(cx: &mut TestAppContext) {
+        use crate::{
+            Context, IntoElement, Modifiers, ParentElement as _, PlatformInput, Render,
+            ScrollDelta, ScrollEvent, ScrollHandle, ScrollSource, Styled as _, TouchPhase, Window,
+            point, px,
+        };
+
+        struct Tall {
+            scroll_handle: ScrollHandle,
+        }
+
+        impl Render for Tall {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                div()
+                    .id("scroller")
+                    .size(px(100.))
+                    .overflow_y_scroll()
+                    .track_scroll(&self.scroll_handle)
+                    .child(div().w_full().h(px(1000.)))
+            }
+        }
+
+        let scroll_handle = ScrollHandle::new();
+        let window: AnyWindowHandle = cx
+            .add_window({
+                let scroll_handle = scroll_handle.clone();
+                move |_, _| Tall { scroll_handle }
+            })
+            .into();
+        // A wheel towards the content's end; whether anything took it.
+        let wheel = |cx: &mut TestAppContext, control: bool| {
+            cx.update_window(window, |_, window, cx| {
+                window.draw(cx).clear(cx);
+                let result = window.dispatch_event(
+                    PlatformInput::Scroll(ScrollEvent {
+                        position: point(px(50.), px(50.)),
+                        delta: ScrollDelta::Pixels(point(px(0.), px(-40.))),
+                        modifiers: Modifiers {
+                            control,
+                            ..Modifiers::default()
+                        },
+                        touch_phase: TouchPhase::Moved,
+                        source: ScrollSource::Pointer,
+                    }),
+                    cx,
+                );
+                !result.propagate || result.default_prevented
+            })
+            .unwrap()
+        };
+
+        // A native platform: Ctrl+wheel is a wheel.
+        assert!(wheel(cx, true));
+        assert_eq!(scroll_handle.offset().y, px(-40.));
+
+        cx.update_window(window, |_, window, _| {
+            assert!(!window.ctrl_wheel_zooms());
+            window.set_ctrl_wheel_zooms(true);
+        })
+        .unwrap();
+        assert!(!wheel(cx, true), "nothing took it: the browser zooms");
+        assert_eq!(scroll_handle.offset().y, px(-40.));
+        assert!(wheel(cx, false));
+        assert_eq!(scroll_handle.offset().y, px(-80.));
     }
 
     #[gpui::test]

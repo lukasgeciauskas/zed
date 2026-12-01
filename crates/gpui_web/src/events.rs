@@ -748,17 +748,30 @@ impl WebWindowInner {
         let this = Rc::clone(self);
         self.listen_non_passive("wheel", move |event: JsValue| {
             let event: web_sys::WheelEvent = event.unchecked_into();
-            event.prevent_default();
-
             let mouse_event: &web_sys::MouseEvent = event.as_ref();
+            // Astryx patch R55: Ctrl+wheel is the browser's zoom, and how it delivers a
+            // trackpad's pinch. GPUI's scrollers leave it alone, and so does this unless
+            // the app took it (an element that zooms its own content stops it): the
+            // browser then zooms the page, as it does over any page that does not object.
+            let zoom = mouse_event.ctrl_key();
+            if !zoom {
+                event.prevent_default();
+            }
             let position = mouse_position_in_element(mouse_event);
-            this.dispatch_wheel(&event, position);
+            let result = this.dispatch_wheel(&event, position);
+            if zoom && result.is_some_and(|result| !result.propagate || result.default_prevented) {
+                event.prevent_default();
+            }
         })
     }
 
     /// A wheel event at `position` in the canvas, as GPUI's scroll (Astryx patch R46 sends
-    /// the wheel over a DOM host here too).
-    pub(crate) fn dispatch_wheel(&self, event: &web_sys::WheelEvent, position: Point<Pixels>) {
+    /// the wheel over a DOM host here too). Returns what the app made of it.
+    pub(crate) fn dispatch_wheel(
+        &self,
+        event: &web_sys::WheelEvent,
+        position: Point<Pixels>,
+    ) -> Option<DispatchEventResult> {
         let this = self;
         let mouse_event: &web_sys::MouseEvent = event.as_ref();
         let modifiers = modifiers_from_wheel_event(mouse_event, this.is_mac);
@@ -784,7 +797,7 @@ impl WebWindowInner {
             modifiers,
             touch_phase: TouchPhase::Moved,
             source: ScrollSource::Pointer,
-        }));
+        }))
     }
 
     /// Astryx patch R22: the browser's own context menu (with Inspect) opens on a right
