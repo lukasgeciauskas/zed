@@ -267,6 +267,8 @@ pub struct ViewElement<V: View> {
     view: Option<V>,
     entity_id: Option<EntityId>,
     cached_style: Option<StyleRefinement>,
+    /// Its parent says what it draws from has changed (Astryx patch R52).
+    stale: bool,
     #[cfg(feature = "profiler")]
     view_type_name: &'static str,
     #[cfg(debug_assertions)]
@@ -289,6 +291,7 @@ impl<V: View> ViewElement<V> {
         ViewElement {
             entity_id,
             cached_style: None,
+            stale: false,
             #[cfg(feature = "profiler")]
             view_type_name,
             view: Some(view),
@@ -321,6 +324,17 @@ impl<V: View> ViewElement<V> {
     /// entity-backed by construction.
     pub(crate) fn cached(mut self, style: StyleRefinement) -> Self {
         self.cached_style = Some(style);
+        self
+    }
+
+    /// Draws a cached view again in this frame although nothing notified it (Astryx patch
+    /// R52). For a parent that learns, as it renders, that what it hands the view has
+    /// changed: a list that keeps its rows as views and gives one a new record. A
+    /// [`Context::notify`] from inside a draw comes too late for that frame, whose dirty
+    /// views are settled when it starts, and asks for no other. The frame is cached as
+    /// usual, so the next one reuses it. Without [`Entity::cached`] it changes nothing.
+    pub fn stale(mut self, stale: bool) -> Self {
+        self.stale = stale;
         self
     }
 }
@@ -437,6 +451,7 @@ impl<V: View> Element for ViewElement<V> {
                 entity_id,
                 global_id,
                 bounds,
+                self.stale,
                 element,
                 window,
                 cx,
@@ -544,6 +559,7 @@ fn prepaint_view(
     entity_id: EntityId,
     global_id: Option<&GlobalElementId>,
     bounds: Bounds<Pixels>,
+    stale: bool,
     element: &mut Option<AnyElement>,
     window: &mut Window,
     cx: &mut App,
@@ -582,6 +598,7 @@ fn prepaint_view(
                     && element_state.cache_key.a11y_active == a11y_active
                     && !window.dirty_views.contains(&entity_id)
                     && !window.refreshing
+                    && !stale
                 {
                     let prepaint_start = window.prepaint_index();
                     window.reuse_prepaint(element_state.prepaint_range.clone());
