@@ -1670,6 +1670,8 @@ pub struct Window {
     pub(crate) keyboard_hides_hover: Rc<Cell<bool>>,
     /// The scroll gesture under way and the scroller it latched to (Astryx patch R37).
     pub(crate) scroll_gesture: Option<ScrollGesture>,
+    /// Astryx patch R55: a wheel with Ctrl held is the platform's zoom, not a scroll.
+    pub(crate) ctrl_wheel_zooms: bool,
     /// The last scroll gesture's serial (Astryx patch R42).
     scroll_gesture_serial: u64,
     /// The scroll containers prepainting now, innermost last, each collecting its snap
@@ -2930,6 +2932,7 @@ impl Window {
             last_input_modality: InputModality::Mouse,
             keyboard_hides_hover: cx.keyboard_hides_hover.clone(),
             scroll_gesture: None,
+            ctrl_wheel_zooms: cfg!(target_family = "wasm"),
             scroll_gesture_serial: 0,
             snap_frames: Vec::new(),
             snap_focus_count: 0,
@@ -3176,6 +3179,22 @@ impl Window {
     /// Obtain a handle to the window that belongs to this context.
     pub fn window_handle(&self) -> AnyWindowHandle {
         self.handle
+    }
+
+    /// Whether a wheel with Ctrl held is the platform's zoom gesture rather than a scroll
+    /// (Astryx patch R55). It is in a browser: Ctrl+wheel zooms the page, and a trackpad's
+    /// pinch arrives as one. GPUI's scrollers then leave such a wheel alone, and the
+    /// browser zooms unless an element takes the event (stops it or prevents its default),
+    /// as one that zooms its own content with it does. `false` on native platforms, where
+    /// Ctrl+wheel scrolls as any wheel.
+    pub fn ctrl_wheel_zooms(&self) -> bool {
+        self.ctrl_wheel_zooms
+    }
+
+    /// Sets [`Self::ctrl_wheel_zooms`]: for an app that zooms itself on Ctrl+wheel on a
+    /// native platform, and for tests.
+    pub fn set_ctrl_wheel_zooms(&mut self, zooms: bool) {
+        self.ctrl_wheel_zooms = zooms;
     }
 
     /// Mark the window as dirty, scheduling it to be redrawn on the next frame.
