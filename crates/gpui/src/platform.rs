@@ -51,10 +51,13 @@ use anyhow::{Context as _, Result};
 use async_task::Runnable;
 use collections::FxHashMap;
 use futures::channel::oneshot;
+#[cfg(feature = "image-formats")]
+use image::Rgba;
 #[cfg(any(test, feature = "test-support", feature = "bench-support"))]
 use image::RgbaImage;
+#[cfg(feature = "image-formats")]
 use image::codecs::{gif::GifDecoder, webp::WebPDecoder};
-use image::{DynamicImage, Frame, Rgba};
+use image::{DynamicImage, Frame};
 use raw_window_handle::{HasDisplayHandle, HasWindowHandle};
 use scheduler::Instant;
 pub use scheduler::RunnableMeta;
@@ -3720,6 +3723,7 @@ pub(crate) fn decode_static_image_from_decoder(
     Ok(SmallVec::from_elem(Frame::new(data), 1))
 }
 
+#[cfg(feature = "image-formats")]
 fn decode_animated_frames<'a>(
     decoder: impl image::AnimationDecoder<'a>,
     format_name: &str,
@@ -3748,11 +3752,25 @@ fn decode_animated_frames<'a>(
     Ok(frames)
 }
 
+#[cfg(feature = "image-formats")]
 pub(crate) fn decode_gif_image(bytes: &[u8]) -> Result<SmallVec<[Frame; 1]>> {
     let decoder = GifDecoder::new(Cursor::new(bytes))?;
     decode_animated_frames(decoder, "GIF")
 }
 
+/// Astryx patch R49: without `image-formats` no GIF decoder is built.
+#[cfg(not(feature = "image-formats"))]
+pub(crate) fn decode_gif_image(_bytes: &[u8]) -> Result<SmallVec<[Frame; 1]>> {
+    anyhow::bail!("this build of GPUI decodes PNG only: GIF needs its `image-formats` feature")
+}
+
+/// Astryx patch R49: without `image-formats` no WebP decoder is built.
+#[cfg(not(feature = "image-formats"))]
+pub(crate) fn decode_webp_image(_bytes: &[u8]) -> Result<SmallVec<[Frame; 1]>> {
+    anyhow::bail!("this build of GPUI decodes PNG only: WebP needs its `image-formats` feature")
+}
+
+#[cfg(feature = "image-formats")]
 pub(crate) fn decode_webp_image(bytes: &[u8]) -> Result<SmallVec<[Frame; 1]>> {
     let mut decoder = WebPDecoder::new(Cursor::new(bytes))?;
 
@@ -3924,6 +3942,32 @@ mod image_tests {
     use super::*;
     use std::sync::Arc;
 
+    /// Astryx patch R49: PNG decodes in every build; the other formats say why they do not
+    /// when `image-formats` is off.
+    #[test]
+    fn test_png_decodes_with_or_without_image_formats() {
+        let mut png = Vec::new();
+        image::write_buffer_with_format(
+            &mut Cursor::new(&mut png),
+            &[0x38, 0xBD, 0xF8, 0xFF],
+            1,
+            1,
+            image::ExtendedColorType::Rgba8,
+            image::ImageFormat::Png,
+        )
+        .unwrap();
+        let image = Image::from_bytes(ImageFormat::Png, png);
+        let render_image = image.to_image_data(SvgRenderer::new(Arc::new(()))).unwrap();
+        assert_eq!(render_image.as_bytes(0).unwrap(), &[0xF8, 0xBD, 0x38, 0xFF]);
+
+        #[cfg(not(feature = "image-formats"))]
+        for format in [ImageFormat::Gif, ImageFormat::Webp, ImageFormat::Jpeg] {
+            let image = Image::from_bytes(format, vec![0; 16]);
+            assert!(image.to_image_data(SvgRenderer::new(Arc::new(()))).is_err());
+        }
+    }
+
+    #[cfg(feature = "image-formats")]
     #[test]
     fn test_image_to_image_data_applies_exif_orientation() {
         let image = Image::from_bytes(
@@ -3958,6 +4002,7 @@ mod image_tests {
         }
     }
 
+    #[cfg(feature = "image-formats")]
     #[test]
     fn test_animated_webp_image_to_image_data_decodes_frames() {
         // 1x1 2-frame animated WebP (frame 0: red, frame 1: blue, 100ms delay each).
