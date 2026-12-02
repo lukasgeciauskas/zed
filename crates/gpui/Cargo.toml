@@ -111,7 +111,6 @@ chrono = { workspace = true, default-features = true }
 profiling.workspace = true
 rand = { workspace = true, features = ["small_rng", "thread_rng"] }
 raw-window-handle.workspace = true
-regex = { workspace = true, default-features = true }
 refineable.workspace = true
 scheduler.workspace = true
 resvg.workspace = true
@@ -196,6 +195,8 @@ windows = { workspace = true, features = [
 
 [dev-dependencies]
 backtrace.workspace = true
+# The emoji table's test checks it against the Unicode property (R57).
+regex = { workspace = true, default-features = true }
 collections = { workspace = true, features = ["test-support"] }
 env_logger.workspace = true
 futures-concurrency.workspace = true
