@@ -4,6 +4,7 @@ use crate::display::WebDisplay;
 use crate::events::EventListenerHandle;
 use crate::http_client::FetchHttpClient;
 use crate::keyboard::WebKeyboardLayout;
+#[cfg(not(feature = "browser-text"))]
 use crate::text_system::WebTextSystem;
 use crate::window::WebWindow;
 use anyhow::Result;
@@ -177,7 +178,15 @@ impl WebPlatform {
         ));
         let background_executor = BackgroundExecutor::new(dispatcher.clone());
         let foreground_executor = ForegroundExecutor::new(dispatcher.clone());
+        #[cfg(not(feature = "browser-text"))]
         let text_system = Arc::new(WebTextSystem::new("IBM Plex Sans", canvas_font_fallback));
+        // Astryx patch R59: the page shapes and draws, and falls back to its own fonts for
+        // every character, so there is no canvas fallback to configure.
+        #[cfg(feature = "browser-text")]
+        let text_system = {
+            let _ = canvas_font_fallback;
+            Arc::new(crate::browser_text::BrowserTextSystem::new("IBM Plex Sans"))
+        };
         let text_system: Arc<dyn PlatformTextSystem> = text_system;
         let active_display: Rc<dyn PlatformDisplay> =
             Rc::new(WebDisplay::new(browser_window.clone()));

@@ -27,7 +27,7 @@ pub enum CanvasFontFallback {
 }
 
 impl CanvasFontFallback {
-    #[cfg(any(target_family = "wasm", test))]
+    #[cfg(any(all(target_family = "wasm", not(feature = "browser-text")), test))]
     pub(crate) fn allows(self, is_emoji: bool) -> bool {
         match self {
             Self::Disabled => false,
