@@ -594,7 +594,11 @@ impl PlatformTextSystem for BrowserTextSystem {
             .glyph_entry(params.font_id, params.glyph_id)?
             .color;
         let mut pixels =
-            canvas::rasterize(&css, rtl, &text, bounds, subpixel_offset(params), color)?;
+            match canvas::rasterize(&css, rtl, &text, bounds, subpixel_offset(params), color)? {
+                canvas::Raster::Pixels(pixels) => pixels,
+                // Copied into the atlas from the canvas: no bytes.
+                canvas::Raster::Staged => Vec::new(),
+            };
         if params.subpixel_rendering && !color {
             pixels = pixels.into_iter().flat_map(|alpha| [alpha; 4]).collect();
         }
