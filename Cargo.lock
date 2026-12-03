@@ -7948,6 +7948,7 @@ dependencies = [
  "raw-window-handle",
  "scheduler",
  "smallvec",
+ "unicode-bidi",
  "unicode-properties",
  "unicode-script",
  "unicode-segmentation",

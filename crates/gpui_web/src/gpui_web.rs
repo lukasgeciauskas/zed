@@ -11,7 +11,10 @@ pub use canvas_fallback::CanvasFontFallback;
 mod a11y;
 #[cfg(any(target_family = "wasm", test))]
 mod a11y_map;
-#[cfg(target_family = "wasm")]
+/// Astryx patch R59: text shaped and drawn by the browser (the `browser-text` feature).
+#[cfg(feature = "browser-text")]
+mod browser_text;
+#[cfg(all(target_family = "wasm", not(feature = "browser-text")))]
 mod canvas_text;
 #[cfg(target_family = "wasm")]
 mod dispatcher;
@@ -21,7 +24,7 @@ mod display;
 mod dom_overlays;
 #[cfg(target_family = "wasm")]
 mod events;
-#[cfg(any(target_family = "wasm", test))]
+#[cfg(any(all(target_family = "wasm", not(feature = "browser-text")), test))]
 mod glyph_cache;
 #[cfg(target_family = "wasm")]
 mod http_client;
@@ -40,9 +43,9 @@ mod notifications;
 mod overlay_map;
 #[cfg(target_family = "wasm")]
 mod platform;
-#[cfg(any(target_family = "wasm", test))]
+#[cfg(any(all(target_family = "wasm", not(feature = "browser-text")), test))]
 mod run_replacements;
-#[cfg(target_family = "wasm")]
+#[cfg(all(target_family = "wasm", not(feature = "browser-text")))]
 mod text_system;
 /// Astryx patch R56: what a touchscreen's pinch does over the canvas.
 mod touch_zoom;

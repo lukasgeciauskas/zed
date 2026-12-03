@@ -16,6 +16,19 @@ multithreaded = ["dep:wasm_thread", "scheduler/wasm-threads"]
 # Without it the app draws with WebGPU only, and fails to start where there is none: serve
 # such a module only to browsers that have an adapter (`navigator.gpu.requestAdapter()`).
 webgl = ["gpui_wgpu/webgl"]
+# Astryx patch R59: text shaped and drawn by the page's 2D canvas (`src/browser_text.rs`)
+# instead of the cosmic-text system: positions from `measureText` (or Chrome's text
+# clusters), glyph images from `fillText`, the app's fonts as `FontFace`s, and the page's
+# system fonts for every character the app's fonts lack. A build with it links no
+# cosmic-text, harfrust, swash or font-reading crate. Off, the build is as before.
+browser-text = [
+    "dep:unicode-bidi",
+    "web-sys/FontFace",
+    "web-sys/FontFaceDescriptors",
+    "web-sys/FontFaceLoadStatus",
+    "web-sys/FontFaceSet",
+    "web-sys/Performance",
+]
 
 [lib]
 path = "src/gpui_web.rs"
@@ -27,6 +40,8 @@ accesskit.workspace = true
 unicode-properties = "=0.1.3"
 unicode-script.workspace = true
 unicode-segmentation.workspace = true
+# Astryx patch R59: the bidi runs a browser-drawn line is measured in.
+unicode-bidi = { workspace = true, optional = true }
 
 [target.'cfg(target_family = "wasm")'.dependencies]
 gpui.workspace = true
