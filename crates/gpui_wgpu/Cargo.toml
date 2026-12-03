@@ -54,7 +54,7 @@ wgpu = { workspace = true, default-features = true }
 
 [target.'cfg(target_family = "wasm")'.dependencies]
 js-sys.workspace = true
-web-sys = { workspace = true, features = ["HtmlCanvasElement"] }
+web-sys = { workspace = true, features = ["HtmlCanvasElement", "ImageBitmap"] }
 
 [dev-dependencies]
 criterion.workspace = true

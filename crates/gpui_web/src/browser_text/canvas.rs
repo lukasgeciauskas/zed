@@ -3,6 +3,11 @@
 //! (Chrome's extended `TextMetrics`), `fillText` and `getImageData` for glyph images, and
 //! `FontFace` for the app's fonts. One `OffscreenCanvas` on the main thread, which draws with
 //! the document's fonts.
+//!
+//! Where the page's readback is randomized or blocked (a fingerprinting protection:
+//! Firefox's `privacy.resistFingerprinting`), `getImageData` gives noise, so a glyph is not
+//! read back: a snapshot of the canvas is staged for GPUI's atlas, which copies it into the
+//! glyph's tile on the GPU (`gpui_wgpu::stage_atlas_upload`).
 
 use anyhow::{Context as _, Result, anyhow, bail, ensure};
 use gpui::{Bounds, DevicePixels};
@@ -57,11 +62,20 @@ struct TextCanvas {
     font: String,
     rtl: Option<bool>,
     has_clusters: bool,
+    /// Whether `getImageData` returns what was drawn (a fingerprinting protection can
+    /// randomize it).
+    reads_back: bool,
+}
+
+/// A glyph image: its pixels, or staged for the atlas to copy from the canvas.
+pub(crate) enum Raster {
+    Pixels(Vec<u8>),
+    Staged,
 }
 
 impl TextCanvas {
     fn new() -> Result<Self> {
-        let canvas = OffscreenCanvas::new(1, 1)
+        let canvas = OffscreenCanvas::new(2, 1)
             .map_err(|error| anyhow!("creating the text OffscreenCanvas: {error:?}"))?;
         let options = js_sys::Object::new();
         // Every glyph image is read back for GPUI's atlas.
@@ -73,6 +87,14 @@ impl TextCanvas {
             .context("OffscreenCanvas 2D text is unavailable")?
             .dyn_into::<OffscreenCanvasRenderingContext2d>()
             .map_err(|error| anyhow!("unexpected OffscreenCanvas context: {error:?}"))?;
+        let reads_back = reads_back(&context);
+        if !reads_back {
+            log::warn!(
+                "the page's canvas readback is randomized or blocked (a fingerprinting protection): glyph images are copied to GPUI's atlas on the GPU"
+            );
+            // Before any atlas texture exists: the atlas makes them able to take the copies.
+            gpui_wgpu::enable_staged_atlas_uploads();
+        }
         context.set_text_align("left");
         context.set_text_baseline("alphabetic");
         context.set_fill_style_str("white");
@@ -87,6 +109,7 @@ impl TextCanvas {
             font: String::new(),
             rtl: None,
             has_clusters,
+            reads_back,
         })
     }
 
@@ -111,6 +134,18 @@ impl TextCanvas {
         }
         Ok(())
     }
+}
+
+/// Whether the 2D context reads back what it drew: one opaque black pixel beside a
+/// transparent one (a randomized readback misses with odds of one in 2^64). The canvas is
+/// left clear.
+fn reads_back(context: &OffscreenCanvasRenderingContext2d) -> bool {
+    context.clear_rect(0., 0., 2., 1.);
+    context.set_fill_style_str("black");
+    context.fill_rect(0., 0., 1., 1.);
+    let pixels = context.get_image_data(0., 0., 2., 1.);
+    context.clear_rect(0., 0., 2., 1.);
+    pixels.is_ok_and(|image| image.data().0 == [0, 0, 0, 255, 0, 0, 0, 0])
 }
 
 fn with_canvas<T>(operation: impl FnOnce(&mut TextCanvas) -> Result<T>) -> Result<T> {
@@ -233,7 +268,10 @@ pub(crate) fn font_box(css_font: &str) -> Result<(f32, f32)> {
 }
 
 /// Draws `text` into `bounds` (device pixels from the glyph's origin) and reads back its
-/// coverage, or its colors as BGRA for an emoji.
+/// coverage, or its colors as BGRA for an emoji. Where the page's readback cannot be
+/// trusted, a snapshot of the canvas is staged for the atlas instead (`Raster::Staged`):
+/// opaque with the coverage in its color channels, or the emoji's colors, in its top left
+/// corner.
 pub(crate) fn rasterize(
     css_font: &str,
     rtl: bool,
@@ -241,11 +279,11 @@ pub(crate) fn rasterize(
     bounds: Bounds<DevicePixels>,
     subpixel_offset: (f32, f32),
     color: bool,
-) -> Result<Vec<u8>> {
+) -> Result<Raster> {
     let width = u32::try_from(bounds.size.width.0).context("negative raster width")?;
     let height = u32::try_from(bounds.size.height.0).context("negative raster height")?;
     if width == 0 || height == 0 {
-        return Ok(Vec::new());
+        return Ok(Raster::Pixels(Vec::new()));
     }
     ensure!(
         width <= MAX_RASTER_DIMENSION && height <= MAX_RASTER_DIMENSION,
@@ -292,6 +330,33 @@ pub(crate) fn rasterize(
                 -f64::from(bounds.origin.y.0) + f64::from(subpixel_offset.1),
             )
             .map_err(|error| anyhow!("drawing text: {error:?}"))?;
+        if !canvas.reads_back {
+            if !color {
+                // Opaque with the coverage in every color channel (the monochrome atlas
+                // keeps red): white where the text is, over black. The text is still drawn
+                // in black first, for black's weight.
+                let (w, h) = (f64::from(width), f64::from(height));
+                set_composite(&canvas.context, "source-in")?;
+                canvas.context.set_fill_style_str("white");
+                canvas.context.fill_rect(0., 0., w, h);
+                set_composite(&canvas.context, "destination-over")?;
+                canvas.context.set_fill_style_str("black");
+                canvas.context.fill_rect(0., 0., w, h);
+                set_composite(&canvas.context, "source-over")?;
+            }
+            let image = canvas
+                .canvas
+                .transfer_to_image_bitmap()
+                .map_err(|error| anyhow!("taking the glyph image: {error:?}"))?;
+            // The canvas has a new, clear bitmap; its drawing state is set again before the
+            // next glyph.
+            canvas.font.clear();
+            canvas.rtl = None;
+            canvas.context.set_text_align("left");
+            canvas.context.set_text_baseline("alphabetic");
+            gpui_wgpu::stage_atlas_upload(image);
+            return Ok(Raster::Staged);
+        }
         let image = canvas
             .context
             .get_image_data(0., 0., f64::from(width), f64::from(height))
@@ -307,11 +372,19 @@ pub(crate) fn rasterize(
             for pixel in pixels.chunks_exact_mut(4) {
                 pixel.swap(0, 2);
             }
-            Ok(pixels)
+            Ok(Raster::Pixels(pixels))
         } else {
-            Ok(pixels.chunks_exact(4).map(|pixel| pixel[3]).collect())
+            Ok(Raster::Pixels(
+                pixels.chunks_exact(4).map(|pixel| pixel[3]).collect(),
+            ))
         }
     })
+}
+
+fn set_composite(context: &OffscreenCanvasRenderingContext2d, operation: &str) -> Result<()> {
+    context
+        .set_global_composite_operation(operation)
+        .map_err(|error| anyhow!("setting the canvas's compositing to {operation}: {error:?}"))
 }
 
 /// Adds a face to the document's fonts under `family` (an alias only GPUI's text uses),

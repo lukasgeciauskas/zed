@@ -27,6 +27,8 @@ browser-text = [
     "web-sys/FontFaceDescriptors",
     "web-sys/FontFaceLoadStatus",
     "web-sys/FontFaceSet",
+    # Glyph images copied to the atlas on the GPU where the page's readback is noise.
+    "web-sys/ImageBitmap",
     "web-sys/Performance",
 ]
 
