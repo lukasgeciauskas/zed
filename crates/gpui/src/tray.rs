@@ -11,7 +11,9 @@
 use std::{fmt, sync::Arc};
 
 use anyhow::{Context as _, Result, anyhow};
-use image::{ImageEncoder as _, RgbaImage, imageops::FilterType};
+#[cfg(not(target_family = "wasm"))]
+use image::ImageEncoder as _;
+use image::{RgbaImage, imageops::FilterType};
 
 use crate::SharedString;
 
@@ -94,12 +96,22 @@ impl TrayIconImage {
 
     /// A picture decoded from an image file's bytes: PNG, ICO (its largest picture), BMP, JPEG,
     /// GIF, WebP and the other formats GPUI decodes.
+    #[cfg(not(target_family = "wasm"))]
     pub fn from_bytes(bytes: &[u8]) -> Result<Self> {
         let decoded = image::load_from_memory(bytes)
             .context("failed to decode the tray icon")?
             .to_rgba8();
         let (width, height) = decoded.dimensions();
         Self::from_rgba(width, height, decoded.into_raw())
+    }
+
+    /// A picture decoded from an image file's bytes: not in a browser build, which has no tray
+    /// and links no image decoder (Astryx patch R58); [`Self::from_rgba`] takes its pixels.
+    #[cfg(target_family = "wasm")]
+    pub fn from_bytes(_bytes: &[u8]) -> Result<Self> {
+        Err(anyhow!(
+            "a browser build of GPUI decodes no image file for a tray icon"
+        ))
     }
 
     /// The width in pixels.
@@ -153,6 +165,7 @@ impl TrayIconImage {
     }
 
     /// The picture encoded as a PNG file.
+    #[cfg(not(target_family = "wasm"))]
     pub fn to_png(&self) -> Result<Vec<u8>> {
         let mut png = Vec::new();
         image::codecs::png::PngEncoder::new(&mut png)
@@ -164,6 +177,13 @@ impl TrayIconImage {
             )
             .context("failed to encode the tray icon")?;
         Ok(png)
+    }
+
+    /// The picture encoded as a PNG file: not in a browser build, which has no tray and links
+    /// no PNG codec (Astryx patch R58).
+    #[cfg(target_family = "wasm")]
+    pub fn to_png(&self) -> Result<Vec<u8>> {
+        Err(anyhow!("a browser build of GPUI encodes no PNG"))
     }
 }
 

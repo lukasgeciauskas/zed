@@ -6753,6 +6753,21 @@ impl Window {
                     Ok(Some((size, Cow::Owned(bytes))))
                 })?
         else {
+            // Astryx patch R58: a browser decodes an SVG asynchronously, so it may not be ready
+            // for this frame. The view that painted it is drawn again when the decode settles,
+            // once however often it paints meanwhile; nothing waits on a failed decode.
+            #[cfg(target_family = "wasm")]
+            {
+                let view = self.current_view();
+                if let Some(settled) = cx.svg_renderer.wait_for_decode(&params, data, view) {
+                    cx.spawn(async move |cx| {
+                        if settled.await.is_ok() {
+                            cx.update(|cx| cx.notify(view));
+                        }
+                    })
+                    .detach();
+                }
+            }
             return Ok(());
         };
         let content_mask = self.snapped_content_mask();

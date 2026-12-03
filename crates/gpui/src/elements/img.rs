@@ -2,14 +2,17 @@ use crate::{
     AnyElement, AnyImageCache, App, Asset, AssetLogger, Bounds, DefiniteLength, Element, ElementId,
     Entity, GlobalElementId, Hitbox, Image, ImageCache, InspectorElementId, InteractiveElement,
     Interactivity, LayoutId, Length, ObjectFit, Pixels, RenderImage, Resource, SharedString,
-    SharedUri, StyleRefinement, Styled, Task, Window, decode_gif_image, decode_static_image,
-    decode_webp_image, px,
+    SharedUri, StyleRefinement, Styled, SvgError, Task, Window, px,
 };
+#[cfg(not(target_family = "wasm"))]
+use crate::{decode_gif_image, decode_static_image, decode_webp_image};
 use anyhow::Result;
 
 use futures::Future;
 use gpui_util::ResultExt;
-use image::{ImageError, ImageFormat};
+use image::ImageError;
+#[cfg(not(target_family = "wasm"))]
+use image::ImageFormat;
 use scheduler::Instant;
 use std::{
     fs,
@@ -609,12 +612,24 @@ impl Asset for ImageDecoder {
     type Source = Arc<Image>;
     type Output = Result<Arc<RenderImage>, ImageCacheError>;
 
+    #[cfg(not(target_family = "wasm"))]
     fn load(
         source: Self::Source,
         cx: &mut App,
     ) -> impl Future<Output = Self::Output> + Send + 'static {
         let renderer = cx.svg_renderer();
         async move { source.to_image_data(renderer).map_err(Into::into) }
+    }
+
+    /// Astryx patch R58: in a browser the page decodes it, on its main thread.
+    #[cfg(target_family = "wasm")]
+    fn load(
+        source: Self::Source,
+        cx: &mut App,
+    ) -> impl Future<Output = Self::Output> + Send + 'static {
+        let decoded =
+            source.decode_in_browser(&cx.svg_renderer(), cx.foreground_executor().to_send());
+        async move { decoded.await.map_err(Into::into) }
     }
 }
 
@@ -635,6 +650,9 @@ impl Asset for ImageAssetLoader {
         // let scale_factor = cx.scale_factor();
         let svg_renderer = cx.svg_renderer();
         let asset_source = cx.asset_source().clone();
+        // Astryx patch R58: a browser build has the page decode it, on its main thread.
+        #[cfg(target_family = "wasm")]
+        let executor = cx.foreground_executor().to_send();
         async move {
             let bytes = match source.clone() {
                 Resource::Path(uri) => fs::read(uri.as_ref())?,
@@ -672,19 +690,36 @@ impl Asset for ImageAssetLoader {
                 }
             };
 
-            if let Ok(format) = image::guess_format(&bytes) {
-                let data = match format {
-                    ImageFormat::Gif => decode_gif_image(&bytes)?,
-                    ImageFormat::WebP => decode_webp_image(&bytes)?,
-                    _ => decode_static_image(&bytes, format)?,
-                };
+            #[cfg(not(target_family = "wasm"))]
+            let decoded: Result<Arc<RenderImage>, ImageCacheError> =
+                if let Ok(format) = image::guess_format(&bytes) {
+                    let data = match format {
+                        ImageFormat::Gif => decode_gif_image(&bytes)?,
+                        ImageFormat::WebP => decode_webp_image(&bytes)?,
+                        _ => decode_static_image(&bytes, format)?,
+                    };
 
-                Ok(Arc::new(RenderImage::new(data)))
-            } else {
-                svg_renderer
-                    .render_single_frame(&bytes, 1.0)
-                    .map_err(Into::into)
-            }
+                    Ok(Arc::new(RenderImage::new(data)))
+                } else {
+                    svg_renderer
+                        .render_single_frame(&bytes, 1.0)
+                        .map_err(Into::into)
+                };
+            // `createImageBitmap` for what `image` recognizes, an `<img>` for SVG.
+            #[cfg(target_family = "wasm")]
+            let decoded: Result<Arc<RenderImage>, ImageCacheError> =
+                if image::guess_format(&bytes).is_ok() {
+                    crate::web_image::decode_frames_on_main_thread(executor, bytes)
+                        .await
+                        .map(|frames| Arc::new(RenderImage::new(frames)))
+                        .map_err(Into::into)
+                } else {
+                    svg_renderer
+                        .render_single_frame_async(executor, bytes, 1.0)
+                        .await
+                        .map_err(Into::into)
+                };
+            decoded
         }
     }
 }
@@ -714,9 +749,10 @@ pub enum ImageCacheError {
     /// An error that occurred while processing an image.
     #[error("image error: {0}")]
     Image(Arc<ImageError>),
-    /// An error that occurred while processing an SVG.
+    /// An error that occurred while processing an SVG (usvg's natively; Astryx patch R58 gives a
+    /// browser build its own).
     #[error("svg error: {0}")]
-    Usvg(Arc<usvg::Error>),
+    Usvg(Arc<SvgError>),
 }
 
 impl From<anyhow::Error> for ImageCacheError {
@@ -731,8 +767,8 @@ impl From<io::Error> for ImageCacheError {
     }
 }
 
-impl From<usvg::Error> for ImageCacheError {
-    fn from(value: usvg::Error) -> Self {
+impl From<SvgError> for ImageCacheError {
+    fn from(value: SvgError) -> Self {
         Self::Usvg(Arc::new(value))
     }
 }
