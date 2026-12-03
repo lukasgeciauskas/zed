@@ -67,6 +67,9 @@ mod text_system;
 mod tray;
 mod util;
 mod view;
+/// Astryx patch R58: pictures decoded and drawn by the page in a browser build.
+#[cfg(target_family = "wasm")]
+mod web_image;
 mod window;
 
 #[cfg(feature = "profiler")]

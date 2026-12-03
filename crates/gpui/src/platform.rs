@@ -45,18 +45,22 @@ use crate::{
     ShapedRun, SharedString, Size, SvgRenderer, SystemWindowTab, Task, Window, WindowControlArea,
     hash, point, px, size,
 };
+#[cfg(not(target_family = "wasm"))]
+use anyhow::Context as _;
+use anyhow::Result;
 #[cfg(any(target_os = "linux", target_os = "freebsd"))]
 use anyhow::bail;
-use anyhow::{Context as _, Result};
 use async_task::Runnable;
 use collections::FxHashMap;
 use futures::channel::oneshot;
-#[cfg(feature = "image-formats")]
+#[cfg(all(feature = "image-formats", not(target_family = "wasm")))]
 use image::Rgba;
 #[cfg(any(test, feature = "test-support", feature = "bench-support"))]
 use image::RgbaImage;
-#[cfg(feature = "image-formats")]
+#[cfg(all(feature = "image-formats", not(target_family = "wasm")))]
 use image::codecs::{gif::GifDecoder, webp::WebPDecoder};
+// Astryx patch R58: a browser build has the page decode images (`crate::web_image`).
+#[cfg(not(target_family = "wasm"))]
 use image::{DynamicImage, Frame};
 use raw_window_handle::{HasDisplayHandle, HasWindowHandle};
 use scheduler::Instant;
@@ -68,6 +72,7 @@ use smallvec::SmallVec;
 use std::borrow::Cow;
 use std::collections::hash_map::Entry;
 use std::hash::{Hash, Hasher};
+#[cfg(not(target_family = "wasm"))]
 use std::io::Cursor;
 use std::ops;
 use std::time::Duration;
@@ -3696,6 +3701,7 @@ pub struct Image {
     pub id: u64,
 }
 
+#[cfg(not(target_family = "wasm"))]
 pub(crate) fn decode_static_image(
     bytes: &[u8],
     format: image::ImageFormat,
@@ -3706,6 +3712,7 @@ pub(crate) fn decode_static_image(
     decode_static_image_from_decoder(decoder)
 }
 
+#[cfg(not(target_family = "wasm"))]
 pub(crate) fn decode_static_image_from_decoder(
     mut decoder: impl image::ImageDecoder,
 ) -> Result<SmallVec<[Frame; 1]>> {
@@ -3723,7 +3730,7 @@ pub(crate) fn decode_static_image_from_decoder(
     Ok(SmallVec::from_elem(Frame::new(data), 1))
 }
 
-#[cfg(feature = "image-formats")]
+#[cfg(all(feature = "image-formats", not(target_family = "wasm")))]
 fn decode_animated_frames<'a>(
     decoder: impl image::AnimationDecoder<'a>,
     format_name: &str,
@@ -3752,25 +3759,25 @@ fn decode_animated_frames<'a>(
     Ok(frames)
 }
 
-#[cfg(feature = "image-formats")]
+#[cfg(all(feature = "image-formats", not(target_family = "wasm")))]
 pub(crate) fn decode_gif_image(bytes: &[u8]) -> Result<SmallVec<[Frame; 1]>> {
     let decoder = GifDecoder::new(Cursor::new(bytes))?;
     decode_animated_frames(decoder, "GIF")
 }
 
 /// Astryx patch R49: without `image-formats` no GIF decoder is built.
-#[cfg(not(feature = "image-formats"))]
+#[cfg(not(any(feature = "image-formats", target_family = "wasm")))]
 pub(crate) fn decode_gif_image(_bytes: &[u8]) -> Result<SmallVec<[Frame; 1]>> {
     anyhow::bail!("this build of GPUI decodes PNG only: GIF needs its `image-formats` feature")
 }
 
 /// Astryx patch R49: without `image-formats` no WebP decoder is built.
-#[cfg(not(feature = "image-formats"))]
+#[cfg(not(any(feature = "image-formats", target_family = "wasm")))]
 pub(crate) fn decode_webp_image(_bytes: &[u8]) -> Result<SmallVec<[Frame; 1]>> {
     anyhow::bail!("this build of GPUI decodes PNG only: WebP needs its `image-formats` feature")
 }
 
-#[cfg(feature = "image-formats")]
+#[cfg(all(feature = "image-formats", not(target_family = "wasm")))]
 pub(crate) fn decode_webp_image(bytes: &[u8]) -> Result<SmallVec<[Frame; 1]>> {
     let mut decoder = WebPDecoder::new(Cursor::new(bytes))?;
 
@@ -3843,6 +3850,7 @@ impl Image {
     }
 
     /// Convert the clipboard image to an `ImageData` object.
+    #[cfg(not(target_family = "wasm"))]
     pub fn to_image_data(&self, svg_renderer: SvgRenderer) -> Result<Arc<RenderImage>> {
         let frames = match self.format {
             ImageFormat::Gif => decode_gif_image(&self.bytes)?,
@@ -3861,6 +3869,44 @@ impl Image {
         };
 
         Ok(Arc::new(RenderImage::new(frames)))
+    }
+
+    /// Convert the clipboard image to an `ImageData` object.
+    ///
+    /// Not in a browser build (Astryx patch R58), where the page decodes images, which takes a
+    /// while: draw the image with `img()` (an [`ImageSource::Image`]), whose loader awaits it.
+    #[cfg(target_family = "wasm")]
+    pub fn to_image_data(&self, _svg_renderer: SvgRenderer) -> Result<Arc<RenderImage>> {
+        anyhow::bail!(
+            "a browser decodes images asynchronously: draw this {} image with img(), whose loader \
+             awaits the page's decode",
+            self.format.extension()
+        )
+    }
+
+    /// Astryx patch R58: what [`Self::to_image_data`] gives natively, decoded by the page on
+    /// its main thread (`createImageBitmap`, or an `<img>` for SVG).
+    #[cfg(target_family = "wasm")]
+    pub(crate) fn decode_in_browser(
+        &self,
+        svg_renderer: &SvgRenderer,
+        executor: crate::SendForegroundExecutor,
+    ) -> impl Future<Output = Result<Arc<RenderImage>>> + Send + use<> {
+        use futures::{FutureExt as _, future::Either};
+
+        let bytes = self.bytes.clone();
+        if self.format == ImageFormat::Svg {
+            Either::Left(
+                svg_renderer
+                    .render_single_frame_async(executor, bytes, 1.0)
+                    .map(|image| image.map_err(Into::into)),
+            )
+        } else {
+            Either::Right(
+                crate::web_image::decode_frames_on_main_thread(executor, bytes)
+                    .map(|frames| frames.map(|frames| Arc::new(RenderImage::new(frames)))),
+            )
+        }
     }
 
     /// Get the format of the clipboard image
