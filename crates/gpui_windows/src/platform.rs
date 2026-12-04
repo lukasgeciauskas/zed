@@ -96,6 +96,11 @@ pub struct WindowsPlatform {
     system_notifications: RefCell<SystemNotificationState>,
     /// The tray icon (Astryx patch R47).
     tray: RefCell<WindowsTray>,
+    /// The DirectX devices, being made on a thread of their own since the platform was created
+    /// (Astryx patch R66). Making them is most of a windowed app's start (100 to 135 ms
+    /// in NVIDIA's driver on the dev machine), and the rest of the platform's start runs beside it
+    /// until `attach_gpu` takes them.
+    pending_devices: RefCell<Option<std::thread::JoinHandle<Result<DirectXDevices>>>>,
 }
 
 pub(crate) struct WindowsPlatformInner {
@@ -203,6 +208,16 @@ impl Drop for PowerRequest {
 
 impl WindowsPlatform {
     pub fn new(headless: bool) -> Result<Self> {
+        // Astryx patch R66: the devices first, on a thread of their own; a platform made
+        // headless never draws, so it makes none.
+        let pending_devices = if headless {
+            None
+        } else {
+            std::thread::Builder::new()
+                .name("DirectXDevices".to_owned())
+                .spawn(DirectXDevices::new)
+                .log_err()
+        };
         unsafe {
             OleInitialize(None).context("unable to initialize Windows OLE")?;
         }
@@ -312,6 +327,7 @@ impl WindowsPlatform {
             app_identity: RefCell::new(None),
             system_notifications: RefCell::new(system_notifications),
             tray: RefCell::new(WindowsTray::new()),
+            pending_devices: RefCell::new(pending_devices),
         })
     }
 
@@ -427,19 +443,43 @@ impl WindowsPlatform {
             .take()
             .unwrap_or_else(|| WindowingRequest::Windowed(GraphicalEnvironment::detect()));
         let WindowingRequest::Windowed(environment) = request else {
+            // Starting headless: the devices made beforehand go unused.
+            self.pending_devices.borrow_mut().take();
             return;
         };
         if let Err(error) = check_can_show_windows(&environment) {
             log::info!("starting headless: {error:#}");
+            self.pending_devices.borrow_mut().take();
             return;
         }
         self.attach_gpu()
             .unwrap_or_else(|error| panic!("failed to initialize DirectX: {error:#}"));
     }
 
+    /// The devices the thread started in `new` made, waiting for them: `None` once taken
+    /// (Astryx patch R66).
+    fn take_pending_devices(&self) -> Option<Result<DirectXDevices>> {
+        let thread = self.pending_devices.borrow_mut().take()?;
+        Some(
+            thread
+                .join()
+                .unwrap_or_else(|_| Err(anyhow!("the thread making the DirectX devices panicked"))),
+        )
+    }
+
     /// Creates the DirectX devices that windows draw with, and starts vsync.
     fn attach_gpu(&self) -> Result<()> {
-        let devices = DirectXDevices::new().context("Creating DirectX devices")?;
+        let devices = match self.take_pending_devices() {
+            Some(Ok(devices)) => devices,
+            pending => {
+                if let Some(Err(error)) = pending {
+                    log::warn!(
+                        "making the DirectX devices beforehand failed, trying again: {error:#}"
+                    );
+                }
+                DirectXDevices::new().context("Creating DirectX devices")?
+            }
+        };
         *self.inner.state.directx_devices.borrow_mut() = Some(devices);
         self.begin_vsync_thread();
         self.watch_cloaking();
@@ -2155,7 +2195,67 @@ mod tests {
     };
     use windows::core::{PCWSTR, PWSTR};
 
-    use super::{encode_restart_arguments, username_and_password};
+    use super::{WindowsPlatform, encode_restart_arguments, username_and_password};
+
+    /// Astryx patch R66: a windowed platform makes its DirectX devices on a thread of its own
+    /// as it starts, and they serve the main thread; a headless platform makes none.
+    #[test]
+    fn a_windowed_platform_makes_its_devices_beside_its_start() {
+        use windows::Win32::Graphics::Direct3D11::{
+            D3D11_BIND_RENDER_TARGET, D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT,
+        };
+        use windows::Win32::Graphics::Dxgi::Common::{
+            DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC,
+        };
+
+        let platform = WindowsPlatform::new(false).unwrap();
+        let pending = platform
+            .take_pending_devices()
+            .expect("a windowed platform makes its devices beforehand");
+        assert!(platform.take_pending_devices().is_none(), "taken once");
+        match pending {
+            Ok(devices) => {
+                // Made on the other thread, used on this one: a render target, cleared.
+                let description = D3D11_TEXTURE2D_DESC {
+                    Width: 8,
+                    Height: 8,
+                    MipLevels: 1,
+                    ArraySize: 1,
+                    Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                    SampleDesc: DXGI_SAMPLE_DESC {
+                        Count: 1,
+                        Quality: 0,
+                    },
+                    Usage: D3D11_USAGE_DEFAULT,
+                    BindFlags: D3D11_BIND_RENDER_TARGET.0 as u32,
+                    ..Default::default()
+                };
+                let mut texture = None;
+                unsafe {
+                    devices
+                        .device
+                        .CreateTexture2D(&description, None, Some(&mut texture))
+                        .unwrap();
+                    let mut view = None;
+                    devices
+                        .device
+                        .CreateRenderTargetView(texture.as_ref().unwrap(), None, Some(&mut view))
+                        .unwrap();
+                    devices
+                        .device_context
+                        .ClearRenderTargetView(view.as_ref().unwrap(), &[0.0, 0.5, 1.0, 1.0]);
+                    devices.device_context.Flush();
+                }
+            }
+            // No adapter at all (a session without graphics): the platform would try again
+            // in `attach_gpu` and report it there.
+            Err(error) => eprintln!("skipped, no DirectX here: {error:#}"),
+        }
+        drop(platform);
+
+        let headless = WindowsPlatform::new(true).unwrap();
+        assert!(headless.take_pending_devices().is_none());
+    }
 
     #[test]
     fn test_read_credential_with_username() {
