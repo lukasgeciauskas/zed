@@ -1812,6 +1812,16 @@ pub trait PlatformTextSystem: Send + Sync {
     fn glyph_dilation_for_color(&self, _color: Hsla) -> u8 {
         0
     }
+    /// Astryx patch R61: the glyph ids this system has forgotten since it was last asked, for
+    /// a system whose ids name what it was given (gpui_web's browser text, whose pseudo-glyphs
+    /// are clusters of text) rather than a font's own glyphs. GPUI asks at the start of each
+    /// window's frame, when no layout in progress holds an id, and drops what it is told from
+    /// its raster bounds, the window's atlas and every line layout. An id it has handed out
+    /// must never name other text later, and `rasterize_glyph` must know every id it has not
+    /// reported. A system whose ids are a font's own glyphs forgets none.
+    fn forget_unused_glyphs(&self) -> Vec<(FontId, GlyphId)> {
+        Vec::new()
+    }
 }
 
 #[expect(missing_docs)]
@@ -3902,10 +3912,9 @@ impl Image {
                     .map(|image| image.map_err(Into::into)),
             )
         } else {
-            Either::Right(
-                crate::web_image::decode_frames_on_main_thread(executor, bytes)
-                    .map(|frames| frames.map(|frames| Arc::new(RenderImage::new(frames)))),
-            )
+            Either::Right(crate::web_image::decode_image_on_main_thread(
+                executor, bytes,
+            ))
         }
     }
 

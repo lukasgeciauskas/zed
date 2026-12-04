@@ -4,6 +4,7 @@
 //! values (R53) and letter spacing (R38) read. Directions come from the Unicode bidi
 //! algorithm here, so each piece the page measures has one direction and one font.
 
+pub(crate) use super::glyphs::EMPTY_GLYPH;
 use crate::canvas_fallback::classify_canvas_fallback;
 use gpui::{FontId, FontRun, GlyphId, LineLayout, Pixels, ShapedGlyph, ShapedRun, point, px};
 use std::ops::Range;
@@ -11,25 +12,23 @@ use unicode_bidi::BidiInfo;
 use unicode_script::{Script, UnicodeScript as _};
 use unicode_segmentation::UnicodeSegmentation as _;
 
-/// The pseudo-glyph of a cluster drawn by another one's image (inside a word drawn whole):
-/// it keeps its place and index and draws nothing.
-pub(crate) const EMPTY_GLYPH: GlyphId = GlyphId(u32::MAX);
-
 /// A unit measured by prefixes is cut after this many clusters, which keeps the prefix
 /// measurement of a long word linear (positions across a cut lose only kerning).
 const MAX_UNIT_CLUSTERS: usize = 24;
 
-/// How lines are measured and drawn.
+/// How lines are measured.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub(crate) struct LayoutOptions {
-    /// Each word is one image (so its contextual forms and ligatures are the page's), not
-    /// each cluster. Letter-spaced text (a font with its ligatures off) is drawn by cluster
-    /// either way.
-    pub(crate) word_images: bool,
     /// Positions come from the page's text clusters (`TextMetrics.getTextClusters`), where
     /// it has them, instead of from measured prefixes.
     pub(crate) browser_clusters: bool,
 }
+
+/// Characters of the code symbols a monospaced font may join by context (JetBrains Mono's
+/// `->`, `!=`, `=>`, `::`, `</`, `|>`, `//`): a run of two or more is drawn as one image
+/// in such a font (R61), so its contextual forms are the page's. A monospaced font's clusters
+/// keep their places either way.
+const CODE_SYMBOLS: &[u8] = b"!#$%&()*+-./:;<=>?@[\\]^_{|}~";
 
 /// A piece of text the page measured as its own clusters: its byte range in the measured
 /// text and its left edge.
@@ -61,9 +60,10 @@ pub(crate) trait Measure {
     fn glyph(&mut self, font: FontId, text: &str, rtl: bool, color: bool) -> GlyphId;
     /// The font's ascent and descent at this size, both positive.
     fn line_metrics(&mut self, font: FontId, font_size: Pixels) -> (f32, f32);
-    /// Whether this font draws cluster by cluster even when words are images: its optional
-    /// ligatures are off, as GPUI asks for letter-spaced text (R38), whose clusters move.
-    fn draws_clusters(&mut self, font: FontId) -> bool;
+    /// Whether runs of code symbols are drawn whole in this font (R61): a monospaced font
+    /// that is not letter-spaced (GPUI turns ligatures off for letter-spaced text, R38, whose
+    /// clusters move).
+    fn draws_symbol_runs(&mut self, font: FontId) -> bool;
 }
 
 /// Lays a line out: bidi runs in visual order, each split by font, each piece measured.
@@ -247,7 +247,7 @@ fn layout_piece(
         )
     };
 
-    let word_images = options.word_images && !measure.draws_clusters(font);
+    let symbol_runs = !rtl && measure.draws_symbol_runs(font);
     let mut emit = |cluster: usize, glyph: GlyphId, left: f32, is_emoji: bool| {
         out.push((
             font,
@@ -270,9 +270,7 @@ fn layout_piece(
         } else {
             unit.clusters.clone().collect()
         };
-        let whole = unit.kind == UnitKind::Joined
-            || (unit.kind == UnitKind::Plain && word_images && unit.clusters.len() > 1);
-        if whole {
+        if unit.kind == UnitKind::Joined {
             // The leftmost cluster carries the unit's image, drawn from the unit's left edge.
             let unit_text =
                 &piece[clusters[unit.clusters.start].start..clusters[unit.clusters.end - 1].end];
@@ -291,7 +289,34 @@ fn layout_piece(
             }
             continue;
         }
-        for cluster in order {
+        let mut order = order.into_iter().peekable();
+        while let Some(cluster) = order.next() {
+            // A run of code symbols in a monospaced font (left to right, each its own group):
+            // one image on its first cluster.
+            let alone = |cluster: usize| {
+                group[cluster] == cluster
+                    && group_end[cluster] == cluster + 1
+                    && is_code_symbol(&piece[clusters[cluster].clone()])
+            };
+            if symbol_runs && unit.kind == UnitKind::Plain && alone(cluster) {
+                let mut end = cluster + 1;
+                while order.next_if(|next| *next == end && alone(*next)).is_some() {
+                    end += 1;
+                }
+                if end - cluster > 1 {
+                    let run = &piece[clusters[cluster].start..clusters[end - 1].end];
+                    emit(
+                        cluster,
+                        measure.glyph(font, run, false, false),
+                        lefts[cluster],
+                        false,
+                    );
+                    for inside in cluster + 1..end {
+                        emit(inside, EMPTY_GLYPH, lefts[inside], false);
+                    }
+                    continue;
+                }
+            }
             let is_emoji = unit.kind == UnitKind::Emoji;
             let glyph = if group[cluster] != cluster {
                 EMPTY_GLYPH
@@ -303,6 +328,11 @@ fn layout_piece(
         }
     }
     width
+}
+
+/// A cluster of one code symbol (`CODE_SYMBOLS`).
+fn is_code_symbol(cluster: &str) -> bool {
+    matches!(cluster.as_bytes(), [byte] if CODE_SYMBOLS.contains(byte))
 }
 
 /// Splits a piece's clusters into units: a word ends after its spaces; an emoji, an
@@ -500,7 +530,7 @@ mod tests {
         glyphs: HashMap<(String, bool, bool), GlyphId>,
         prefix_calls: usize,
         clusters: Option<Vec<BrowserCluster>>,
-        per_cluster_fonts: Vec<FontId>,
+        symbol_run_fonts: Vec<FontId>,
     }
 
     impl Fake {
@@ -559,8 +589,8 @@ mod tests {
         fn line_metrics(&mut self, font: FontId, _: Pixels) -> (f32, f32) {
             (8. + font.0 as f32, 2.)
         }
-        fn draws_clusters(&mut self, font: FontId) -> bool {
-            self.per_cluster_fonts.contains(&font)
+        fn draws_symbol_runs(&mut self, font: FontId) -> bool {
+            self.symbol_run_fonts.contains(&font)
         }
     }
 
@@ -698,22 +728,42 @@ mod tests {
     }
 
     #[test]
-    fn word_images_unless_the_font_draws_clusters() {
-        let options = LayoutOptions {
-            word_images: true,
-            browser_clusters: false,
-        };
-        let mut fake = Fake::default();
-        let (_, glyphs) = lay("ab cd", &[run(5, 0)], &mut fake, options);
-        let names: Vec<_> = glyphs.iter().map(|g| g.0.as_str()).collect();
-        assert_eq!(names, vec!["ab ", "·", "·", "cd", "·"]);
+    fn code_symbol_runs_are_whole_in_a_font_that_draws_them() {
+        let text = "a->b != c(); -1.5";
         let mut fake = Fake {
-            per_cluster_fonts: vec![FontId(0)],
+            symbol_run_fonts: vec![FontId(0)],
             ..Fake::default()
         };
-        let (_, glyphs) = lay("ab cd", &[run(5, 0)], &mut fake, options);
+        let (layout, glyphs) = lay(
+            text,
+            &[run(text.len(), 0)],
+            &mut fake,
+            LayoutOptions::default(),
+        );
         let names: Vec<_> = glyphs.iter().map(|g| g.0.as_str()).collect();
-        assert_eq!(names, vec!["a", "b", " ", "c", "d"]);
+        assert_eq!(
+            names,
+            vec![
+                "a", "->", "·", "b", " ", "!=", "·", " ", "c", "();", "·", "·", " ", "-", "1", ".",
+                "5"
+            ]
+        );
+        // Every cluster keeps its index and place.
+        assert_eq!(
+            glyphs.iter().map(|g| g.1).collect::<Vec<_>>(),
+            (0..text.len()).collect::<Vec<_>>()
+        );
+        assert!(glyphs.windows(2).all(|pair| pair[1].2 - pair[0].2 == 10.));
+        assert_eq!(layout.width, px(170.));
+        // Other fonts draw each cluster.
+        let mut fake = Fake::default();
+        let (_, glyphs) = lay(
+            text,
+            &[run(text.len(), 0)],
+            &mut fake,
+            LayoutOptions::default(),
+        );
+        assert!(glyphs.iter().all(|g| g.0 != "·"));
     }
 
     #[test]
@@ -729,7 +779,6 @@ mod tests {
     #[test]
     fn browser_clusters_place_glyphs_and_group_ligatures() {
         let options = LayoutOptions {
-            word_images: false,
             browser_clusters: true,
         };
         // The page's clusters of "fia": a ligature "fi" at 0 and "a" at 12.
@@ -764,6 +813,170 @@ mod tests {
         );
         assert!(layout.runs.is_empty());
         assert_eq!(layout.len, 3);
+    }
+
+    /// R61: a page whose text keeps changing lays out far more distinct clusters than the glyph
+    /// table keeps. Run through GPUI's caches as GPUI runs them (line layouts kept while used,
+    /// an atlas keyed by font, id and subpixel offset, the table asked to forget at each
+    /// frame's start, and what it forgot dropped from both), every line still draws its own
+    /// text from its glyphs' images, at its own places, `rasterize_glyph` is never asked for
+    /// an id whose text is gone, and the table stays bounded.
+    #[test]
+    fn a_stream_of_new_text_stays_right_through_a_bounded_glyph_table() {
+        use super::super::glyphs::GlyphTable;
+
+        /// The page as `Fake` measures it, with glyphs from the real table.
+        struct Page {
+            table: GlyphTable,
+        }
+        impl Measure for Page {
+            fn width(&mut self, _: FontId, _: Pixels, text: &str, _: bool) -> f32 {
+                Fake::advance(text)
+            }
+            fn prefix_widths(
+                &mut self,
+                _: FontId,
+                _: Pixels,
+                text: &str,
+                ends: &[usize],
+                _: bool,
+            ) -> Vec<f32> {
+                ends.iter()
+                    .map(|end| Fake::advance(&text[..*end]))
+                    .collect()
+            }
+            fn clusters(
+                &mut self,
+                _: FontId,
+                _: Pixels,
+                _: &str,
+                _: bool,
+            ) -> Option<(f32, Vec<BrowserCluster>)> {
+                None
+            }
+            fn glyph(&mut self, font: FontId, text: &str, rtl: bool, color: bool) -> GlyphId {
+                self.table.intern(font, text, rtl, color)
+            }
+            fn line_metrics(&mut self, _: FontId, _: Pixels) -> (f32, f32) {
+                (8., 2.)
+            }
+            fn draws_symbol_runs(&mut self, font: FontId) -> bool {
+                font == FontId(1)
+            }
+        }
+
+        // A small random source, so the stream is the same every run.
+        let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+        let mut next = move |below: usize| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed % below as u64) as usize
+        };
+        const CAPACITY: usize = 64;
+        let mut page = Page {
+            table: GlyphTable::new(CAPACITY),
+        };
+        // GPUI's caches: line layouts by text and font, and atlas tiles holding the text they
+        // were drawn from.
+        let mut lines: HashMap<(String, usize), LineLayout> = HashMap::new();
+        let mut atlas: HashMap<(FontId, GlyphId, usize), String> = HashMap::new();
+        let mut distinct = std::collections::HashSet::new();
+        let (mut collections, mut most) = (0, 0);
+        let marks = ["\u{301}", "\u{308}", "\u{323}"];
+        let arabic = [
+            '\u{628}', '\u{62a}', '\u{643}', '\u{644}', '\u{645}', '\u{646}',
+        ];
+        for frame in 0..600 {
+            let forgotten = page.table.collect();
+            if !forgotten.is_empty() {
+                collections += 1;
+                atlas.retain(|(font, id, _), _| !forgotten.contains(&(*font, *id)));
+                lines.clear();
+            }
+            // A label that never changes, a price ticking, a word with a new mark, a new
+            // Arabic word, and code in the monospaced font (FontId(1)).
+            let price = format!("{}.{:02} +{}%", 1000 + frame * 7, next(100), next(10));
+            let accented = format!("x{}{}y", ['a', 'e', 'o', 'u'][next(4)], marks[next(3)]);
+            let word: String = (0..3 + next(3))
+                .map(|_| arabic[next(arabic.len())])
+                .collect();
+            let code = format!(
+                "a{}b",
+                ["->", "!=", "=>", "::", "<=", "|>"][next(6)].repeat(1 + next(3))
+            );
+            // And lines kept for a while (GPUI keeps their layouts, which hold their ids).
+            let heading: String = (0..4)
+                .map(|n| arabic[(frame / 50 + n) % arabic.len()])
+                .collect();
+            let snippet = format!("fn f() -> u{} {{ x != y }}", frame / 37);
+            let shown = [
+                ("Balance".to_string(), 0),
+                (price, 0),
+                (accented, 0),
+                (format!("{word} {}", next(1000)), 0),
+                (code, 1),
+                (heading, 0),
+                (snippet, 1),
+            ];
+            for (text, font) in &shown {
+                let layout = lines.entry((text.clone(), *font)).or_insert_with(|| {
+                    layout_line(
+                        text,
+                        px(10.),
+                        &[run(text.len(), *font)],
+                        &mut page,
+                        LayoutOptions::default(),
+                    )
+                });
+                // Paint: each glyph's image from the atlas, or drawn (and kept) when missing,
+                // at a subpixel offset that moves with the frame.
+                let mut drawn = Vec::new();
+                for shaped in layout.runs.iter().flat_map(|run| &run.glyphs) {
+                    if shaped.id == EMPTY_GLYPH {
+                        continue;
+                    }
+                    let key = (FontId(*font), shaped.id, frame % 4);
+                    let image = atlas.entry(key).or_insert_with(|| {
+                        let glyph = page
+                            .table
+                            .get(FontId(*font), shaped.id)
+                            .expect("rasterize_glyph asked for an id whose text is gone");
+                        if glyph.text.chars().count() > 1 {
+                            distinct.insert(glyph.text.to_string());
+                        }
+                        glyph.text.into_owned()
+                    });
+                    drawn.push((shaped.index, f32::from(shaped.position.x), image.clone()));
+                }
+                // The images, in logical order, are the line's text; places are each cluster's.
+                drawn.sort_by_key(|(index, _, _)| *index);
+                let rebuilt: String = drawn.iter().map(|(_, _, image)| image.as_str()).collect();
+                assert_eq!(&rebuilt, text, "frame {frame}");
+                let rtl = text.chars().any(|c| ('\u{600}'..'\u{700}').contains(&c));
+                if !rtl {
+                    for (index, x, _) in &drawn {
+                        let expected = Fake::advance(&text[..*index]);
+                        assert_eq!(*x, expected, "{text:?} at {index}");
+                    }
+                }
+                assert_eq!(layout.width, px(Fake::advance(text)));
+            }
+            most = most.max(page.table.len());
+            // Lines not shown this frame leave GPUI's cache.
+            lines.retain(|key, _| {
+                shown
+                    .iter()
+                    .any(|(text, font)| (text, *font) == (&key.0, key.1))
+            });
+        }
+        assert!(
+            distinct.len() > 8 * CAPACITY,
+            "only {} distinct texts",
+            distinct.len()
+        );
+        assert!(collections > 5, "only {collections} collections");
+        assert!(most <= CAPACITY + 20, "the table grew to {most}");
     }
 
     #[test]

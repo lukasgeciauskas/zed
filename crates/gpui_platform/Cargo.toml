@@ -22,6 +22,8 @@ multithreaded = ["gpui_web/multithreaded"]
 webgl = ["gpui_web/webgl"]
 # Astryx patch R59: text shaped and drawn by the browser (gpui_web's `browser-text`).
 browser-text = ["gpui_web/browser-text"]
+# Astryx patch R61: the browser text system's counters (`window.__gpuiTextStats()`), for measuring.
+browser-text-stats = ["gpui_web/browser-text-stats"]
 bench-support = ["gpui/bench-support", "gpui_macos/bench-support", "gpui_wgpu/bench-support"]
 font-kit = ["gpui_macos/font-kit"]
 inspector = ["gpui/inspector"]

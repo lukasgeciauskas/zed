@@ -22,61 +22,19 @@ fn etagere_point_to_device(point: etagere::Point) -> Point<DevicePixels> {
 
 pub struct WgpuAtlas(Mutex<AtlasState<WgpuAtlasTextures>>);
 
-/// Astryx patch R59: atlas tiles the page draws, copied into the atlas on the GPU.
-///
-/// A page whose canvas readback is randomized or blocked (Firefox's
-/// `privacy.resistFingerprinting`, on in Tor Browser, Mullvad Browser and LibreWolf) gets
-/// noise from `getImageData`, and from WebGL's `readPixels`; an image uploaded to a
-/// texture is not touched. gpui_web's browser text system then turns staged uploads on
-/// before any atlas texture exists, draws each glyph on its canvas and stages a snapshot of
-/// it (an `ImageBitmap`) here in place of reading it back (its builder returns no bytes),
-/// and the atlas copies the snapshot's top left corner into the new tile
-/// (`copy_external_image_to_texture`). A snapshot, not the canvas: WebGL2 runs the copy
-/// when the queue is submitted, after the canvas has drawn the frame's other glyphs.
+// Astryx patches R60 and R61: tiles the page draws are staged for the atlas instead of read
+// back (`gpui::atlas_staging`): a snapshot copied into the tile on the GPU where the page's
+// readback is noise, or bytes handed over when the frame's tiles are uploaded.
 #[cfg(target_family = "wasm")]
-mod staged {
-    use std::cell::RefCell;
-    use std::sync::atomic::{AtomicBool, Ordering};
-
-    static ENABLED: AtomicBool = AtomicBool::new(false);
-
-    thread_local! {
-        static NEXT: RefCell<Option<StagedUpload>> = const { RefCell::new(None) };
-    }
-
-    pub(super) struct StagedUpload {
-        pub(super) image: web_sys::ImageBitmap,
-    }
-
-    pub(super) fn enabled() -> bool {
-        ENABLED.load(Ordering::Relaxed)
-    }
-
-    /// Atlas textures made from now on take copies from a canvas (they are render
-    /// attachments too, as `copyExternalImageToTexture` requires).
-    pub fn enable_staged_atlas_uploads() {
-        ENABLED.store(true, Ordering::Relaxed);
-    }
-
-    /// The next tile the atlas makes from no bytes is the top left corner of `image`, as
-    /// large as the tile, its alpha not premultiplied: opaque with the coverage in red for
-    /// a monochrome tile, the colors for a polychrome one.
-    pub fn stage_atlas_upload(image: web_sys::ImageBitmap) {
-        NEXT.with(|next| *next.borrow_mut() = Some(StagedUpload { image }));
-    }
-
-    pub(super) fn take() -> Option<StagedUpload> {
-        NEXT.with(|next| next.borrow_mut().take())
-    }
-}
-
-#[cfg(target_family = "wasm")]
-pub use staged::{enable_staged_atlas_uploads, stage_atlas_upload};
+use gpui::atlas_staging::{self, StagedUpload};
 
 struct PendingUpload {
     id: AtlasTextureId,
     bounds: Bounds<DevicePixels>,
     data: Vec<u8>,
+    /// Astryx patch R61: bytes the page hands over at upload time (`data` is empty).
+    #[cfg(target_family = "wasm")]
+    deferred: Option<u64>,
 }
 
 struct WgpuAtlasTextures {
@@ -182,13 +140,21 @@ impl AtlasBackend for WgpuAtlasTextures {
         size: Size<DevicePixels>,
         bytes: &[u8],
     ) -> Result<AtlasTile> {
-        // Astryx patch R59: a tile the page drew, staged instead of read back.
+        // Astryx patches R60 and R61: a tile the page drew, staged instead of read back.
         #[cfg(target_family = "wasm")]
         if bytes.is_empty()
-            && let Some(staged) = staged::take()
+            && let Some(staged) = atlas_staging::take_staged_upload()
         {
             let tile = self.allocate(size, kind).context("failed to allocate")?;
-            self.copy_staged(&tile, staged);
+            match staged {
+                StagedUpload::Snapshot(image) => self.copy_snapshot(&tile, image),
+                StagedUpload::Deferred(token) => self.pending_uploads.push(PendingUpload {
+                    id: tile.texture_id,
+                    bounds: tile.bounds,
+                    data: Vec::new(),
+                    deferred: Some(token),
+                }),
+            }
             return Ok(tile);
         }
         let tile = self.allocate(size, kind).context("failed to allocate")?;
@@ -260,9 +226,10 @@ impl WgpuAtlasTextures {
             AtlasTextureKind::Monochrome => wgpu::TextureFormat::R8Unorm,
             AtlasTextureKind::Subpixel | AtlasTextureKind::Polychrome => self.color_texture_format,
         };
-        // Astryx patch R59: a texture that takes copies from a canvas is a render attachment.
+        // Astryx patch R60: a texture that takes snapshots from a canvas is a render attachment
+        // (as `copyExternalImageToTexture` requires), where the page's readback is noise.
         #[cfg(target_family = "wasm")]
-        let takes_staged = staged::enabled();
+        let takes_staged = !atlas_staging::readback_is_trusted();
         #[cfg(not(target_family = "wasm"))]
         let takes_staged = false;
         let usage = if takes_staged {
@@ -333,14 +300,19 @@ impl WgpuAtlasTextures {
             .map(|texture| swizzle_upload_data(bytes, texture.format))
             .unwrap_or_else(|| bytes.to_vec());
 
-        self.pending_uploads
-            .push(PendingUpload { id, bounds, data });
+        self.pending_uploads.push(PendingUpload {
+            id,
+            bounds,
+            data,
+            #[cfg(target_family = "wasm")]
+            deferred: None,
+        });
     }
 
-    /// Astryx patch R59: copies a staged image into `tile` (queued now, not with the frame's
+    /// Astryx patch R60: copies a staged snapshot into `tile` (queued now, not with the frame's
     /// other uploads).
     #[cfg(target_family = "wasm")]
-    fn copy_staged(&self, tile: &AtlasTile, staged: staged::StagedUpload) {
+    fn copy_snapshot(&self, tile: &AtlasTile, image: web_sys::ImageBitmap) {
         let Some(texture) = self.storage.get(tile.texture_id) else {
             return;
         };
@@ -350,7 +322,7 @@ impl WgpuAtlasTextures {
         }
         self.queue.copy_external_image_to_texture(
             &wgpu::CopyExternalImageSourceInfo {
-                source: wgpu::ExternalImageSource::ImageBitmap(staged.image),
+                source: wgpu::ExternalImageSource::ImageBitmap(image),
                 origin: wgpu::Origin2d::ZERO,
                 flip_y: false,
             },
@@ -377,11 +349,33 @@ impl WgpuAtlasTextures {
     }
 
     fn flush_uploads(&mut self) {
+        #[cfg(target_family = "wasm")]
+        let mut took_deferred = false;
         for upload in self.pending_uploads.drain(..) {
             let Some(texture) = self.storage.get(upload.id) else {
                 continue;
             };
             let bytes_per_pixel = texture.bytes_per_pixel();
+            // Astryx patch R61: a deferred tile's bytes, from the page, now.
+            #[cfg(target_family = "wasm")]
+            let upload = match upload.deferred {
+                None => upload,
+                Some(token) => {
+                    took_deferred = true;
+                    let Some(bytes) = atlas_staging::deferred_atlas_bytes(
+                        token,
+                        upload.id.kind,
+                        upload.bounds.size,
+                    ) else {
+                        log::warn!("the page gave no pixels for a deferred atlas tile");
+                        continue;
+                    };
+                    PendingUpload {
+                        data: swizzle_upload_data(&bytes, texture.format),
+                        ..upload
+                    }
+                }
+            };
 
             self.queue.write_texture(
                 wgpu::TexelCopyTextureInfo {
@@ -406,6 +400,10 @@ impl WgpuAtlasTextures {
                     depth_or_array_layers: 1,
                 },
             );
+        }
+        #[cfg(target_family = "wasm")]
+        if took_deferred {
+            atlas_staging::deferred_atlas_uploads_done();
         }
     }
 }
@@ -455,7 +453,7 @@ struct WgpuAtlasTexture {
     view: wgpu::TextureView,
     format: wgpu::TextureFormat,
     live_atlas_keys: u32,
-    /// Astryx patch R59: made to take copies from a canvas (staged uploads).
+    /// Astryx patch R60: made to take snapshots from a canvas (staged uploads).
     #[cfg_attr(not(target_family = "wasm"), allow(dead_code))]
     takes_staged: bool,
 }
