@@ -5082,6 +5082,57 @@ impl Window {
         );
     }
 
+    /// Where the element states accessed and the line layouts used so far this frame end:
+    /// the start of what a kept view's render records while its layout is requested
+    /// (Astryx patch R68).
+    pub(crate) fn layout_record_index(&self) -> (usize, LineLayoutIndex) {
+        (
+            self.next_frame.accessed_element_states.len(),
+            self.text_system.layout_index(),
+        )
+    }
+
+    /// Carries into this frame the element states and line layouts a kept view's render used
+    /// while its layout was requested in the last frame (Astryx patch R68), as
+    /// [`Self::reuse_prepaint`] does for what it used later. Returns where they are now.
+    pub(crate) fn reuse_layout_records(
+        &mut self,
+        states: Range<usize>,
+        lines: Range<LineLayoutIndex>,
+    ) -> (Range<usize>, Range<LineLayoutIndex>) {
+        let (states_start, lines_start) = self.layout_record_index();
+        self.next_frame.accessed_element_states.extend(
+            self.rendered_frame.accessed_element_states[states]
+                .iter()
+                .map(|(id, type_id)| (id.clone(), *type_id)),
+        );
+        self.text_system.reuse_layouts(lines);
+        let (states_end, lines_end) = self.layout_record_index();
+        (states_start..states_end, lines_start..lines_end)
+    }
+
+    /// Keeps a kept view's layout subtree for this frame without requesting it again
+    /// (Astryx patch R68); false when it cannot be kept and the view must be drawn.
+    pub(crate) fn keep_layout_subtree(&mut self, root: LayoutId) -> bool {
+        self.layout_engine.as_mut().unwrap().keep_subtree(root)
+    }
+
+    /// Whether a layout node must be laid out again before its bounds can be read.
+    pub(crate) fn is_layout_dirty(&self, id: LayoutId) -> bool {
+        self.layout_engine.as_ref().unwrap().is_dirty(id)
+    }
+
+    /// Lays a node out as a root of its own, out of any parent it had.
+    pub(crate) fn compute_layout_detached(
+        &mut self,
+        id: LayoutId,
+        available_space: Size<AvailableSpace>,
+        cx: &mut App,
+    ) {
+        self.layout_engine.as_mut().unwrap().detach(id);
+        self.compute_layout(id, available_space, cx);
+    }
+
     pub(crate) fn paint_index(&self) -> PaintIndex {
         PaintIndex {
             scene_index: self.next_frame.scene.len(),

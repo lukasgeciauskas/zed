@@ -1,8 +1,8 @@
 use crate::{
     AnyElement, AnyEntity, AnyWeakEntity, App, AvailableSpace, Bounds, ContentMask, Context,
     Element, ElementId, Entity, EntityId, GlobalElementId, InspectorElementId, IntoElement,
-    LayoutId, PaintIndex, Pixels, PrepaintStateIndex, Render, RenderOnce, Size, Style,
-    StyleRefinement, TextStyle, WeakEntity,
+    LayoutId, LineLayoutIndex, PaintIndex, Pixels, PrepaintStateIndex, Render, RenderOnce, Size,
+    Style, StyleRefinement, TextStyle, WeakEntity,
 };
 use crate::{Empty, Window};
 use anyhow::Result;
@@ -45,6 +45,12 @@ impl AnyView {
     /// (or [Window::refresh] is called, which ignores caching).
     pub fn cached(self, style: StyleRefinement) -> ViewElement<AnyView> {
         self.into_element().cached(style)
+    }
+
+    /// Embed this view as a kept [`ViewElement`]: cached like [`Self::cached`], but laid
+    /// out by its content (Astryx patch R68). See [`Entity::kept`].
+    pub fn kept(self) -> ViewElement<AnyView> {
+        self.into_element().kept()
     }
 
     /// Convert this to a weak handle.
@@ -258,6 +264,24 @@ impl<T: Render> Entity<T> {
     pub fn cached(self, style: StyleRefinement) -> ViewElement<Entity<T>> {
         ViewElement::with_type_name(self, type_name::<T>()).cached(style)
     }
+
+    /// Embed this entity as a kept [`ViewElement`]: cached like [`Self::cached`], its
+    /// rendered subtree reused until the entity is notified, but laid out by its content
+    /// rather than by a style given for it (Astryx patch R68). A frame that draws it again
+    /// puts its content in its parent's layout as an uncached view's; a frame that reuses it
+    /// hands its parent the layout subtree of its last draw, unchanged and not requested
+    /// again, so the parent sizes and places it as before and Taffy's cached sizes for it
+    /// still hold. A view whose size comes from its content (a side bar, a top bar) can so
+    /// be kept while the view around it draws again.
+    ///
+    /// When the frame gives it other bounds than its last (a sibling before it grew, its
+    /// parent narrowed) it is drawn again on the layout its parent just computed for it. What
+    /// it reads from its ancestors while rendering (a context, a theme) is its parent's to
+    /// report: call [`ViewElement::stale`] when that changes.
+    #[track_caller]
+    pub fn kept(self) -> ViewElement<Entity<T>> {
+        ViewElement::with_type_name(self, type_name::<T>()).kept()
+    }
 }
 
 /// The element type for [`View`] implementations. Wraps a `View` and hooks it
@@ -267,6 +291,10 @@ pub struct ViewElement<V: View> {
     view: Option<V>,
     entity_id: Option<EntityId>,
     cached_style: Option<StyleRefinement>,
+    /// Cached and laid out by its content (Astryx patch R68).
+    kept: bool,
+    /// What this frame's layout request did, for a kept view.
+    kept_request: Option<KeptRequest>,
     /// Its parent says what it draws from has changed (Astryx patch R52).
     stale: bool,
     #[cfg(feature = "profiler")]
@@ -291,6 +319,8 @@ impl<V: View> ViewElement<V> {
         ViewElement {
             entity_id,
             cached_style: None,
+            kept: false,
+            kept_request: None,
             stale: false,
             #[cfg(feature = "profiler")]
             view_type_name,
@@ -324,6 +354,14 @@ impl<V: View> ViewElement<V> {
     /// entity-backed by construction.
     pub(crate) fn cached(mut self, style: StyleRefinement) -> Self {
         self.cached_style = Some(style);
+        self
+    }
+
+    /// Enable caching of this view's rendered subtree, laid out by its content (Astryx
+    /// patch R68). Crate-private for the reason [`Self::cached`] is; reach it through
+    /// [`Entity::kept`] or [`AnyView::kept`].
+    pub(crate) fn kept(mut self) -> Self {
+        self.kept = true;
         self
     }
 
@@ -366,6 +404,38 @@ struct ViewElementCacheKey {
     a11y_active: bool,
 }
 
+impl ViewElementCacheKey {
+    /// What a view drawn at `bounds` now would be drawn under.
+    fn current(bounds: Bounds<Pixels>, window: &Window) -> Self {
+        Self {
+            bounds,
+            content_mask: window.content_mask(),
+            text_style: window.text_style(),
+            inherited_paint: window.inherited_paint(),
+            opacity: window.element_opacity(),
+            transform: window.element_transform(),
+            in_offscreen_layer: window.in_offscreen_layer(),
+            layer_hit_steps: window.layer_hit_steps.clone(),
+            a11y_active: window.a11y.is_active(),
+        }
+    }
+
+    /// Whether a view drawn under `self` can be reused under `other`. Opacity is compared
+    /// by bits so that a NaN opacity still matches itself and the view keeps using its
+    /// cache.
+    fn matches(&self, other: &Self) -> bool {
+        self.bounds == other.bounds
+            && self.content_mask == other.content_mask
+            && self.text_style == other.text_style
+            && self.inherited_paint == other.inherited_paint
+            && self.opacity.to_bits() == other.opacity.to_bits()
+            && self.transform == other.transform
+            && self.in_offscreen_layer == other.in_offscreen_layer
+            && self.layer_hit_steps == other.layer_hit_steps
+            && self.a11y_active == other.a11y_active
+    }
+}
+
 #[cfg(not(gpui_hot_reload))]
 #[inline]
 fn render_view<V: View>(view: V, window: &mut Window, cx: &mut App) -> AnyElement {
@@ -402,7 +472,7 @@ impl<V: View> Element for ViewElement<V> {
 
     fn request_layout(
         &mut self,
-        _id: Option<&GlobalElementId>,
+        id: Option<&GlobalElementId>,
         _inspector_id: Option<&InspectorElementId>,
         window: &mut Window,
         cx: &mut App,
@@ -412,13 +482,28 @@ impl<V: View> Element for ViewElement<V> {
             #[cfg(feature = "profiler")]
             let start = window.window_profiler.begin_view();
             let view = &mut self.view;
-            let layout = request_layout_view(
-                entity_id,
-                self.cached_style.as_ref(),
-                window,
-                cx,
-                &mut |window, cx| render_view(view.take().unwrap(), window, cx),
-            );
+            let layout = if self.kept
+                && let Some(global_id) = id
+            {
+                let (layout_id, element, request) = request_layout_kept(
+                    entity_id,
+                    global_id,
+                    self.stale,
+                    window,
+                    cx,
+                    &mut |window, cx| render_view(view.take().unwrap(), window, cx),
+                );
+                self.kept_request = Some(request);
+                (layout_id, element)
+            } else {
+                request_layout_view(
+                    entity_id,
+                    self.cached_style.as_ref(),
+                    window,
+                    cx,
+                    &mut |window, cx| render_view(view.take().unwrap(), window, cx),
+                )
+            };
             #[cfg(feature = "profiler")]
             window.window_profiler.end_view(
                 start,
@@ -447,16 +532,31 @@ impl<V: View> Element for ViewElement<V> {
             // Stateful path.
             #[cfg(feature = "profiler")]
             let start = window.window_profiler.begin_view();
-            let prepainted = prepaint_view(
-                entity_id,
-                global_id,
-                bounds,
-                self.stale,
-                element,
-                window,
-                cx,
-                &mut |window, cx| render_view(self.view.take().unwrap(), window, cx),
-            );
+            let prepainted = if let Some(request) = self.kept_request.take()
+                && let Some(global_id) = global_id
+            {
+                prepaint_kept(
+                    entity_id,
+                    global_id,
+                    bounds,
+                    request,
+                    element,
+                    window,
+                    cx,
+                    &mut |window, cx| render_view(self.view.take().unwrap(), window, cx),
+                )
+            } else {
+                prepaint_view(
+                    entity_id,
+                    global_id,
+                    bounds,
+                    self.stale,
+                    element,
+                    window,
+                    cx,
+                    &mut |window, cx| render_view(self.view.take().unwrap(), window, cx),
+                )
+            };
             #[cfg(feature = "profiler")]
             window.window_profiler.end_view(
                 start,
@@ -486,7 +586,7 @@ impl<V: View> Element for ViewElement<V> {
             let start = window.window_profiler.begin_view();
             paint_view(
                 entity_id,
-                self.cached_style.is_some(),
+                self.cached_style.is_some() || self.kept,
                 global_id,
                 element,
                 window,
@@ -575,27 +675,9 @@ fn prepaint_view(
         window.with_element_state::<ViewElementState, _>(
             global_id.unwrap(),
             |element_state, window| {
-                let content_mask = window.content_mask();
-                let text_style = window.text_style();
-                let inherited_paint = window.inherited_paint();
-                let opacity = window.element_opacity();
-                let transform = window.element_transform();
-                let in_offscreen_layer = window.in_offscreen_layer();
-                let layer_hit_steps = window.layer_hit_steps.clone();
-                let a11y_active = window.a11y.is_active();
-
-                // Opacity is compared by bits so that a NaN opacity still matches itself
-                // and the view keeps using its cache.
+                let cache_key = ViewElementCacheKey::current(bounds, window);
                 if let Some(mut element_state) = element_state
-                    && element_state.cache_key.bounds == bounds
-                    && element_state.cache_key.content_mask == content_mask
-                    && element_state.cache_key.text_style == text_style
-                    && element_state.cache_key.inherited_paint == inherited_paint
-                    && element_state.cache_key.opacity.to_bits() == opacity.to_bits()
-                    && element_state.cache_key.transform == transform
-                    && element_state.cache_key.in_offscreen_layer == in_offscreen_layer
-                    && element_state.cache_key.layer_hit_steps == layer_hit_steps
-                    && element_state.cache_key.a11y_active == a11y_active
+                    && element_state.cache_key.matches(&cache_key)
                     && !window.dirty_views.contains(&entity_id)
                     && !window.refreshing
                     && !stale
@@ -628,21 +710,232 @@ fn prepaint_view(
                         accessed_entities,
                         prepaint_range: prepaint_start..prepaint_end,
                         paint_range: PaintIndex::default()..PaintIndex::default(),
-                        cache_key: ViewElementCacheKey {
-                            bounds,
-                            content_mask,
-                            text_style,
-                            inherited_paint,
-                            opacity,
-                            transform,
-                            in_offscreen_layer,
-                            layer_hit_steps,
-                            a11y_active,
-                        },
+                        cache_key,
                     },
                 )
             },
         )
+    })
+}
+
+/// What a kept view's last draw requested of the layout (Astryx patch R68), kept beside
+/// its [`ViewElementState`] from one frame to the next.
+struct KeptLayout {
+    /// The root of its content's layout subtree, which its parent took as a child.
+    root: LayoutId,
+    /// The element states its render accessed and the line layouts it used while its
+    /// layout was requested: a frame that keeps it keeps them, as a reused prepaint keeps
+    /// what was used after.
+    states: Range<usize>,
+    lines: Range<LineLayoutIndex>,
+    /// What its content's layout was requested under.
+    text_style: TextStyle,
+    direction: crate::TextDirection,
+    rem_size: Pixels,
+}
+
+/// What a kept view's layout request did in this frame (Astryx patch R68).
+struct KeptRequest {
+    root: LayoutId,
+    /// Drawn while its layout was requested; otherwise its last layout subtree is kept.
+    rendered: bool,
+    states: Range<usize>,
+    lines: Range<LineLayoutIndex>,
+    text_style: TextStyle,
+    direction: crate::TextDirection,
+    rem_size: Pixels,
+    /// The entities its render read.
+    accessed: FxHashSet<EntityId>,
+}
+
+/// A kept view's layout request (Astryx patch R68): the layout subtree of its last draw
+/// when nothing it depends on changed, else its content drawn now and requested as an
+/// uncached view's is.
+#[inline(never)]
+fn request_layout_kept(
+    entity_id: EntityId,
+    global_id: &GlobalElementId,
+    stale: bool,
+    window: &mut Window,
+    cx: &mut App,
+    render: &mut dyn FnMut(&mut Window, &mut App) -> AnyElement,
+) -> (LayoutId, Option<AnyElement>, KeptRequest) {
+    window.with_rendered_view(entity_id, |window| {
+        let reusable = !stale
+            && !window.refreshing
+            && !window.dirty_views.contains(&entity_id)
+            && !window.is_inspector_picking(cx);
+        let text_style = window.text_style();
+        let direction = window.layout_direction();
+        let rem_size = window.rem_size();
+        let kept = window.with_element_state::<Option<KeptLayout>, _>(global_id, |last, window| {
+            let last = last.flatten();
+            let kept = last
+                .as_ref()
+                .filter(|last| {
+                    reusable
+                        && last.text_style == text_style
+                        && last.direction == direction
+                        && last.rem_size == rem_size
+                        && window.keep_layout_subtree(last.root)
+                })
+                .map(|last| {
+                    let (states, lines) =
+                        window.reuse_layout_records(last.states.clone(), last.lines.clone());
+                    (last.root, states, lines)
+                });
+            (kept, last)
+        });
+        if let Some((root, states, lines)) = kept {
+            return (
+                root,
+                None,
+                KeptRequest {
+                    root,
+                    rendered: false,
+                    states,
+                    lines,
+                    text_style,
+                    direction,
+                    rem_size,
+                    accessed: FxHashSet::default(),
+                },
+            );
+        }
+        // Drawn again: everything kept under it is drawn again too, as under a cached view
+        // drawn again.
+        let refreshing = mem::replace(&mut window.refreshing, true);
+        let (states_start, lines_start) = window.layout_record_index();
+        let ((element, root), accessed) = cx.detect_accessed_entities(|cx| {
+            let mut element = render(window, cx);
+            let root = element.request_layout(window, cx);
+            (element, root)
+        });
+        let (states_end, lines_end) = window.layout_record_index();
+        window.refreshing = refreshing;
+        (
+            root,
+            Some(element),
+            KeptRequest {
+                root,
+                rendered: true,
+                states: states_start..states_end,
+                lines: lines_start..lines_end,
+                text_style,
+                direction,
+                rem_size,
+                accessed,
+            },
+        )
+    })
+}
+
+/// A kept view's prepaint (Astryx patch R68): its last frame's when it was kept and
+/// nothing its prepaint depends on changed; else its content prepainted, drawn again first
+/// if it was kept.
+#[inline(never)]
+fn prepaint_kept(
+    entity_id: EntityId,
+    global_id: &GlobalElementId,
+    bounds: Bounds<Pixels>,
+    request: KeptRequest,
+    element: &mut Option<AnyElement>,
+    window: &mut Window,
+    cx: &mut App,
+    render: &mut dyn FnMut(&mut Window, &mut App) -> AnyElement,
+) -> Option<AnyElement> {
+    window.set_view_id(entity_id);
+    window.with_rendered_view(entity_id, |window| {
+        let KeptRequest {
+            root,
+            rendered,
+            states,
+            lines,
+            text_style,
+            direction,
+            rem_size,
+            accessed,
+        } = request;
+        let (element, kept) =
+            window.with_element_state::<ViewElementState, _>(global_id, |element_state, window| {
+                let cache_key = ViewElementCacheKey::current(bounds, window);
+                if !rendered
+                    && let Some(mut element_state) = element_state
+                    && element_state.cache_key.matches(&cache_key)
+                {
+                    let prepaint_start = window.prepaint_index();
+                    window.reuse_prepaint(element_state.prepaint_range.clone());
+                    cx.entities
+                        .extend_accessed(element_state.accessed_entities.iter().copied());
+                    let prepaint_end = window.prepaint_index();
+                    element_state.prepaint_range = prepaint_start..prepaint_end;
+                    return ((None, (root, states, lines)), element_state);
+                }
+
+                let refreshing = mem::replace(&mut window.refreshing, true);
+                let prepaint_start = window.prepaint_index();
+                let ((element, kept), mut accessed_entities) =
+                    cx.detect_accessed_entities(|cx| match element.take() {
+                        Some(mut element) => {
+                            element.prepaint(window, cx);
+                            (element, (root, states, lines))
+                        }
+                        None => {
+                            // Kept, but drawn where its last frame was not (other bounds,
+                            // another clip or opacity): drawn again on the layout nodes it
+                            // kept, which its parent's layout has just placed. What it
+                            // records now is in its prepaint's range.
+                            let (states_start, lines_start) = window.layout_record_index();
+                            let mut element = render(window, cx);
+                            let new_root = element.request_layout(window, cx);
+                            if new_root == root && !window.is_layout_dirty(new_root) {
+                                element.prepaint(window, cx);
+                            } else {
+                                // Its content changed with nothing notifying it: laid out in
+                                // the box its parent gave it for this frame, and drawn again
+                                // in the next, where its parent lays it out.
+                                window.compute_layout_detached(new_root, bounds.size.into(), cx);
+                                element.prepaint_at(bounds.origin, window, cx);
+                                window.request_animation_frame();
+                            }
+                            (
+                                element,
+                                (
+                                    new_root,
+                                    states_start..states_start,
+                                    lines_start.clone()..lines_start,
+                                ),
+                            )
+                        }
+                    });
+                accessed_entities.extend(accessed);
+                let prepaint_end = window.prepaint_index();
+                window.refreshing = refreshing;
+                (
+                    (Some(element), kept),
+                    ViewElementState {
+                        accessed_entities,
+                        prepaint_range: prepaint_start..prepaint_end,
+                        paint_range: PaintIndex::default()..PaintIndex::default(),
+                        cache_key,
+                    },
+                )
+            });
+        let (root, states, lines) = kept;
+        window.with_element_state::<Option<KeptLayout>, _>(global_id, |_, _| {
+            (
+                (),
+                Some(KeptLayout {
+                    root,
+                    states,
+                    lines,
+                    text_style,
+                    direction,
+                    rem_size,
+                }),
+            )
+        });
+        element
     })
 }
 
@@ -729,7 +1022,242 @@ fn paint_component(
 #[cfg(test)]
 mod astryx_tests {
     use super::ViewElement;
-    use crate::{App, IntoElement, RenderOnce, Window, div};
+    use crate::{
+        App, AppContext as _, Bounds, Context, Entity, IntoElement, ParentElement, Pixels, Render,
+        RenderOnce, Styled, TestAppContext, Window, WindowHandle, canvas, div, px,
+    };
+    use std::{cell::Cell, rc::Rc};
+
+    /// A kept view (Astryx patch R68) whose content is as tall as it says, counting its
+    /// draws and the element states it had to make.
+    struct Bar {
+        height: f32,
+        renders: usize,
+        made: Rc<Cell<usize>>,
+        /// Where its last draw put it.
+        drawn_at: Rc<Cell<Bounds<Pixels>>>,
+    }
+
+    impl Render for Bar {
+        fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            self.renders += 1;
+            let made = self.made.clone();
+            window.use_keyed_state("bar-state", cx, move |_, _| made.set(made.get() + 1));
+            let drawn_at = self.drawn_at.clone();
+            div().w(px(50.)).h(px(self.height)).child(
+                canvas(move |bounds, _, _| drawn_at.set(bounds), |_, _, _, _| {}).size_full(),
+            )
+        }
+    }
+
+    /// A column: a spacer, the kept bar, and a box after it that records where it lands.
+    struct Column {
+        spacer: f32,
+        stale: bool,
+        bar: Entity<Bar>,
+        after: Rc<Cell<Bounds<Pixels>>>,
+    }
+
+    impl Render for Column {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            let after = self.after.clone();
+            div()
+                .flex()
+                .flex_col()
+                .child(div().h(px(self.spacer)).w(px(10.)))
+                .child(self.bar.clone().kept().stale(self.stale))
+                .child(canvas(move |bounds, _, _| after.set(bounds), |_, _, _, _| {}).size(px(10.)))
+        }
+    }
+
+    struct Kept {
+        window: WindowHandle<Column>,
+        bar: Entity<Bar>,
+        made: Rc<Cell<usize>>,
+        after: Rc<Cell<Bounds<Pixels>>>,
+        drawn_at: Rc<Cell<Bounds<Pixels>>>,
+    }
+
+    impl Kept {
+        fn open(cx: &mut TestAppContext) -> Self {
+            let made = Rc::new(Cell::new(0));
+            let drawn_at = Rc::new(Cell::new(Bounds::default()));
+            let bar = cx.new({
+                let (made, drawn_at) = (made.clone(), drawn_at.clone());
+                move |_| Bar {
+                    height: 30.,
+                    renders: 0,
+                    made,
+                    drawn_at,
+                }
+            });
+            let after = Rc::new(Cell::new(Bounds::default()));
+            let window = cx.add_window({
+                let (bar, after) = (bar.clone(), after.clone());
+                move |_, _| Column {
+                    spacer: 0.,
+                    stale: false,
+                    bar,
+                    after,
+                }
+            });
+            cx.run_until_parked();
+            Self {
+                window,
+                bar,
+                made,
+                after,
+                drawn_at,
+            }
+        }
+
+        /// Changes the column and draws it, as a notify does.
+        fn column(&self, cx: &mut TestAppContext, f: impl FnOnce(&mut Column)) {
+            self.window
+                .update(cx, |column, _, cx| {
+                    f(column);
+                    cx.notify();
+                })
+                .unwrap();
+            cx.run_until_parked();
+        }
+
+        fn bar(&self, cx: &mut TestAppContext, f: impl FnOnce(&mut Bar)) {
+            self.bar.update(cx, |bar, cx| {
+                f(bar);
+                cx.notify();
+            });
+            cx.run_until_parked();
+        }
+
+        fn renders(&self, cx: &mut TestAppContext) -> usize {
+            self.bar.read_with(cx, |bar, _| bar.renders)
+        }
+
+        fn after_top(&self) -> f32 {
+            f32::from(self.after.get().origin.y)
+        }
+
+        fn layout_nodes(&self, cx: &mut TestAppContext) -> usize {
+            self.window
+                .update(cx, |_, window, _| window.layout_node_count())
+                .unwrap()
+        }
+    }
+
+    /// Astryx patch R68: a kept view is laid out by its content, kept while its parent
+    /// draws again, and drawn again when notified, its parent laid out around its new size.
+    #[crate::test]
+    fn a_kept_view_sized_by_its_content_relays_out_its_parent(cx: &mut TestAppContext) {
+        let kept = Kept::open(cx);
+        let first = kept.renders(cx);
+        assert_eq!(first, 1);
+        assert_eq!(kept.after_top(), 30., "sized by its content");
+
+        kept.column(cx, |_| {});
+        assert_eq!(kept.renders(cx), first, "kept while its parent draws again");
+        assert_eq!(
+            kept.after_top(),
+            30.,
+            "and its parent lays out around the same size"
+        );
+
+        kept.bar(cx, |bar| bar.height = 60.);
+        assert_eq!(kept.renders(cx), first + 1, "drawn again when notified");
+        assert_eq!(kept.after_top(), 60., "its parent follows its new size");
+
+        kept.column(cx, |_| {});
+        assert_eq!(kept.renders(cx), first + 1, "and kept from that frame on");
+        assert_eq!(kept.after_top(), 60.);
+
+        kept.bar(cx, |bar| bar.height = 20.);
+        assert_eq!(kept.after_top(), 20., "a smaller content too");
+        kept.column(cx, |_| {});
+        assert_eq!(kept.after_top(), 20.);
+        assert_eq!(
+            kept.made.get(),
+            1,
+            "its element state lives through the kept frames"
+        );
+    }
+
+    /// Astryx patch R68: a kept view its parent moves is drawn again where it lands, on the
+    /// layout its parent computed, with no frame after; one called stale is drawn again too.
+    #[crate::test]
+    fn a_kept_view_moved_or_called_stale_draws_again(cx: &mut TestAppContext) {
+        let kept = Kept::open(cx);
+        let first = kept.renders(cx);
+        kept.column(cx, |column| column.spacer = 25.);
+        assert_eq!(
+            kept.renders(cx),
+            first + 1,
+            "drawn again where it was moved"
+        );
+        let drawn_at = kept.drawn_at.get();
+        assert_eq!(f32::from(drawn_at.origin.y), 25.);
+        assert_eq!(f32::from(drawn_at.size.height), 30.);
+        assert_eq!(kept.after_top(), 55.);
+        let requested = kept
+            .window
+            .update(cx, |_, window, cx| window.simulate_next_frame(cx))
+            .unwrap();
+        assert_eq!(requested, 0, "its layout held: no frame to correct it");
+
+        kept.column(cx, |_| {});
+        assert_eq!(kept.renders(cx), first + 1, "kept at its new place");
+        kept.column(cx, |column| column.stale = true);
+        assert_eq!(kept.renders(cx), first + 2, "drawn again when called stale");
+        kept.column(cx, |column| column.stale = false);
+        assert_eq!(kept.renders(cx), first + 2);
+        assert_eq!(kept.after_top(), 55.);
+        assert_eq!(kept.made.get(), 1);
+    }
+
+    /// A kept view whose content changes with nothing notifying it, which breaks the
+    /// contract: drawn again where its parent moves it, it is laid out in the box its parent
+    /// kept for it, and its parent follows in the next frame.
+    #[crate::test]
+    fn a_kept_view_changed_without_a_notify_is_corrected_in_the_next_frame(
+        cx: &mut TestAppContext,
+    ) {
+        let kept = Kept::open(cx);
+        kept.bar.update(cx, |bar, _| bar.height = 40.);
+        kept.column(cx, |column| column.spacer = 10.);
+        let corrected = kept
+            .window
+            .update(cx, |_, window, cx| window.simulate_next_frame(cx))
+            .unwrap();
+        assert_eq!(corrected, 1, "a frame to correct its parent");
+        cx.run_until_parked();
+        assert_eq!(kept.after_top(), 50.);
+        assert_eq!(f32::from(kept.drawn_at.get().size.height), 40.);
+    }
+
+    /// Astryx patch R68: a kept subtree's layout nodes are not requested again, and are not
+    /// lost or duplicated either.
+    #[crate::test]
+    fn kept_views_keep_their_layout_nodes(cx: &mut TestAppContext) {
+        let kept = Kept::open(cx);
+        kept.column(cx, |_| {});
+        let nodes = kept.layout_nodes(cx);
+        for _ in 0..5 {
+            kept.column(cx, |_| {});
+        }
+        assert_eq!(
+            kept.layout_nodes(cx),
+            nodes,
+            "kept frames keep the same nodes"
+        );
+        kept.bar(cx, |bar| bar.height = 45.);
+        kept.column(cx, |column| column.spacer = 5.);
+        kept.column(cx, |_| {});
+        assert_eq!(
+            kept.layout_nodes(cx),
+            nodes,
+            "and frames that draw it again reuse them"
+        );
+        assert_eq!(kept.after_top(), 50.);
+    }
 
     struct Label(&'static str);
 

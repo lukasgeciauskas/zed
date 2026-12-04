@@ -176,6 +176,9 @@ struct CachedNode {
     style: LayoutStyle,
     /// The last frame the node was requested in.
     frame: u64,
+    /// The last frame a kept view kept the node without requesting it (Astryx patch R68),
+    /// or [`NOT_KEPT`].
+    kept: u64,
     /// Whether `stretch_auto_size_to_fill` changed the Taffy style since it was converted.
     stretched: bool,
 }
@@ -191,6 +194,16 @@ struct LayoutCache {
     frame: u64,
     /// Scale factor Taffy's cached device-pixel styles and measurements were computed at.
     scale_factor: Option<f32>,
+}
+
+/// What [`CachedNode::kept`] holds for a node no kept view has kept.
+const NOT_KEPT: u64 = u64::MAX;
+
+impl CachedNode {
+    /// Whether the node was requested or kept in `frame`.
+    fn alive_in(&self, frame: u64) -> bool {
+        self.frame == frame || self.kept == frame
+    }
 }
 
 fn node_key(id: NodeId) -> DefaultKey {
@@ -413,6 +426,65 @@ impl TaffyLayoutEngine {
         }
     }
 
+    /// Keeps the layout subtree a kept view's last draw requested under `root` for this
+    /// frame without requesting its nodes again (Astryx patch R68): its styles, children,
+    /// measure functions, baselines and Taffy's cached sizes stay, so a parent that takes
+    /// `root` as its child lays the view out as the view's content would be. Returns false,
+    /// keeping nothing, when `root` did not live through the last frame or was already
+    /// requested or kept in this one: the view must then be drawn again.
+    pub(crate) fn keep_subtree(&mut self, root: LayoutId) -> bool {
+        let frame = self.cache.frame;
+        let Some(previous) = frame.checked_sub(1) else {
+            return false;
+        };
+        if !self
+            .cache
+            .nodes
+            .get(node_key(root.0))
+            .is_some_and(|node| node.alive_in(previous) && !node.alive_in(frame))
+        {
+            return false;
+        }
+        let stack = &mut self.layout_bounds_scratch_space;
+        stack.clear();
+        stack.push(root);
+        while let Some(id) = stack.pop() {
+            let key = node_key(id.0);
+            let Some(node) = self.cache.nodes.get_mut(key) else {
+                continue;
+            };
+            node.kept = frame;
+            if let Some((set_in, _)) = self.baselines.get_mut(key)
+                && *set_in == previous
+            {
+                *set_in = frame;
+            }
+            // A `display: contents` node is never attached: its children stand in its place.
+            if let Some((set_in, children)) = self.contents.get_mut(key)
+                && *set_in == previous
+            {
+                *set_in = frame;
+                stack.extend(children.iter().copied());
+                continue;
+            }
+            stack.extend(self.taffy.child_ids(id.0).map(LayoutId::from));
+        }
+        true
+    }
+
+    /// Whether a node's layout must be computed again: something under it changed since
+    /// Taffy last laid it out.
+    pub(crate) fn is_dirty(&self, id: LayoutId) -> bool {
+        self.taffy.dirty(id.0).unwrap_or(true)
+    }
+
+    /// Takes a node out of its parent's children, so it can be laid out as a root of its own.
+    pub(crate) fn detach(&mut self, id: LayoutId) {
+        if let Some(parent) = self.taffy.parent(id.0) {
+            self.taffy.remove_child(parent, id.0).expect(EXPECT_MESSAGE);
+        }
+    }
+
     /// See [`Window::request_keyed_measure`].
     pub(crate) fn request_keyed_measure<K, F>(
         &mut self,
@@ -502,12 +574,14 @@ impl TaffyLayoutEngine {
                 let node = &mut cache.nodes[node_key(id)];
                 node.style = style;
                 node.stretched = false;
+                node.kept = NOT_KEPT;
                 id
             } else {
                 let id = taffy.new_leaf(taffy_style).expect(EXPECT_MESSAGE);
                 let node = CachedNode {
                     style,
                     frame,
+                    kept: NOT_KEPT,
                     stretched: false,
                 };
                 cache.nodes.insert(node_key(id), node);
@@ -634,7 +708,7 @@ impl TaffyLayoutEngine {
             && cache
                 .nodes
                 .get(node_key(parent))
-                .is_none_or(|node| node.frame != cache.frame)
+                .is_none_or(|node| !node.alive_in(cache.frame))
         {
             self.taffy.remove_child(parent, id.0).expect(EXPECT_MESSAGE);
         }
@@ -866,15 +940,33 @@ impl LayoutCache {
         }
 
         let free_nodes = &mut self.free_nodes;
+        let nodes = &self.nodes;
+        let frame = self.frame;
         self.scopes.retain(|_, scope| {
             let requested = std::mem::take(&mut scope.requested);
-            free_nodes.extend(scope.nodes.drain(requested..));
-            requested > 0
+            // The nodes a kept view kept without requesting them (Astryx patch R68) stay,
+            // in their order, after the requested ones.
+            if scope.nodes[requested..]
+                .iter()
+                .any(|&id| nodes[node_key(id)].kept == frame)
+            {
+                let rest: SmallVec<[NodeId; 8]> = scope.nodes.drain(requested..).collect();
+                for id in rest {
+                    if nodes[node_key(id)].kept == frame {
+                        scope.nodes.push(id);
+                    } else {
+                        free_nodes.push(id);
+                    }
+                }
+            } else {
+                free_nodes.extend(scope.nodes.drain(requested..));
+            }
+            !scope.nodes.is_empty()
         });
 
         // Every node an element requested this frame had its children set to nodes also
-        // requested this frame, so an unrequested node's parent is unrequested too (or it
-        // has none). Clearing their children therefore detaches all of them without
+        // requested this frame (or to a kept view's root), and a kept node's children were
+        // kept with it, so an unrequested node's parent is unrequested too (or it has none). Clearing their children therefore detaches all of them without
         // touching the live tree. Measure functions can hold on to anything, so they're
         // dropped now rather than when the node is reused or removed.
         for &id in &self.free_nodes {
