@@ -3829,6 +3829,171 @@ mod tests {
             .expect("shader should validate");
     }
 
+    /// Astryx patch R67: the programs `create_pipelines` links on WebGL2 (name, vertex entry
+    /// point, fragment entry point), in its order. Dual-source blending, and so the subpixel
+    /// pipeline, is never there.
+    const WEBGL_PROGRAMS: [(&str, &str, &str); 10] = [
+        ("quads", "vs_quad", "fs_quad"),
+        ("opaque_quads", "vs_opaque_quad", "fs_opaque_quad"),
+        ("shadows", "vs_shadow", "fs_shadow"),
+        ("path_tiles", "vs_path_tile", "fs_path_tile"),
+        ("underlines", "vs_underline", "fs_underline"),
+        ("mono_sprites", "vs_mono_sprite", "fs_mono_sprite"),
+        ("poly_sprites", "vs_poly_sprite", "fs_poly_sprite"),
+        ("surfaces", "vs_surface", "fs_surface"),
+        (
+            "layer_composite",
+            "vs_layer_composite",
+            "fs_layer_composite",
+        ),
+        ("layer_blur", "vs_layer_blur", "fs_layer_blur"),
+    ];
+
+    /// The GLSL wgpu-hal's GLES backend gives a WebGL2 context for each of `WEBGL_PROGRAMS`:
+    /// what its `create_shader` does with the module wgpu-core validated (the same naga
+    /// revision; GLSL ES 3.00 for WebGL, the writer flags of its `create_pipeline_layout`
+    /// on a context without `GL_EXT_texture_shadow_lod` or desktop GL's draw parameters,
+    /// and no bounds checks). GLSL ES 3.00 has no explicit bindings, so the binding map
+    /// writes nothing and is left empty.
+    fn webgl_program_sources() -> Vec<(&'static str, String, String)> {
+        use naga::back::glsl;
+        use naga::proc::{BoundsCheckPolicies, BoundsCheckPolicy};
+        let module = naga::front::wgsl::parse_str(WEBGL_SHADERS).expect("shader should parse");
+        let info = naga::valid::Validator::new(
+            naga::valid::ValidationFlags::all(),
+            naga::valid::Capabilities::empty(),
+        )
+        .validate(&module)
+        .expect("shader should validate");
+        let options = glsl::Options {
+            version: glsl::Version::Embedded {
+                version: 300,
+                is_webgl: true,
+            },
+            writer_flags: glsl::WriterFlags::ADJUST_COORDINATE_SPACE
+                | glsl::WriterFlags::FORCE_POINT_SIZE,
+            binding_map: glsl::BindingMap::default(),
+            zero_initialize_workgroup_memory: true,
+        };
+        let policies = BoundsCheckPolicies {
+            index: BoundsCheckPolicy::Unchecked,
+            buffer: BoundsCheckPolicy::Unchecked,
+            image_load: BoundsCheckPolicy::Unchecked,
+            binding_array: BoundsCheckPolicy::Unchecked,
+        };
+        let write = |stage: naga::ShaderStage, entry_point: &str| {
+            let (module, info) = naga::back::pipeline_constants::process_overrides(
+                &module,
+                &info,
+                Some((stage, entry_point)),
+                &Default::default(),
+            )
+            .expect("overrides should resolve");
+            let pipeline_options = glsl::PipelineOptions {
+                shader_stage: stage,
+                entry_point: entry_point.to_string(),
+                multiview: None,
+            };
+            let mut output = String::new();
+            glsl::Writer::new(
+                &mut output,
+                &module,
+                &info,
+                &options,
+                &pipeline_options,
+                policies,
+            )
+            .expect("GLSL writer should start")
+            .write()
+            .expect("GLSL should be written");
+            output
+        };
+        WEBGL_PROGRAMS
+            .iter()
+            .map(|&(name, vertex, fragment)| {
+                (
+                    name,
+                    write(naga::ShaderStage::Vertex, vertex),
+                    write(naga::ShaderStage::Fragment, fragment),
+                )
+            })
+            .collect()
+    }
+
+    /// `web/webgl_programs.json`, which a page loading the WebGL2 module hands to
+    /// `web/webgl_prewarm.js`.
+    fn webgl_programs_json() -> String {
+        let programs = webgl_program_sources()
+            .into_iter()
+            .map(|(name, vertex, fragment)| {
+                serde_json::json!({ "name": name, "vertex": vertex, "fragment": fragment })
+            })
+            .collect::<Vec<_>>();
+        // FNV-1a over the sources: what a page remembers having compiled.
+        let hash = programs
+            .iter()
+            .flat_map(|program| [&program["vertex"], &program["fragment"]])
+            .flat_map(|source| source.as_str().unwrap_or_default().bytes())
+            .fold(0xcbf2_9ce4_8422_2325_u64, |hash, byte| {
+                (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3)
+            });
+        let file = serde_json::json!({
+            "about": "GPUI's WebGL2 programs as wgpu's GLES backend writes them (Astryx patch R67). Generated by gpui_wgpu's test webgl_programs_file_is_current; do not edit.",
+            "hash": format!("{hash:016x}"),
+            "programs": programs,
+        });
+        serde_json::to_string_pretty(&file).expect("JSON") + "\n"
+    }
+
+    #[test]
+    fn webgl_programs_match_create_pipelines() {
+        let source = include_str!("wgpu_renderer.rs");
+        let start = source
+            .find("fn create_pipelines(")
+            .expect("create_pipelines");
+        let body = &source[start..];
+        let body = &body[..body.find("\n    }\n").expect("its end")];
+        // Every string literal in it, in order: a pipeline's name comes before its entry points.
+        let literals = body.split('"').skip(1).step_by(2).collect::<Vec<_>>();
+        let mut found = Vec::new();
+        for (index, literal) in literals.iter().enumerate() {
+            if literal.starts_with("vs_") {
+                let fragment = literals[index + 1..]
+                    .iter()
+                    .find(|l| l.starts_with("fs_"))
+                    .expect("a fragment entry point after each vertex one");
+                if *fragment != "fs_subpixel_sprite" {
+                    found.push((*literal, *fragment));
+                }
+            }
+        }
+        let listed = WEBGL_PROGRAMS
+            .iter()
+            .map(|&(_, vertex, fragment)| (vertex, fragment))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            found, listed,
+            "WEBGL_PROGRAMS must list create_pipelines' programs; then run GPUI_UPDATE_WEBGL_PROGRAMS=1 cargo test -p gpui_wgpu --features test-support --lib webgl_programs"
+        );
+    }
+
+    #[test]
+    fn webgl_programs_file_is_current() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("web/webgl_programs.json");
+        let expected = webgl_programs_json();
+        if std::env::var_os("GPUI_UPDATE_WEBGL_PROGRAMS").is_some() {
+            std::fs::write(&path, &expected).expect("write web/webgl_programs.json");
+            return;
+        }
+        let actual = std::fs::read_to_string(&path)
+            .unwrap_or_default()
+            .replace("\r\n", "\n");
+        assert!(
+            actual == expected,
+            "web/webgl_programs.json is not what naga writes for the WebGL2 shaders: run GPUI_UPDATE_WEBGL_PROGRAMS=1 cargo test -p gpui_wgpu --features test-support --lib webgl_programs"
+        );
+    }
+
     #[test]
     fn webgl_record_sizes_match_shader_word_strides() {
         assert_eq!(std::mem::size_of::<Quad>(), 40 * 4);
