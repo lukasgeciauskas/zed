@@ -7980,6 +7980,7 @@ dependencies = [
  "parking_lot",
  "profiling",
  "raw-window-handle",
+ "serde_json",
  "smallvec",
  "swash",
  "unicode-bidi",
