@@ -106,6 +106,15 @@ impl RenderImage {
     }
 }
 
+/// Astryx patch R61: the page's snapshot of an image (kept where its readback is noise) goes
+/// with the image.
+#[cfg(target_family = "wasm")]
+impl Drop for RenderImage {
+    fn drop(&mut self) {
+        crate::web_image::image_dropped(self.id);
+    }
+}
+
 impl fmt::Debug for RenderImage {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("ImageData")

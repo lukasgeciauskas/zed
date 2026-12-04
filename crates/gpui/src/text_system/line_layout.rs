@@ -1221,6 +1221,123 @@ mod tests {
         assert_eq!(key.text.as_ptr(), text.as_ptr());
     }
 
+    /// Astryx patch R61: glyphs the platform text system forgets leave the raster bounds and
+    /// every layout, the cache's and those held outside it, and the window hears which
+    /// rendered glyphs are gone (to drop from its atlas).
+    #[test]
+    fn forgotten_glyphs_leave_the_raster_bounds_and_every_layout() {
+        use crate::{
+            Bounds, DevicePixels, Font, FontMetrics, FontRun, LineLayout, PlatformTextSystem,
+            RenderGlyphParams, Size, TextRenderingMode,
+        };
+        use std::{borrow::Cow, sync::atomic::AtomicUsize};
+
+        #[derive(Default)]
+        struct Forgetful {
+            layouts: AtomicUsize,
+            forget: parking_lot::Mutex<Vec<(FontId, GlyphId)>>,
+        }
+
+        impl PlatformTextSystem for Forgetful {
+            fn add_fonts(&self, _fonts: Vec<Cow<'static, [u8]>>) -> anyhow::Result<()> {
+                Ok(())
+            }
+            fn all_font_names(&self) -> Vec<String> {
+                Vec::new()
+            }
+            fn font_id(&self, descriptor: &Font) -> anyhow::Result<FontId> {
+                NoopTextSystem::new().font_id(descriptor)
+            }
+            fn font_metrics(&self, font_id: FontId) -> FontMetrics {
+                NoopTextSystem::new().font_metrics(font_id)
+            }
+            fn typographic_bounds(
+                &self,
+                font_id: FontId,
+                glyph_id: GlyphId,
+            ) -> anyhow::Result<Bounds<f32>> {
+                NoopTextSystem::new().typographic_bounds(font_id, glyph_id)
+            }
+            fn advance(&self, font_id: FontId, glyph_id: GlyphId) -> anyhow::Result<Size<f32>> {
+                NoopTextSystem::new().advance(font_id, glyph_id)
+            }
+            fn glyph_for_char(&self, font_id: FontId, ch: char) -> Option<GlyphId> {
+                NoopTextSystem::new().glyph_for_char(font_id, ch)
+            }
+            fn glyph_raster_bounds(
+                &self,
+                params: &RenderGlyphParams,
+            ) -> anyhow::Result<Bounds<DevicePixels>> {
+                NoopTextSystem::new().glyph_raster_bounds(params)
+            }
+            fn rasterize_glyph(
+                &self,
+                params: &RenderGlyphParams,
+                raster_bounds: Bounds<DevicePixels>,
+            ) -> anyhow::Result<(Size<DevicePixels>, Vec<u8>)> {
+                NoopTextSystem::new().rasterize_glyph(params, raster_bounds)
+            }
+            fn layout_line(&self, text: &str, font_size: Pixels, runs: &[FontRun]) -> LineLayout {
+                self.layouts.fetch_add(1, Ordering::Relaxed);
+                NoopTextSystem::new().layout_line(text, font_size, runs)
+            }
+            fn recommended_rendering_mode(
+                &self,
+                font_id: FontId,
+                font_size: Pixels,
+            ) -> TextRenderingMode {
+                NoopTextSystem::new().recommended_rendering_mode(font_id, font_size)
+            }
+            fn forget_unused_glyphs(&self) -> Vec<(FontId, GlyphId)> {
+                std::mem::take(&mut *self.forget.lock())
+            }
+        }
+
+        let platform = Arc::new(Forgetful::default());
+        let text_system = WindowTextSystem::new(Arc::new(TextSystem::new(platform.clone())));
+        let shape = |text: &'static str| {
+            let runs = [TextRun {
+                len: text.len(),
+                font: font(".ZedMono"),
+                ..Default::default()
+            }];
+            text_system
+                .shape_text(text.into(), px(14.), &runs, Some(px(100.)), None)
+                .unwrap()
+                .remove(0)
+                .layout
+        };
+        let held = shape("held");
+        let laid_out = platform.layouts.load(Ordering::Relaxed);
+        let glyph = |id| RenderGlyphParams {
+            font_id: FontId(1),
+            glyph_id: GlyphId(id),
+            font_size: px(14.),
+            subpixel_variant: Default::default(),
+            scale_factor: 1.,
+            is_emoji: false,
+            subpixel_rendering: false,
+            dilation: 0,
+        };
+        text_system.raster_bounds(&glyph(1)).unwrap();
+        text_system.raster_bounds(&glyph(2)).unwrap();
+
+        // Nothing forgotten: nothing changes.
+        assert!(text_system.collect_glyph_garbage().is_empty());
+        assert!(Arc::ptr_eq(&shape("held"), &held));
+        assert_eq!(platform.layouts.load(Ordering::Relaxed), laid_out);
+
+        *platform.forget.lock() = vec![(FontId(1), GlyphId(1))];
+        assert_eq!(text_system.collect_glyph_garbage(), vec![glyph(1)]);
+        let raster_bounds = text_system.raster_bounds.read();
+        assert!(!raster_bounds.contains_key(&glyph(1)));
+        assert!(raster_bounds.contains_key(&glyph(2)));
+        drop(raster_bounds);
+        // Held, but laid out again: no layout keeps a forgotten id.
+        assert!(!Arc::ptr_eq(&shape("held"), &held));
+        assert_eq!(platform.layouts.load(Ordering::Relaxed), laid_out + 1);
+    }
+
     #[test]
     fn layouts_held_outside_the_cache_outlive_frames_that_dont_use_them() {
         let text_system =

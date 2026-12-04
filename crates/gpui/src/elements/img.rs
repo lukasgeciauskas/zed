@@ -709,9 +709,8 @@ impl Asset for ImageAssetLoader {
             #[cfg(target_family = "wasm")]
             let decoded: Result<Arc<RenderImage>, ImageCacheError> =
                 if image::guess_format(&bytes).is_ok() {
-                    crate::web_image::decode_frames_on_main_thread(executor, bytes)
+                    crate::web_image::decode_image_on_main_thread(executor, bytes)
                         .await
-                        .map(|frames| Arc::new(RenderImage::new(frames)))
                         .map_err(Into::into)
                 } else {
                     svg_renderer

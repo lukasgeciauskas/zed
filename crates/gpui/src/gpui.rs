@@ -30,6 +30,9 @@ mod app;
 mod arena;
 mod asset_cache;
 mod assets;
+/// Astryx patches R60 and R61: atlas tiles the page draws, staged for a browser build's atlas.
+#[cfg(target_family = "wasm")]
+pub mod atlas_staging;
 mod bounds_tree;
 mod color;
 mod element;

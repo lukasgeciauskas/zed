@@ -24,6 +24,11 @@
 //!   `<use>` of another file; `data:` URLs do), and scripts and animations don't run;
 //! - a `width` or `height` in `em` or `ex` is sized by the browser's default font (usvg's is
 //!   12 pixels, the browser's 16).
+//!
+//! Where the page's readback is randomized or blocked (a fingerprinting protection, Astryx
+//! patch R61), nothing is read back: an icon's mask is staged for the atlas as a snapshot of the
+//! canvas (`atlas_staging`), and a [`RenderImage`] holds transparent pixels and is painted
+//! from the page's snapshot of it (`web_image`).
 
 use super::{
     RenderSvgParams, SMOOTH_SVG_SCALE_FACTOR, SvgSize, SvgTextFont,
@@ -31,7 +36,7 @@ use super::{
 };
 use crate::{
     AssetSource, DevicePixels, EntityId, IsZero, RenderImage, Result, SendForegroundExecutor,
-    SharedString, Size, web_image,
+    SharedString, Size, atlas_staging, web_image,
 };
 use gpui_util::collections::FxHashMap;
 use futures::channel::oneshot;
@@ -211,6 +216,13 @@ impl SvgRenderer {
             let Some(decoded) = decoded(bytes)? else {
                 return Ok(None);
             };
+            // R61: where readback is noise, the mask is a snapshot the atlas copies (no bytes).
+            if !atlas_staging::readback_is_trusted() {
+                let (width, height, image) = snapshot(&decoded, SvgSize::Size(params.size), true)?;
+                atlas_staging::stage_atlas_upload(image);
+                let size = Size::new(DevicePixels(width as i32), DevicePixels(height as i32));
+                return Ok(Some((size, Vec::new())));
+            }
             let (width, height, pixels) = rasterize(&decoded, SvgSize::Size(params.size))?;
             let size = Size::new(DevicePixels(width as i32), DevicePixels(height as i32));
             let alpha_mask = pixels.chunks_exact(4).map(|pixel| pixel[3]).collect();
@@ -419,6 +431,31 @@ fn rasterize(decoded: &Decoded, size: SvgSize) -> Result<(u32, u32, Vec<u8>), Sv
     Ok((pixel_width, pixel_height, pixels))
 }
 
+/// R61: a snapshot of the document drawn at `size` for the atlas (see [`web_image::snapshot`]):
+/// its width, height and image.
+fn snapshot(
+    decoded: &Decoded,
+    size: SvgSize,
+    coverage: bool,
+) -> Result<(u32, u32, web_sys::ImageBitmap), SvgError> {
+    let (width, height) = raster_size(decoded.size, size);
+    let (pixel_width, pixel_height) = (width as u32, height as u32);
+    if pixel_width == 0 || pixel_height == 0 {
+        return Err(SvgError::InvalidSize);
+    }
+    let image = web_image::snapshot(pixel_width, pixel_height, coverage, |context| {
+        context.draw_image_with_html_image_element_and_dw_and_dh(
+            &decoded.image,
+            0.,
+            0.,
+            f64::from(width),
+            f64::from(height),
+        )
+    })
+    .map_err(|error| SvgError::Invalid(error.to_string().into()))?;
+    Ok((pixel_width, pixel_height, image))
+}
+
 /// The document as a [`RenderImage`], as native `render_parsed` makes it.
 fn render_image(decoded: &Decoded, size: SvgSize) -> Result<Arc<RenderImage>, SvgError> {
     let (size, image_scale_factor) = match size {
@@ -429,6 +466,14 @@ fn render_image(decoded: &Decoded, size: SvgSize) -> Result<Arc<RenderImage>, Sv
             SMOOTH_SVG_SCALE_FACTOR,
         ),
     };
+    // R61: where readback is noise, transparent pixels painted from the page's snapshot.
+    if !atlas_staging::readback_is_trusted() {
+        let (width, height, image) = snapshot(decoded, size, false)?;
+        let mut image = web_image::snapshot_image(width, height, image)
+            .map_err(|error| SvgError::Invalid(error.to_string().into()))?;
+        image.scale_factor = image_scale_factor;
+        return Ok(Arc::new(image));
+    }
     let (width, height, mut pixels) = rasterize(decoded, size)?;
     // Straight RGBA to BGRA, which is what `swap_rgba_pa_to_bgra` makes of a native pixmap.
     for pixel in pixels.chunks_exact_mut(4) {

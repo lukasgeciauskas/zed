@@ -1,7 +1,8 @@
 //! Astryx patch R59: GPUI's text shaped and drawn by the page (`BrowserTextSystem`). See
-//! `browser_text.rs` for the design; this file holds the fonts, the caches and the counters.
+//! `browser_text.rs` for the design; this file holds the fonts and the caches.
 
 use super::canvas;
+use super::glyphs::{GlyphTable, GlyphText};
 use super::layout::{self, BrowserCluster, EMPTY_GLYPH, LayoutOptions, Measure};
 use super::sfnt::{self, FaceInfo};
 use anyhow::{Context as _, Result, bail, ensure};
@@ -11,11 +12,15 @@ use gpui::{
     SUBPIXEL_VARIANTS_X, SUBPIXEL_VARIANTS_Y, Size, TextRenderingMode, point, size,
 };
 use parking_lot::RwLock;
-use std::{borrow::Cow, cell::RefCell, collections::HashMap, fmt::Write as _, sync::Arc};
-use wasm_bindgen::{JsValue, closure::Closure};
+use std::{borrow::Cow, collections::HashMap, sync::Arc};
 
 /// Measurements kept before the caches start over.
 const MAX_CACHED: usize = 50_000;
+
+/// R61: texts of more than one character kept as pseudo-glyphs before the least recently used
+/// are forgotten (`glyphs`). A page draws a few hundred; a live page of Arabic words or code
+/// adds more as it runs.
+const MAX_GLYPHS: usize = 8192;
 
 /// Families the page knows without the app loading them.
 const GENERIC_FAMILIES: &[&str] = &[
@@ -43,13 +48,13 @@ pub(crate) struct BrowserTextSystem {
     system_font_fallback: String,
 }
 
-#[derive(Default)]
 struct State {
     faces: Vec<Face>,
     fonts: Vec<BrowserFont>,
     font_ids: HashMap<FontKey, FontId>,
-    glyphs: Vec<GlyphEntry>,
-    glyph_ids: HashMap<(FontId, bool, bool), HashMap<Box<str>, GlyphId>>,
+    glyphs: GlyphTable,
+    /// R61: CSS fonts by font, size and color, since glyphs ask for theirs twice each.
+    css: HashMap<(FontId, u32, bool), Arc<str>>,
     widths: HashMap<(FontId, u32, bool), HashMap<Box<str>, f32>>,
     prefixes: HashMap<(FontId, u32, bool), HashMap<Box<str>, Arc<[f32]>>>,
     cached: usize,
@@ -71,7 +76,10 @@ struct BrowserFont {
     weight: u16,
     style: &'static str,
     metrics: FontMetrics,
+    /// Letter-spaced text (GPUI turns its ligatures off, R38): its clusters move.
     draws_clusters: bool,
+    /// R61: monospaced, so its runs of code symbols are drawn whole.
+    monospace: bool,
 }
 
 #[derive(Clone, PartialEq, Eq, Hash)]
@@ -83,122 +91,53 @@ struct FontKey {
     style: FontStyle,
 }
 
-/// A pseudo-glyph: a cluster (or a word drawn whole) in a font and direction.
-struct GlyphEntry {
-    font: FontId,
-    text: Box<str>,
-    rtl: bool,
-    color: bool,
-}
-
-/// What the browser text system did, for `window.__gpuiTextStats()`.
-#[derive(Default)]
-struct Stats {
-    layouts: u64,
-    layout_ms: f64,
-    measured: u64,
-    prefix_units: u64,
-    prefixes: u64,
-    cluster_calls: u64,
-    rasters: u64,
-    raster_ms: f64,
-    ink_boxes: u64,
-}
-
-thread_local! {
-    static STATS: RefCell<Stats> = RefCell::new(Stats::default());
-    static PERFORMANCE: Option<web_sys::Performance> =
-        web_sys::window().and_then(|window| window.performance());
-}
-
-fn now() -> f64 {
-    PERFORMANCE.with(|performance| performance.as_ref().map_or(0., |p| p.now()))
-}
-
-fn count(update: impl FnOnce(&mut Stats)) {
-    STATS.with(|stats| update(&mut stats.borrow_mut()));
-}
-
 impl BrowserTextSystem {
     pub(crate) fn new(system_font_fallback: &str) -> Self {
         let has_clusters = canvas::has_clusters();
-        let options = options_from_page(has_clusters);
-        install_stats(options, has_clusters);
+        #[cfg(feature = "browser-text-stats")]
+        super::stats::install(has_clusters);
         Self {
             state: RwLock::new(State {
+                faces: Vec::new(),
+                fonts: Vec::new(),
+                font_ids: HashMap::new(),
+                glyphs: GlyphTable::new(MAX_GLYPHS),
+                css: HashMap::new(),
+                widths: HashMap::new(),
+                prefixes: HashMap::new(),
+                cached: 0,
                 has_clusters,
-                ..State::default()
             }),
-            options,
+            options: LayoutOptions {
+                browser_clusters: has_clusters,
+            },
             system_font_fallback: system_font_fallback.to_string(),
         }
     }
 }
 
-/// The page address's `gpui-text` options (a measuring prototype's switches): `word` draws
-/// each word as one image, `prefix` measures prefixes even where the page has clusters.
-fn options_from_page(has_clusters: bool) -> LayoutOptions {
-    let search = web_sys::window()
-        .and_then(|window| window.location().search().ok())
-        .unwrap_or_default();
-    let switches: Vec<String> = search
-        .trim_start_matches('?')
-        .split('&')
-        .filter_map(|pair| pair.strip_prefix("gpui-text="))
-        .flat_map(|value| value.split(',').map(str::to_owned).collect::<Vec<_>>())
-        .collect();
-    LayoutOptions {
-        word_images: switches.iter().any(|switch| switch == "word"),
-        browser_clusters: has_clusters && !switches.iter().any(|switch| switch == "prefix"),
-    }
-}
-
-fn install_stats(options: LayoutOptions, has_clusters: bool) {
-    let report = Closure::<dyn Fn() -> String>::new(move || {
-        STATS.with(|stats| {
-            let stats = stats.borrow();
-            let mut json = String::new();
-            let _ = write!(
-                json,
-                "{{\"images\":\"{}\",\"positions\":\"{}\",\"pageHasClusters\":{has_clusters},\"layouts\":{},\"layoutMs\":{:.2},\"measured\":{},\"prefixUnits\":{},\"prefixes\":{},\"clusterCalls\":{},\"inkBoxes\":{},\"rasters\":{},\"rasterMs\":{:.2}}}",
-                if options.word_images { "word" } else { "cluster" },
-                if options.browser_clusters { "clusters" } else { "prefix" },
-                stats.layouts,
-                stats.layout_ms,
-                stats.measured,
-                stats.prefix_units,
-                stats.prefixes,
-                stats.cluster_calls,
-                stats.ink_boxes,
-                stats.rasters,
-                stats.raster_ms,
-            );
-            json
-        })
-    });
-    if let Some(window) = web_sys::window() {
-        let _ = js_sys::Reflect::set(
-            &window,
-            &JsValue::from_str("__gpuiTextStats"),
-            report.as_ref(),
-        );
-    }
-    report.forget();
-}
-
 impl State {
-    fn css(&self, font: FontId, font_size: f32, color: bool) -> String {
-        let Some(font) = self.fonts.get(font.0) else {
-            return format!("{font_size}px sans-serif");
-        };
-        if color {
-            format!("{font_size}px {EMOJI_FAMILIES}, {}", font.families)
-        } else {
-            format!(
+    fn css(&mut self, font_id: FontId, font_size: f32, color: bool) -> Arc<str> {
+        let key = (font_id, font_size.to_bits(), color);
+        if let Some(css) = self.css.get(&key) {
+            return css.clone();
+        }
+        let css: Arc<str> = match self.fonts.get(font_id.0) {
+            None => format!("{font_size}px sans-serif").into(),
+            Some(font) if color => {
+                format!("{font_size}px {EMOJI_FAMILIES}, {}", font.families).into()
+            }
+            Some(font) => format!(
                 "{} {} {font_size}px {}",
                 font.style, font.weight, font.families
             )
+            .into(),
+        };
+        if self.css.len() >= 4096 {
+            self.css.clear();
         }
+        self.css.insert(key, css.clone());
+        css
     }
 
     fn best_face(&self, family: &str, font: &Font) -> Option<usize> {
@@ -238,31 +177,9 @@ impl State {
         Ok(alias)
     }
 
-    fn intern(&mut self, font: FontId, text: &str, rtl: bool, color: bool) -> GlyphId {
-        let ids = self.glyph_ids.entry((font, rtl, color)).or_default();
-        if let Some(id) = ids.get(text) {
-            return *id;
-        }
-        let id = GlyphId(
-            u32::try_from(self.glyphs.len())
-                .unwrap_or(u32::MAX - 1)
-                .min(u32::MAX - 1),
-        );
-        self.glyphs.push(GlyphEntry {
-            font,
-            text: text.into(),
-            rtl,
-            color,
-        });
-        ids.insert(text.into(), id);
-        id
-    }
-
-    fn glyph_entry(&self, font: FontId, glyph: GlyphId) -> Result<&GlyphEntry> {
-        self.glyphs
-            .get(glyph.0 as usize)
-            .filter(|entry| entry.font == font)
-            .context("unknown pseudo-glyph")
+    /// What a pseudo-glyph draws.
+    fn glyph_text(&mut self, font: FontId, glyph: GlyphId) -> Result<GlyphText<'_>> {
+        self.glyphs.get(font, glyph).context("unknown pseudo-glyph")
     }
 
     fn note_cached(&mut self) {
@@ -283,7 +200,7 @@ impl Measure for State {
             return *width;
         }
         let css = self.css(font, size, false);
-        count(|stats| stats.measured += 1);
+        count!(|stats| stats.measured += 1);
         let width = canvas::width(&css, rtl, text).unwrap_or_else(|error| {
             log::warn!("measuring text failed: {error:#}");
             0.
@@ -324,7 +241,7 @@ impl Measure for State {
         }
         ends16.extend(wanted.map(|_| units));
         let css = self.css(font, size, false);
-        count(|stats| {
+        count!(|stats| {
             stats.prefix_units += 1;
             stats.prefixes += ends.len() as u64;
         });
@@ -353,7 +270,7 @@ impl Measure for State {
             return None;
         }
         let css = self.css(font, f32::from(font_size), false);
-        count(|stats| stats.cluster_calls += 1);
+        count!(|stats| stats.cluster_calls += 1);
         let (width, clusters) = match canvas::clusters(&css, rtl, text) {
             Ok(Some(found)) => found,
             Ok(None) => return None,
@@ -384,7 +301,7 @@ impl Measure for State {
     }
 
     fn glyph(&mut self, font: FontId, text: &str, rtl: bool, color: bool) -> GlyphId {
-        self.intern(font, text, rtl, color)
+        self.glyphs.intern(font, text, rtl, color)
     }
 
     fn line_metrics(&mut self, font: FontId, font_size: Pixels) -> (f32, f32) {
@@ -394,10 +311,10 @@ impl Measure for State {
         })
     }
 
-    fn draws_clusters(&mut self, font: FontId) -> bool {
+    fn draws_symbol_runs(&mut self, font: FontId) -> bool {
         self.fonts
             .get(font.0)
-            .is_some_and(|font| font.draws_clusters)
+            .is_some_and(|font| font.monospace && !font.draws_clusters)
     }
 }
 
@@ -510,6 +427,7 @@ impl PlatformTextSystem for BrowserTextSystem {
             style,
             metrics,
             draws_clusters,
+            monospace,
         });
         state.font_ids.insert(key, id);
         Ok(id)
@@ -545,15 +463,20 @@ impl PlatformTextSystem for BrowserTextSystem {
         let mut buffer = [0; 4];
         let text = character.encode_utf8(&mut buffer);
         let color = layout::is_emoji(text);
-        Some(self.state.write().intern(font_id, text, false, color))
+        Some(
+            self.state
+                .write()
+                .glyphs
+                .intern(font_id, text, false, color),
+        )
     }
 
     fn glyph_raster_bounds(&self, params: &RenderGlyphParams) -> Result<Bounds<DevicePixels>> {
         if params.glyph_id == EMPTY_GLYPH {
             return Ok(Bounds::default());
         }
-        let (css, rtl, text) = self.glyph_drawing(params)?;
-        count(|stats| stats.ink_boxes += 1);
+        let (css, rtl, text, _) = self.glyph_drawing(params)?;
+        count!(|stats| stats.ink_boxes += 1);
         let ink = canvas::ink(&css, rtl, &text)?;
         if ink.right <= ink.left || ink.ascent + ink.descent <= 0. {
             return Ok(Bounds::default());
@@ -586,45 +509,47 @@ impl PlatformTextSystem for BrowserTextSystem {
         if params.glyph_id == EMPTY_GLYPH {
             return Ok((Size::default(), Vec::new()));
         }
-        let start = now();
-        let (css, rtl, text) = self.glyph_drawing(params)?;
-        let color = self
-            .state
-            .read()
-            .glyph_entry(params.font_id, params.glyph_id)?
-            .color;
+        #[cfg(feature = "browser-text-stats")]
+        let start = super::stats::now();
+        let (css, rtl, text, color) = self.glyph_drawing(params)?;
         let mut pixels =
             match canvas::rasterize(&css, rtl, &text, bounds, subpixel_offset(params), color)? {
                 canvas::Raster::Pixels(pixels) => pixels,
-                // Copied into the atlas from the canvas: no bytes.
+                // Staged for the atlas, which takes the pixels later: no bytes now.
                 canvas::Raster::Staged => Vec::new(),
             };
         if params.subpixel_rendering && !color {
             pixels = pixels.into_iter().flat_map(|alpha| [alpha; 4]).collect();
         }
-        let elapsed = now() - start;
-        count(|stats| {
+        count!(|stats| {
             stats.rasters += 1;
-            stats.raster_ms += elapsed;
+            stats.raster_ms += super::stats::now() - start;
         });
         Ok((bounds.size, pixels))
     }
 
     fn layout_line(&self, text: &str, font_size: Pixels, runs: &[FontRun]) -> LineLayout {
-        let start = now();
-        let layout = layout::layout_line(
-            text,
-            font_size,
-            runs,
-            &mut *self.state.write(),
-            self.options,
-        );
-        let elapsed = now() - start;
-        count(|stats| {
+        #[cfg(feature = "browser-text-stats")]
+        let start = super::stats::now();
+        let mut state = self.state.write();
+        let layout = layout::layout_line(text, font_size, runs, &mut *state, self.options);
+        count!(|stats| {
             stats.layouts += 1;
-            stats.layout_ms += elapsed;
+            stats.layout_ms += super::stats::now() - start;
+            stats.table = state.glyphs.len() as u64;
         });
         layout
+    }
+
+    fn forget_unused_glyphs(&self) -> Vec<(FontId, GlyphId)> {
+        let forgotten = self.state.write().glyphs.collect();
+        count!(|stats| {
+            if !forgotten.is_empty() {
+                stats.collections += 1;
+                stats.forgotten += forgotten.len() as u64;
+            }
+        });
+        forgotten
     }
 
     fn recommended_rendering_mode(
@@ -643,26 +568,39 @@ impl BrowserTextSystem {
         if glyph_id == EMPTY_GLYPH {
             return Ok(canvas::Ink::default());
         }
-        let state = self.state.read();
-        let entry = state.glyph_entry(font_id, glyph_id)?;
-        let font = state.fonts.get(font_id.0).context("unknown font")?;
-        let css = state.css(font_id, font.metrics.units_per_em as f32, entry.color);
-        canvas::ink(&css, entry.rtl, &entry.text)
+        let mut state = self.state.write();
+        let units_per_em = state
+            .fonts
+            .get(font_id.0)
+            .context("unknown font")?
+            .metrics
+            .units_per_em;
+        let (text, rtl, color) = {
+            let glyph = state.glyph_text(font_id, glyph_id)?;
+            (glyph.text.into_owned(), glyph.rtl, glyph.color)
+        };
+        let css = state.css(font_id, units_per_em as f32, color);
+        canvas::ink(&css, rtl, &text)
     }
 
-    /// What drawing a glyph at its device size takes: the CSS font, the direction, the text.
-    fn glyph_drawing(&self, params: &RenderGlyphParams) -> Result<(String, bool, String)> {
-        let state = self.state.read();
-        let entry = state.glyph_entry(params.font_id, params.glyph_id)?;
+    /// What drawing a glyph at its device size takes: the CSS font, the direction, the text and
+    /// whether it is drawn in color.
+    fn glyph_drawing(&self, params: &RenderGlyphParams) -> Result<(Arc<str>, bool, String, bool)> {
         let font_size = f32::from(params.font_size) * params.scale_factor;
         ensure!(
             font_size.is_finite() && font_size > 0.,
             "invalid glyph size {font_size}"
         );
+        let mut state = self.state.write();
+        let (text, rtl, color) = {
+            let glyph = state.glyph_text(params.font_id, params.glyph_id)?;
+            (glyph.text.into_owned(), glyph.rtl, glyph.color)
+        };
         Ok((
-            state.css(params.font_id, font_size, entry.color),
-            entry.rtl,
-            entry.text.to_string(),
+            state.css(params.font_id, font_size, color),
+            rtl,
+            text,
+            color,
         ))
     }
 }

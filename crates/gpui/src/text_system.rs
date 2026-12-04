@@ -553,6 +553,29 @@ impl TextSystem {
             .rasterize_glyph(params, raster_bounds)
     }
 
+    /// Astryx patch R61: drops the glyphs the platform text system has forgotten
+    /// ([`PlatformTextSystem::forget_unused_glyphs`]) from the raster bounds and, by advancing the
+    /// font generation, from every line layout, and returns the glyphs rendered so far that are
+    /// gone, for the window to drop from its atlas. Called at the start of a frame.
+    pub(crate) fn collect_glyph_garbage(&self) -> Vec<RenderGlyphParams> {
+        let forgotten = self.platform_text_system.forget_unused_glyphs();
+        if forgotten.is_empty() {
+            return Vec::new();
+        }
+        let forgotten: FxHashSet<(FontId, GlyphId)> = forgotten.into_iter().collect();
+        let mut dropped = Vec::new();
+        self.raster_bounds.write().retain(|params, _| {
+            let keep = !forgotten.contains(&(params.font_id, params.glyph_id));
+            if !keep {
+                dropped.push(params.clone());
+            }
+            keep
+        });
+        // As when fonts are added: every layout is made again, so none holds a forgotten id.
+        self.font_generation.fetch_add(1, Ordering::Release);
+        dropped
+    }
+
     /// Returns the dilation level to use for a glyph painted in the given color.
     pub(crate) fn glyph_dilation_for_color(&self, color: Hsla) -> u8 {
         self.platform_text_system.glyph_dilation_for_color(color)

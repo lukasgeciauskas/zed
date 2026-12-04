@@ -29,8 +29,10 @@ browser-text = [
     "web-sys/FontFaceSet",
     # Glyph images copied to the atlas on the GPU where the page's readback is noise.
     "web-sys/ImageBitmap",
-    "web-sys/Performance",
 ]
+# Astryx patch R61: `window.__gpuiTextStats()`, what the browser text system measured and drew
+# and how long it took (for measuring; off in production).
+browser-text-stats = ["browser-text", "web-sys/Performance"]
 
 [lib]
 path = "src/gpui_web.rs"

@@ -4659,6 +4659,15 @@ impl Window {
         if self.platform_window.prepare_frame() {
             self.refresh();
         }
+        // Astryx patch R61: glyphs the platform text system has forgotten leave the atlas, and
+        // every view is laid out and painted again, so no kept view replays a sprite of one.
+        let forgotten_glyphs = self.text_system().collect_glyph_garbage();
+        if !forgotten_glyphs.is_empty() {
+            for params in forgotten_glyphs {
+                self.sprite_atlas.remove(&params.into());
+            }
+            self.refresh();
+        }
         let offscreen_layers_supported = self.platform_window.supports_offscreen_layers();
         if offscreen_layers_supported != self.offscreen_layers_supported {
             // Cached views painted for the other path are painted again.
@@ -6855,6 +6864,12 @@ impl Window {
         let tile = self
             .sprite_atlas
             .get_or_insert_with(AtlasKey::from(params), &mut || {
+                // Astryx patch R61: an image the page decoded where its readback is noise is
+                // copied into the atlas from the page's snapshot of it.
+                #[cfg(target_family = "wasm")]
+                if crate::web_image::stage_snapshot(data.id, frame_index) {
+                    return Ok(Some((data.size(frame_index), Cow::Borrowed(&[][..]))));
+                }
                 Ok(Some((
                     frame_size,
                     Cow::Borrowed(
