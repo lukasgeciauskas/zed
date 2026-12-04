@@ -68,6 +68,8 @@ struct DirectWriteState {
     glyph_utf16_starts_scratch: Vec<usize>,
     run_order_scratch: Vec<(f32, usize)>,
     index_converter: StringIndexConverter,
+    /// Numbers put together from glyphs shaped once, by font and size (Astryx patch R69).
+    composed: FxHashMap<(FontId, u32), Composed>,
 }
 
 impl DirectWriteTextSystem {
@@ -123,6 +125,7 @@ impl DirectWriteTextSystem {
                 glyph_utf16_starts_scratch: Vec::new(),
                 run_order_scratch: Vec::new(),
                 index_converter: StringIndexConverter::default(),
+                composed: FxHashMap::default(),
             }),
         })
     }
@@ -416,6 +419,51 @@ impl DirectWriteState {
         None
     }
 
+    /// A line of digits and the signs numbers are written with, put together from glyphs
+    /// this font shaped once (Astryx patch R69), or `None` to shape it.
+    fn compose_line(
+        &mut self,
+        components: &DirectWriteComponents,
+        text: &str,
+        font_size: Pixels,
+        font_id: FontId,
+    ) -> Option<LineLayout> {
+        if text.is_empty() || text.len() > COMPOSED_MAX_BYTES {
+            return None;
+        }
+        let mut symbols = SmallVec::<[u8; 32]>::new();
+        for character in text.chars() {
+            symbols.push(composed_symbol(character)?);
+        }
+        let key = (font_id, font_size.as_f32().to_bits());
+        let entry = self.composed.entry(key).or_insert(Composed::Counting(0));
+        match entry {
+            Composed::Counting(count) if *count + 1 < COMPOSED_AFTER_LINES => {
+                *count += 1;
+                return None;
+            }
+            Composed::Counting(_) => {
+                let glyphs = ComposedGlyphs::shape(self, components, font_id, font_size);
+                self.composed.insert(
+                    key,
+                    glyphs.map_or(Composed::Unusable, |glyphs| {
+                        Composed::Ready(Box::new(glyphs))
+                    }),
+                );
+            }
+            Composed::Ready(_) | Composed::Unusable => {}
+        }
+        match self.composed.get(&key) {
+            Some(Composed::Ready(glyphs)) if glyphs.composes(&symbols) => {
+                // The font id DirectWrite's run would report: the one GPUI keeps for the
+                // face now (a font registered later with the same face takes it over).
+                let run_font_id = *self.font_info_cache.get(&glyphs.face_key)?;
+                Some(glyphs.compose(text, &symbols, font_size, run_font_id))
+            }
+            _ => None,
+        }
+    }
+
     fn layout_line(
         &mut self,
         components: &DirectWriteComponents,
@@ -423,6 +471,12 @@ impl DirectWriteState {
         font_size: Pixels,
         font_runs: &[FontRun],
     ) -> Result<LineLayout> {
+        if let [run] = font_runs
+            && run.len == text.len()
+            && let Some(layout) = self.compose_line(components, text, font_size, run.font_id)
+        {
+            return Ok(layout);
+        }
         let tab_interval = if let Some(first_run) = font_runs.first() {
             let key = (first_run.font_id, font_size);
             let interval = match self.tab_intervals.get(&key).copied() {
@@ -517,6 +571,19 @@ impl DirectWriteState {
         font_size: Pixels,
         font_runs: &[FontRun],
         tab_interval: Option<Pixels>,
+    ) -> Result<LineLayout> {
+        self.layout_line_captured(components, text, font_size, font_runs, None)
+    }
+
+    /// Lays a line out, and hands `raw` what DirectWrite shaped: each glyph's advance and
+    /// offsets as it gave them (Astryx patch R69).
+    fn layout_line_captured(
+        &mut self,
+        components: &DirectWriteComponents,
+        text: &str,
+        font_size: Pixels,
+        font_runs: &[FontRun],
+        raw: Option<&mut Vec<RawGlyph>>,
     ) -> Result<LineLayout> {
         if font_runs.is_empty() {
             return Ok(LineLayout {
@@ -619,6 +686,7 @@ impl DirectWriteState {
                 runs_in_visual_order: true,
                 layout: &text_layout,
                 width: 0.0,
+                raw,
             };
             text_layout.Draw(
                 Some((&raw mut renderer_context).cast::<c_void>().cast_const()),
@@ -1232,6 +1300,8 @@ struct RendererContext<'t, 'a, 'b> {
     runs_in_visual_order: bool,
     layout: &'b IDWriteTextLayout,
     width: f32,
+    /// Where a caller wants the glyphs as DirectWrite shaped them (Astryx patch R69).
+    raw: Option<&'b mut Vec<RawGlyph>>,
 }
 
 impl RendererContext<'_, '_, '_> {
@@ -1412,6 +1482,19 @@ impl IDWriteTextRenderer_Impl for TextRenderer_Impl {
                 });
                 context.width = context.width.max(metrics.left + metrics.width);
                 run_left = run_left.min(metrics.left);
+                // A tab is never a composed character (Astryx patch R69).
+                if let Some(raw) = context.raw.as_deref_mut() {
+                    raw.push(RawGlyph {
+                        face_key: font_face_key,
+                        font_id,
+                        id: space,
+                        advance: metrics.width,
+                        advance_offset: 0.,
+                        ascender_offset: 0.,
+                        one_to_one: false,
+                        is_emoji: false,
+                    });
+                }
             }
             if !glyphs.is_empty() {
                 context.push_run(run_left, ShapedRun { font_id, glyphs });
@@ -1453,6 +1536,12 @@ impl IDWriteTextRenderer_Impl for TextRenderer_Impl {
                 glyph_count,
                 &mut context.text_system.glyph_utf16_starts_scratch,
             );
+            // Astryx patch R69: which glyphs are one character each, for the composed numbers'
+            // table (only while it is being built or checked).
+            let one_to_one = context
+                .raw
+                .is_some()
+                .then(|| one_to_one_glyphs(cluster_map, glyph_count));
             // At odd bidi levels the glyphs extend leftwards from the baseline origin.
             let is_rtl = glyphrun.bidiLevel % 2 == 1;
             let mut advance = 0.0;
@@ -1469,6 +1558,18 @@ impl IDWriteTextRenderer_Impl for TextRenderer_Impl {
                 };
                 let utf16_idx = desc.textPosition as usize + glyph_utf16_starts[glyph_idx];
                 advance += glyph_advance;
+                if let Some(raw) = context.raw.as_deref_mut() {
+                    raw.push(RawGlyph {
+                        face_key: font_face_key,
+                        font_id,
+                        id: *glyph_id,
+                        advance: glyph_advance,
+                        advance_offset: offset.advanceOffset,
+                        ascender_offset: offset.ascenderOffset,
+                        one_to_one: one_to_one.as_ref().is_some_and(|flags| flags[glyph_idx]),
+                        is_emoji,
+                    });
+                }
                 ShapedGlyph {
                     id,
                     position: point(px(x), px(-offset.ascenderOffset)),
@@ -1602,6 +1703,31 @@ impl StringIndexConverter {
             .copied()
             .unwrap_or(self.len)
     }
+}
+
+/// Astryx patch R69: for each glyph of a run, whether it is one UTF-16 unit drawn as one glyph,
+/// from DirectWrite's cluster map (the UTF-16 unit to the first glyph of its cluster). Only
+/// such glyphs can be put together into a number from the table.
+fn one_to_one_glyphs(cluster_map: &[u16], glyph_count: usize) -> Vec<bool> {
+    let mut units = vec![0usize; glyph_count];
+    let mut starts: Vec<usize> = Vec::new();
+    for &glyph in cluster_map {
+        let glyph = glyph as usize;
+        if glyph < glyph_count {
+            units[glyph] += 1;
+            if starts.last() != Some(&glyph) {
+                starts.push(glyph);
+            }
+        }
+    }
+    starts.sort_unstable();
+    starts.dedup();
+    let mut flags = vec![false; glyph_count];
+    for (i, &start) in starts.iter().enumerate() {
+        let next = starts.get(i + 1).copied().unwrap_or(glyph_count);
+        flags[start] = units[start] == 1 && next == start + 1;
+    }
+    flags
 }
 
 /// Returns the UTF-16 offset, relative to the run, of the cluster each glyph
@@ -1860,6 +1986,349 @@ fn is_color_glyph(
     .is_ok()
 }
 
+/// What a font and size compose (Astryx patch R69).
+enum Composed {
+    /// How many lines of composable characters it shaped so far. A table is made only once
+    /// a font and size has shaped [`COMPOSED_AFTER_LINES`] of them, so a window's first
+    /// frames, which show few numbers in many fonts, pay nothing for it.
+    Counting(u32),
+    Ready(Box<ComposedGlyphs>),
+    /// Its glyphs depend on more than the pair they are in (contextual alternates, a
+    /// fallback font, a ligature): every line is shaped.
+    Unusable,
+}
+
+const COMPOSED_AFTER_LINES: u32 = 32;
+const COMPOSED_MAX_BYTES: usize = 64;
+
+/// The characters numbers are written with: digits, their separators, signs and percent.
+const COMPOSED_CHARACTERS: [char; 16] = [
+    '0', '1', '2', '3', '4', '5', '6', '7', '8', '9', '.', ',', '+', '-', '%', '\u{2212}',
+];
+
+fn composed_symbol(character: char) -> Option<u8> {
+    match character {
+        '0'..='9' => Some(character as u8 - b'0'),
+        '.' => Some(10),
+        ',' => Some(11),
+        '+' => Some(12),
+        '-' => Some(13),
+        '%' => Some(14),
+        '\u{2212}' => Some(15),
+        _ => None,
+    }
+}
+
+/// A glyph as DirectWrite shaped it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct RawGlyph {
+    /// The face DirectWrite drew it from, and the font id GPUI reports for that face.
+    face_key: usize,
+    font_id: FontId,
+    id: u16,
+    advance: f32,
+    advance_offset: f32,
+    ascender_offset: f32,
+    /// One glyph for one UTF-16 unit.
+    one_to_one: bool,
+    is_emoji: bool,
+}
+
+/// A font's glyphs for [`COMPOSED_CHARACTERS`] at one size, and their advances before each
+/// other one and at a line's end: everything DirectWrite's shaping of a line of them gives,
+/// when the font kerns them in pairs and substitutes none of them in context (Astryx patch
+/// R69). A character the font does substitute in context (Inter draws a sign after a digit
+/// as a figure-height one) is composed only where nothing comes before it, at a line's
+/// start: a leading sign.
+///
+/// Shaping a line is most of what a changing number costs (about 15 µs a line, in
+/// `IDWriteTextLayout`'s analysis); a dashboard changes a hundred of them a second. A line
+/// put together from this table is the line DirectWrite would give, glyph for glyph and
+/// bit for bit: the table is only used once lines holding every pair of its characters, in
+/// two orders and after each leading sign, came out of DirectWrite exactly as the table
+/// puts them together.
+struct ComposedGlyphs {
+    /// The face DirectWrite shapes them from. A line's run reports the font id GPUI keeps
+    /// for that face when it is composed, as when it is shaped.
+    face_key: usize,
+    glyphs: [u16; 16],
+    /// The advance of each character at a line's end.
+    alone: [f32; 16],
+    /// The advance of each character before each other one (kerning included); for a
+    /// character composed only at a line's start, its advance there.
+    pairs: [[f32; 16]; 16],
+    /// Composed anywhere: the font never draws it otherwise.
+    free: [bool; 16],
+    /// Composed at a line's start.
+    leading: [bool; 16],
+    /// A leading character's glyph before each free one (Inter draws a sign beside a
+    /// figure as a figure-height one).
+    lead_glyphs: [[u16; 16]; 16],
+    advance_offset: f32,
+    ascender_offset: f32,
+    ascent: Pixels,
+    descent: Pixels,
+}
+
+impl ComposedGlyphs {
+    /// Shapes the characters alone, in lines holding every pair of them and after each
+    /// other at a line's start, and keeps what they shaped to if lines of them come out
+    /// exactly as the table puts them together.
+    fn shape(
+        state: &mut DirectWriteState,
+        components: &DirectWriteComponents,
+        font_id: FontId,
+        font_size: Pixels,
+    ) -> Option<Self> {
+        let mut shape = |text: &str| -> Option<(LineLayout, Vec<RawGlyph>)> {
+            let mut raw = Vec::with_capacity(text.len());
+            let layout = state
+                .layout_line_captured(
+                    components,
+                    text,
+                    font_size,
+                    &[FontRun {
+                        len: text.len(),
+                        font_id,
+                    }],
+                    Some(&mut raw),
+                )
+                .ok()?;
+            (raw.len() == text.chars().count()).then_some((layout, raw))
+        };
+        let mut table = ComposedGlyphs {
+            face_key: 0,
+            glyphs: [0; 16],
+            alone: [0.; 16],
+            pairs: [[0.; 16]; 16],
+            free: [true; 16],
+            leading: [true; 16],
+            lead_glyphs: [[0; 16]; 16],
+            advance_offset: 0.,
+            ascender_offset: 0.,
+            ascent: px(0.),
+            descent: px(0.),
+        };
+        // Every glyph from one face, the first character's: no fallback.
+        let mut run_font_id = font_id;
+        for (symbol, character) in COMPOSED_CHARACTERS.iter().enumerate() {
+            let (layout, raw) = shape(&character.to_string())?;
+            let [glyph] = raw.as_slice() else {
+                return None;
+            };
+            if symbol == 0 {
+                table.face_key = glyph.face_key;
+                run_font_id = glyph.font_id;
+            }
+            if glyph.face_key != table.face_key
+                || !glyph.one_to_one
+                || glyph.is_emoji
+                || glyph.id == 0
+            {
+                return None;
+            }
+            if symbol == 0 {
+                table.advance_offset = glyph.advance_offset;
+                table.ascender_offset = glyph.ascender_offset;
+                table.ascent = layout.ascent;
+                table.descent = layout.descent;
+            } else if glyph.advance_offset.to_bits() != table.advance_offset.to_bits()
+                || glyph.ascender_offset.to_bits() != table.ascender_offset.to_bits()
+                || layout.ascent != table.ascent
+                || layout.descent != table.descent
+            {
+                return None;
+            }
+            table.glyphs[symbol] = glyph.id;
+            table.alone[symbol] = glyph.advance;
+        }
+        let face_key = table.face_key;
+        let usable =
+            move |raw: &RawGlyph| raw.face_key == face_key && raw.one_to_one && !raw.is_emoji;
+        let all: Vec<u8> = (0..16).collect();
+        // Every ordered pair, in two orders: which characters the font draws otherwise in
+        // some company, and the others' advances before each other.
+        let probe = every_pair(&all);
+        let reversed: String = probe.chars().rev().collect();
+        for text in [&probe, &reversed] {
+            let (_, raw) = shape(text)?;
+            let symbols: Vec<u8> = text.chars().filter_map(composed_symbol).collect();
+            for (i, glyph) in raw.iter().enumerate() {
+                let symbol = symbols[i] as usize;
+                if !usable(glyph)
+                    || glyph.id != table.glyphs[symbol]
+                    || glyph.advance_offset.to_bits() != table.advance_offset.to_bits()
+                    || glyph.ascender_offset.to_bits() != table.ascender_offset.to_bits()
+                {
+                    table.free[symbol] = false;
+                }
+            }
+        }
+        let (_, raw) = shape(&probe)?;
+        let symbols: Vec<u8> = probe.chars().filter_map(composed_symbol).collect();
+        for (i, glyph) in raw.iter().enumerate() {
+            let (symbol, next) = (symbols[i] as usize, symbols.get(i + 1));
+            if let Some(&next) = next
+                && table.free[symbol]
+                && table.free[next as usize]
+            {
+                table.pairs[symbol][next as usize] = glyph.advance;
+            }
+        }
+        // A character drawn otherwise in some company is composed at a line's start, where
+        // only what follows it can change it: it is shaped before each free character.
+        let free: Vec<u8> = all
+            .iter()
+            .copied()
+            .filter(|s| table.free[*s as usize])
+            .collect();
+        if free.is_empty() {
+            return None;
+        }
+        for symbol in all.iter().map(|s| *s as usize).filter(|s| !table.free[*s]) {
+            for &next in &free {
+                let text: String = [
+                    COMPOSED_CHARACTERS[symbol],
+                    COMPOSED_CHARACTERS[next as usize],
+                ]
+                .iter()
+                .collect();
+                match shape(&text) {
+                    Some((_, raw))
+                        if raw.iter().all(usable)
+                            && raw[0].id != 0
+                            && raw[1].id == table.glyphs[next as usize] =>
+                    {
+                        table.lead_glyphs[symbol][next as usize] = raw[0].id;
+                        table.pairs[symbol][next as usize] = raw[0].advance;
+                    }
+                    _ => {
+                        table.leading[symbol] = false;
+                        break;
+                    }
+                }
+            }
+        }
+        // Lines of them must come out as the table puts them together: every pair of the
+        // free characters in two orders, and after each leading character.
+        let lines = every_pair(&free);
+        let mut checks = vec![lines.clone(), lines.chars().rev().collect::<String>()];
+        for symbol in (0..16).filter(|s| !table.free[*s] && table.leading[*s]) {
+            for &next in &free {
+                checks.push(format!(
+                    "{}{}{lines}",
+                    COMPOSED_CHARACTERS[symbol], COMPOSED_CHARACTERS[next as usize]
+                ));
+            }
+        }
+        for text in &checks {
+            let symbols: Vec<u8> = text.chars().filter_map(composed_symbol).collect();
+            let (layout, _) = shape(text)?;
+            if !table.same_as(text, &symbols, &layout, font_size, run_font_id) {
+                return None;
+            }
+        }
+        Some(table)
+    }
+
+    /// Whether the table composes a line of these characters: one drawn otherwise in
+    /// some company only at its start.
+    fn composes(&self, symbols: &[u8]) -> bool {
+        symbols.iter().enumerate().all(|(i, &symbol)| {
+            let symbol = symbol as usize;
+            self.free[symbol] || (i == 0 && self.leading[symbol])
+        })
+    }
+
+    /// Whether `layout`, which DirectWrite shaped from `text`, is what the table composes
+    /// with `font_id` as its run's font.
+    fn same_as(
+        &self,
+        text: &str,
+        symbols: &[u8],
+        layout: &LineLayout,
+        font_size: Pixels,
+        font_id: FontId,
+    ) -> bool {
+        let composed = self.compose(text, symbols, font_size, font_id);
+        let bits = |p: Pixels| p.as_f32().to_bits();
+        composed.len == layout.len
+            && bits(composed.width) == bits(layout.width)
+            && composed.ascent == layout.ascent
+            && composed.descent == layout.descent
+            && composed.runs.len() == layout.runs.len()
+            && composed.runs.iter().zip(&layout.runs).all(|(a, b)| {
+                a.font_id == b.font_id
+                    && a.glyphs.len() == b.glyphs.len()
+                    && a.glyphs.iter().zip(&b.glyphs).all(|(a, b)| {
+                        a.id == b.id
+                            && a.index == b.index
+                            && a.is_emoji == b.is_emoji
+                            && bits(a.position.x) == bits(b.position.x)
+                            && bits(a.position.y) == bits(b.position.y)
+                    })
+            })
+    }
+
+    /// The line DirectWrite shapes `text` to: its glyphs placed as its renderer places
+    /// them, each advance added in turn.
+    fn compose(
+        &self,
+        text: &str,
+        symbols: &[u8],
+        font_size: Pixels,
+        font_id: FontId,
+    ) -> LineLayout {
+        let mut glyphs = Vec::with_capacity(symbols.len());
+        let mut width = 0.0f32;
+        for (i, (index, _)) in text.char_indices().enumerate() {
+            let symbol = symbols[i] as usize;
+            let glyph = match symbols.get(i + 1) {
+                Some(&next) if !self.free[symbol] => self.lead_glyphs[symbol][next as usize],
+                _ => self.glyphs[symbol],
+            };
+            glyphs.push(ShapedGlyph {
+                id: GlyphId(u32::from(glyph)),
+                position: point(px(width + self.advance_offset), px(-self.ascender_offset)),
+                index,
+                is_emoji: false,
+            });
+            width += match symbols.get(i + 1) {
+                Some(&next) => self.pairs[symbol][next as usize],
+                None => self.alone[symbol],
+            };
+        }
+        LineLayout {
+            font_size,
+            width: px(width),
+            ascent: self.ascent,
+            descent: self.descent,
+            runs: vec![ShapedRun { font_id, glyphs }],
+            len: text.len(),
+        }
+    }
+}
+
+/// These [`COMPOSED_CHARACTERS`] in a line that holds every ordered pair of them once: a de
+/// Bruijn sequence of order two, closed by its first character.
+fn every_pair(symbols: &[u8]) -> String {
+    let k = symbols.len();
+    let mut sequence = Vec::with_capacity(k * k + 1);
+    for a in 0..k {
+        // Lyndon words of length 1 and 2 in order: a, then a b for every b > a.
+        sequence.push(a);
+        for b in a + 1..k {
+            sequence.push(a);
+            sequence.push(b);
+        }
+    }
+    sequence.push(0);
+    sequence
+        .into_iter()
+        .map(|i| COMPOSED_CHARACTERS[symbols[i] as usize])
+        .collect()
+}
+
 const DEFAULT_LOCALE_NAME: PCWSTR = windows::core::w!("en-US");
 
 fn is_line_separator(character: char) -> bool {
@@ -1986,6 +2455,191 @@ mod tests {
                 micros(metrics_time),
             );
         }
+        Ok(())
+    }
+
+    /// Astryx patch R69: a number put together from a font's composed glyphs is the line
+    /// DirectWrite shapes, glyph for glyph and bit for bit, for every font whose table is
+    /// usable. `SHAPING_FONT_FILE` and `SHAPING_FONT_FAMILY` add a face from a file (Inter,
+    /// which kerns its digits and separators, is the one to try).
+    #[test]
+    fn composed_numbers_are_the_lines_directwrite_shapes() -> Result<()> {
+        use super::{ComposedGlyphs, composed_symbol};
+        use gpui::FontRun;
+
+        let platform_text_system = DirectWriteTextSystem::new()?;
+        let mut families = vec![
+            "Consolas".to_string(),
+            "Segoe UI".to_string(),
+            "Arial".to_string(),
+        ];
+        if let (Ok(file), Ok(family)) = (
+            std::env::var("SHAPING_FONT_FILE"),
+            std::env::var("SHAPING_FONT_FAMILY"),
+        ) {
+            platform_text_system.add_fonts(vec![std::borrow::Cow::Owned(std::fs::read(file)?)])?;
+            families.push(family);
+        }
+        let lines: Vec<String> = (0..600u32)
+            .map(|i| {
+                let sign = ["", "+", "-", "\u{2212}"][i as usize % 4];
+                match i % 3 {
+                    0 => format!(
+                        "{sign}{},{:03}.{:02}",
+                        1 + i % 997,
+                        (i * 37) % 1000,
+                        (i * 7) % 100
+                    ),
+                    1 => format!("{sign}{}.{:02}%", i % 100, (i * 13) % 100),
+                    _ => format!("{}", u64::from(i) * 7_919),
+                }
+            })
+            .collect();
+        let weight = std::env::var("SHAPING_FONT_WEIGHT")
+            .ok()
+            .and_then(|w| w.parse().ok())
+            .map_or(FontWeight::NORMAL, FontWeight);
+        let mut usable = Vec::new();
+        let fonts = families.iter().flat_map(|family| {
+            // Tabular figures too, as a dashboard's numbers ask for.
+            [None, Some("tnum")].map(|feature| (family.clone(), feature))
+        });
+        for (family, feature) in fonts {
+            let font = Font {
+                family: family.clone().into(),
+                weight: if families.last() == Some(&family) && families.len() > 3 {
+                    weight
+                } else {
+                    FontWeight::NORMAL
+                },
+                features: gpui::FontFeatures(Arc::new(
+                    feature.map(|f| (f.to_string(), 1)).into_iter().collect(),
+                )),
+                ..Default::default()
+            };
+            let font_id = platform_text_system.font_id(&font)?;
+            let family = format!(
+                "{family}{}",
+                feature.map_or(String::new(), |f| format!(" {f}"))
+            );
+            for font_size in [px(12.0), px(14.0), px(16.5)] {
+                let mut state = platform_text_system.state.write();
+                let components = &platform_text_system.components;
+                let Some(table) = ComposedGlyphs::shape(&mut state, components, font_id, font_size)
+                else {
+                    continue;
+                };
+                let leading: String = (0..16)
+                    .filter(|s| !table.free[*s] && table.leading[*s])
+                    .map(|s| super::COMPOSED_CHARACTERS[s])
+                    .collect();
+                let mut composed = 0;
+                for line in &lines {
+                    let symbols: Vec<u8> = line.chars().filter_map(composed_symbol).collect();
+                    if !table.composes(&symbols) {
+                        continue;
+                    }
+                    composed += 1;
+                    let shaped = state.layout_line_without_separators(
+                        components,
+                        line,
+                        font_size,
+                        &[FontRun {
+                            len: line.len(),
+                            font_id,
+                        }],
+                    )?;
+                    let run_font_id = state.font_info_cache[&table.face_key];
+                    assert!(
+                        table.same_as(line, &symbols, &shaped, font_size, run_font_id),
+                        "{family} at {}: {line:?} composes otherwise than it shapes",
+                        font_size.as_f32()
+                    );
+                }
+                usable.push(format!(
+                    "{family} {}: {composed} of {} lines, leading only {leading:?}",
+                    font_size.as_f32(),
+                    lines.len()
+                ));
+            }
+        }
+        eprintln!("composed: {usable:#?}");
+        assert!(
+            usable.iter().any(|f| f.starts_with("Consolas")),
+            "a monospace font composes"
+        );
+        Ok(())
+    }
+
+    /// Astryx patch R69: lines are shaped until a font and size has shaped enough of them,
+    /// and composed after, with the same result.
+    #[test]
+    fn numbers_are_composed_once_a_font_has_shaped_enough_of_them() -> Result<()> {
+        use super::{COMPOSED_AFTER_LINES, Composed};
+        use gpui::FontRun;
+
+        let platform_text_system = DirectWriteTextSystem::new()?;
+        let font = Font {
+            family: "Consolas".into(),
+            ..Default::default()
+        };
+        let font_id = platform_text_system.font_id(&font)?;
+        let font_size = px(13.0);
+        let key = (font_id, font_size.as_f32().to_bits());
+        let ready = |system: &DirectWriteTextSystem| {
+            matches!(
+                system.state.read().composed.get(&key),
+                Some(Composed::Ready(_))
+            )
+        };
+        for i in 0..COMPOSED_AFTER_LINES + 8 {
+            let line = format!("{},{:03}.{:02}", 100 + i, i * 3, i % 100);
+            let run = [FontRun {
+                len: line.len(),
+                font_id,
+            }];
+            let layout = platform_text_system.layout_line(&line, font_size, &run);
+            let shaped = {
+                let mut state = platform_text_system.state.write();
+                state.layout_line_without_separators(
+                    &platform_text_system.components,
+                    &line,
+                    font_size,
+                    &run,
+                )?
+            };
+            assert_eq!(
+                layout.width.as_f32().to_bits(),
+                shaped.width.as_f32().to_bits()
+            );
+            let ids = |l: &gpui::LineLayout| {
+                l.runs
+                    .iter()
+                    .flat_map(|r| {
+                        r.glyphs
+                            .iter()
+                            .map(|g| (g.id, g.index, g.position.x.as_f32().to_bits()))
+                    })
+                    .collect::<Vec<_>>()
+            };
+            assert_eq!(ids(&layout), ids(&shaped));
+            assert_eq!(
+                ready(&platform_text_system),
+                i + 1 >= COMPOSED_AFTER_LINES,
+                "line {i}"
+            );
+        }
+        // Text that is not a number is always shaped.
+        let words = "1,234 apples";
+        let layout = platform_text_system.layout_line(
+            words,
+            font_size,
+            &[FontRun {
+                len: words.len(),
+                font_id,
+            }],
+        );
+        assert_eq!(layout.len, words.len());
         Ok(())
     }
 
