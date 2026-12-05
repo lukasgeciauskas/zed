@@ -332,8 +332,8 @@ fn ephemeral_id(mut index: usize) -> String {
     String::from_utf8(bytes).unwrap_or_default()
 }
 
-/// When a frame was captured: local time natively; in a browser UTC, which needs no time
-/// zone database (Astryx: the browser build bundles none).
+/// When a frame was captured: local time natively; in a browser the page's clock in UTC
+/// (`Date.toISOString`), so a browser build links no date library for it (Astryx).
 fn captured_at() -> String {
     #[cfg(not(target_family = "wasm"))]
     {
@@ -343,8 +343,6 @@ fn captured_at() -> String {
     }
     #[cfg(target_family = "wasm")]
     {
-        jiff::Timestamp::now()
-            .strftime("%Y-%m-%dT%H:%M:%S%.3fZ")
-            .to_string()
+        String::from(js_sys::Date::new_0().to_iso_string())
     }
 }

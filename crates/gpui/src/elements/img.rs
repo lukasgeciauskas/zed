@@ -19,7 +19,6 @@ use std::{
     io::{self},
     ops::{Deref, DerefMut},
     path::{Path, PathBuf},
-    str::FromStr,
     sync::Arc,
     time::Duration,
 };
@@ -65,7 +64,22 @@ impl ImageSource {
 }
 
 fn is_uri(uri: &str) -> bool {
-    url::Url::from_str(uri).is_ok()
+    #[cfg(not(target_family = "wasm"))]
+    {
+        url::Url::parse(uri).is_ok()
+    }
+    // Astryx: in a browser, a scheme and a colon (`https:`, `data:`, `blob:`), as a URL parser
+    // reads one, so the module links no URL parser and none of IDNA's Unicode tables for
+    // this one question.
+    #[cfg(target_family = "wasm")]
+    {
+        uri.split_once(':').is_some_and(|(scheme, _)| {
+            scheme.starts_with(|c: char| c.is_ascii_alphabetic())
+                && scheme
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'))
+        })
+    }
 }
 
 impl From<SharedUri> for ImageSource {

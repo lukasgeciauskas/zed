@@ -168,10 +168,6 @@ subsecond = { version = "=0.7.10", optional = true }
 [target.'cfg(target_family = "wasm")'.dependencies]
 getrandom = { version = "0.3.4", features = ["wasm_js"] }
 uuid = { workspace = true, features = ["js"] }
-# Astryx: in a browser, jiff without its time zone features, so the module bundles no zone
-# database (about 76 KB); the accessibility debug capture stamps its frames in UTC
-# there.
-jiff = { version = "0.2", default-features = false, features = ["std", "js"] }
 # Astryx patch R58: SVG drawn and images decoded by the page.
 js-sys.workspace = true
 wasm-bindgen.workspace = true
