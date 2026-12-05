@@ -1134,6 +1134,21 @@ pub(crate) struct Frame {
     /// The platform elements painted over the window, in paint order (Astryx patches R45
     /// and R46).
     pub(crate) dom_overlays: Vec<dom_overlay::DomOverlayEntry>,
+    /// The scroll containers this frame prepainted, outermost first (Astryx patch R70).
+    pub(crate) scroll_regions: Vec<ScrollRegion>,
+}
+
+/// A scroll container a frame prepainted, so that what it scrolls can be revealed: a screen
+/// reader's press or "scroll into view" on an element it has scrolled out of sight (Astryx
+/// patch R70).
+#[derive(Clone)]
+pub(crate) struct ScrollRegion {
+    /// The container's bounds, the part of its content that shows.
+    pub(crate) viewport: Bounds<Pixels>,
+    /// Its scroll offset, as the element keeps it (negative as the content moves up or left).
+    pub(crate) offset: Rc<RefCell<Point<Pixels>>>,
+    /// How far it scrolls on each axis (zero on an axis it does not scroll).
+    pub(crate) max: Point<Pixels>,
 }
 
 #[derive(Clone, Default)]
@@ -1146,6 +1161,8 @@ pub(crate) struct PrepaintStateIndex {
     line_layout_index: LineLayoutIndex,
     /// Where the accessibility records stand (Astryx patch R15's addition).
     a11y_index: usize,
+    /// Where the scroll containers stand (Astryx patch R70).
+    scroll_regions_index: usize,
 }
 
 #[derive(Clone, Default)]
@@ -1211,6 +1228,7 @@ impl Frame {
             programmatic_clicks: Vec::new(),
             text: Default::default(),
             dom_overlays: Vec::new(),
+            scroll_regions: Vec::new(),
         }
     }
 
@@ -1243,6 +1261,7 @@ impl Frame {
         self.programmatic_clicks.clear();
         self.text.clear();
         self.dom_overlays.clear();
+        self.scroll_regions.clear();
         self.focus = None;
 
         #[cfg(any(test, feature = "test-support"))]
@@ -5290,6 +5309,7 @@ impl Window {
             accessed_element_states_index: self.next_frame.accessed_element_states.len(),
             line_layout_index: self.text_system.layout_index(),
             a11y_index: self.a11y.record_index(),
+            scroll_regions_index: self.next_frame.scroll_regions.len(),
         }
     }
 
@@ -5298,6 +5318,13 @@ impl Window {
         // (Astryx patch R15's addition).
         self.a11y
             .reuse_prepaint(range.start.a11y_index..range.end.a11y_index, self.focus);
+        // And the scroll containers it prepainted (Astryx patch R70).
+        self.next_frame.scroll_regions.extend(
+            self.rendered_frame.scroll_regions
+                [range.start.scroll_regions_index..range.end.scroll_regions_index]
+                .iter()
+                .cloned(),
+        );
         let reused_hitboxes =
             &self.rendered_frame.hitboxes[range.start.hitboxes_index..range.end.hitboxes_index];
         if !self.rendered_frame.hitbox_layer_steps.is_empty() {
@@ -5694,8 +5721,123 @@ impl Window {
                 .accessed_element_states
                 .truncate(index.accessed_element_states_index);
             self.text_system.truncate_layouts(index.line_layout_index);
+            // Astryx patch R70.
+            self.next_frame
+                .scroll_regions
+                .truncate(index.scroll_regions_index);
         }
         result
+    }
+
+    /// Records a scroll container this frame prepainted: its bounds, its offset as the element
+    /// keeps it and how far it scrolls, so that [`Self::reveal_bounds`] can scroll it (Astryx
+    /// patch R70).
+    pub(crate) fn register_scroll_region(
+        &mut self,
+        viewport: Bounds<Pixels>,
+        offset: Rc<RefCell<Point<Pixels>>>,
+        max: Point<Pixels>,
+    ) {
+        self.next_frame.scroll_regions.push(ScrollRegion {
+            viewport,
+            offset,
+            max,
+        });
+    }
+
+    /// Scrolls the scroll containers the last frame drew around `bounds` (window coordinates)
+    /// just enough to show it, innermost first, as Chromium's `scrollIntoView` with
+    /// `block` and `inline` `nearest` does; a box larger than a container shows its start.
+    /// Returns whether anything scrolled, in which case the window draws again (Astryx patch
+    /// R70).
+    pub(crate) fn reveal_bounds(&mut self, mut bounds: Bounds<Pixels>) -> bool {
+        // Half a pixel of slack for layout rounding.
+        let slack = px(0.5);
+        let mut scrolled = false;
+        for region in self.rendered_frame.scroll_regions.iter().rev() {
+            let mut offset = region.offset.borrow_mut();
+            let viewport = region.viewport;
+            // Only a container whose content holds the box: its scrolled-through extent.
+            let content = Bounds::new(
+                viewport.origin + *offset,
+                size(
+                    viewport.size.width + region.max.x,
+                    viewport.size.height + region.max.y,
+                ),
+            );
+            let holds = bounds.left() >= content.left() - slack
+                && bounds.top() >= content.top() - slack
+                && bounds.right() <= content.right() + slack
+                && bounds.bottom() <= content.bottom() + slack;
+            if !holds {
+                continue;
+            }
+            let nearest = |start: Pixels, end: Pixels, view_start: Pixels, view_end: Pixels| {
+                if start < view_start - slack || end - start > view_end - view_start {
+                    view_start - start
+                } else if end > view_end + slack {
+                    view_end - end
+                } else {
+                    Pixels::ZERO
+                }
+            };
+            let wanted = point(
+                if region.max.x > Pixels::ZERO {
+                    nearest(
+                        bounds.left(),
+                        bounds.right(),
+                        viewport.left(),
+                        viewport.right(),
+                    )
+                } else {
+                    Pixels::ZERO
+                },
+                if region.max.y > Pixels::ZERO {
+                    nearest(
+                        bounds.top(),
+                        bounds.bottom(),
+                        viewport.top(),
+                        viewport.bottom(),
+                    )
+                } else {
+                    Pixels::ZERO
+                },
+            );
+            let target = point(
+                (offset.x + wanted.x).clamp(-region.max.x, Pixels::ZERO),
+                (offset.y + wanted.y).clamp(-region.max.y, Pixels::ZERO),
+            );
+            let moved = target - *offset;
+            if moved != Point::default() {
+                *offset = target;
+                bounds.origin += moved;
+                scrolled = true;
+            }
+        }
+        if scrolled {
+            self.refresh();
+        }
+        scrolled
+    }
+
+    /// A left press and release at `position`, as a screen reader's default action makes
+    /// them (the fallback for a node no listener answers).
+    fn press_at(&mut self, position: Point<Pixels>, cx: &mut App) {
+        let mouse_down = PlatformInput::MouseDown(crate::MouseDownEvent {
+            button: MouseButton::Left,
+            position,
+            modifiers: Modifiers::default(),
+            click_count: 1,
+            first_mouse: false,
+        });
+        let mouse_up = PlatformInput::MouseUp(MouseUpEvent {
+            button: MouseButton::Left,
+            position,
+            modifiers: Modifiers::default(),
+            click_count: 1,
+        });
+        self.dispatch_event(mouse_down, cx);
+        self.dispatch_event(mouse_up, cx);
     }
 
     /// When you call this method during [`Element::prepaint`], containing elements will attempt to
@@ -9170,22 +9312,30 @@ impl Window {
         match request.action {
             accesskit::Action::Click => {
                 if let Some(bounds) = self.a11y.node_bounds.get(&request.target_node).copied() {
-                    let center = bounds.center();
-                    let mouse_down = PlatformInput::MouseDown(crate::MouseDownEvent {
-                        button: MouseButton::Left,
-                        position: center,
-                        modifiers: Modifiers::default(),
-                        click_count: 1,
-                        first_mouse: false,
-                    });
-                    let mouse_up = PlatformInput::MouseUp(MouseUpEvent {
-                        button: MouseButton::Left,
-                        position: center,
-                        modifiers: Modifiers::default(),
-                        click_count: 1,
-                    });
-                    self.dispatch_event(mouse_down, cx);
-                    self.dispatch_event(mouse_up, cx);
+                    // Astryx patch R70: a node scrolled out of sight is scrolled into view
+                    // first, and pressed where the frame after the scroll draws it; a press
+                    // at its old place would land on nothing (or on something else). Frame
+                    // callbacks run before their frame draws, so the press waits for the
+                    // second one, when the scrolled frame's hitboxes and bounds are in place.
+                    if self.reveal_bounds(bounds) {
+                        let target = request.target_node;
+                        self.on_next_frame(move |window, _| {
+                            window.on_next_frame(move |window, cx| {
+                                if let Some(bounds) = window.a11y.node_bounds.get(&target).copied()
+                                {
+                                    window.press_at(bounds.center(), cx);
+                                }
+                            });
+                        });
+                    } else {
+                        self.press_at(bounds.center(), cx);
+                    }
+                }
+            }
+            // Astryx patch R70: the scroll containers around the node scroll to show it.
+            accesskit::Action::ScrollIntoView => {
+                if let Some(bounds) = self.a11y.node_bounds.get(&request.target_node).copied() {
+                    self.reveal_bounds(bounds);
                 }
             }
             accesskit::Action::Focus => {
@@ -13795,5 +13945,164 @@ mod hidden_pointer_tests {
             cx.run_until_parked();
             assert_eq!(cx.cursor_style(), expected, "idle: {now_idle}");
         }
+    }
+}
+
+// Astryx patch R70: a screen reader's press, and its "scroll into view", on a node scrolled
+// out of sight.
+#[cfg(all(test, not(target_family = "wasm")))]
+mod reveal_tests {
+    use std::{cell::Cell, rc::Rc};
+
+    use accesskit::{Action, ActionRequest, NodeId, Role, TreeId};
+
+    use crate::{
+        Context, InteractiveElement as _, IntoElement, ParentElement as _, Render,
+        RequestFrameOptions, ScrollHandle, StatefulInteractiveElement as _, Styled as _,
+        TestAppContext, VisualTestContext, Window, div, point, px,
+    };
+
+    struct Page {
+        top: Rc<Cell<usize>>,
+        below: Rc<Cell<usize>>,
+        scroll: ScrollHandle,
+    }
+
+    impl Render for Page {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            let (top, below) = (self.top.clone(), self.below.clone());
+            div().size_full().flex().flex_col().child(
+                div()
+                    .id("scroller")
+                    .flex()
+                    .flex_col()
+                    .w(px(200.))
+                    .h(px(100.))
+                    .overflow_y_scroll()
+                    .track_scroll(&self.scroll)
+                    .child(
+                        div()
+                            .id("top")
+                            .flex_shrink_0()
+                            .w(px(80.))
+                            .h(px(20.))
+                            .role(Role::Button)
+                            .aria_label("Top")
+                            .on_click(move |_, _, _| top.set(top.get() + 1)),
+                    )
+                    .child(div().flex_shrink_0().w_full().h(px(400.)))
+                    .child(
+                        div()
+                            .id("below")
+                            .flex_shrink_0()
+                            .w(px(80.))
+                            .h(px(20.))
+                            .role(Role::Button)
+                            .aria_label("Below")
+                            .on_click(move |_, _, _| below.set(below.get() + 1)),
+                    )
+                    .child(div().flex_shrink_0().w_full().h(px(200.))),
+            )
+        }
+    }
+
+    fn node(cx: &mut VisualTestContext, label: &str) -> NodeId {
+        let tree = cx.accessibility_tree().expect("a tree");
+        tree.nodes
+            .iter()
+            .find(|(_, node)| node.role() == Role::Button && node.label() == Some(label))
+            .map(|(id, _)| *id)
+            .expect(label)
+    }
+
+    fn act(cx: &mut VisualTestContext, action: Action, target: NodeId) {
+        assert!(cx.simulate_accessibility_action(ActionRequest {
+            action,
+            target_tree: TreeId::ROOT,
+            target_node: target,
+            data: None,
+        }));
+    }
+
+    /// Delivers the frames the window asked for, as the platform's frame source would.
+    fn frames(cx: &mut VisualTestContext) {
+        let handle = cx.update(|window, _| window.window_handle());
+        let test_window = cx.test_window(handle);
+        // Presenting frames, which nothing throttles (a test window is inactive).
+        for _ in 0..4 {
+            test_window.simulate_frame_request(RequestFrameOptions {
+                require_presentation: true,
+                ..Default::default()
+            });
+            cx.run_until_parked();
+        }
+    }
+
+    #[gpui::test]
+    fn a_press_scrolls_what_it_presses_into_view_first(cx: &mut TestAppContext) {
+        let (top, below, scroll) = (
+            Rc::default(),
+            Rc::<Cell<usize>>::default(),
+            ScrollHandle::new(),
+        );
+        let page = Page {
+            top: Rc::clone(&top),
+            below: Rc::clone(&below),
+            scroll: scroll.clone(),
+        };
+        let (_, cx) = cx.add_window_view(|_, _| page);
+        assert!(cx.activate_accessibility());
+        cx.update(|window, _| window.refresh());
+        cx.run_until_parked();
+        let (top_id, below_id) = (node(cx, "Top"), node(cx, "Below"));
+
+        // A button in view is pressed where it is, and nothing scrolls.
+        act(cx, Action::Click, top_id);
+        frames(cx);
+        assert_eq!(top.get(), 1);
+        assert_eq!(scroll.offset(), point(px(0.), px(0.)));
+
+        // A button below the fold: the container scrolls just enough to show it (its bottom
+        // on the container's), and the press lands on it.
+        act(cx, Action::Click, below_id);
+        frames(cx);
+        assert_eq!(below.get(), 1, "the press reached the button");
+        assert_eq!(scroll.offset(), point(px(0.), px(-340.)));
+        assert_eq!(top.get(), 1, "and nothing else");
+
+        // One above the view scrolls back up to it.
+        act(cx, Action::Click, top_id);
+        frames(cx);
+        assert_eq!(top.get(), 2);
+        assert_eq!(scroll.offset(), point(px(0.), px(0.)));
+    }
+
+    #[gpui::test]
+    fn scroll_into_view_scrolls_without_pressing(cx: &mut TestAppContext) {
+        let (top, below, scroll) = (
+            Rc::default(),
+            Rc::<Cell<usize>>::default(),
+            ScrollHandle::new(),
+        );
+        let page = Page {
+            top: Rc::clone(&top),
+            below: Rc::clone(&below),
+            scroll: scroll.clone(),
+        };
+        let (_, cx) = cx.add_window_view(|_, _| page);
+        assert!(cx.activate_accessibility());
+        cx.update(|window, _| window.refresh());
+        cx.run_until_parked();
+        let below_id = node(cx, "Below");
+
+        act(cx, Action::ScrollIntoView, below_id);
+        frames(cx);
+        assert_eq!(scroll.offset(), point(px(0.), px(-340.)));
+        assert_eq!((top.get(), below.get()), (0, 0), "nothing pressed");
+
+        // Already in view: nothing moves.
+        act(cx, Action::ScrollIntoView, below_id);
+        frames(cx);
+        assert_eq!(scroll.offset(), point(px(0.), px(-340.)));
     }
 }

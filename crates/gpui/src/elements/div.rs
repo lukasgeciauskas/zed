@@ -3276,6 +3276,7 @@ impl Interactivity {
         cx: &mut App,
     ) -> Point<Pixels> {
         if let Some(scroll_offset) = self.scroll_offset.as_ref() {
+            let offset_cell = scroll_offset.clone();
             let mut scroll_to_bottom = false;
             if let Some(scroll_handle) = self.tracked_scroll_handle.as_ref() {
                 {
@@ -3335,6 +3336,25 @@ impl Interactivity {
             }
             if let Some(max) = self.scroll_max.as_ref() {
                 max.set(scroll_max);
+            }
+
+            // Astryx patch R70: the window keeps the scroll containers it prepaints, so that
+            // a screen reader's press can first scroll what it presses into view. Only the
+            // axes the element clips scroll.
+            let reach = point(
+                if style.overflow.x != Overflow::Visible {
+                    scroll_max.x
+                } else {
+                    Pixels::ZERO
+                },
+                if style.overflow.y != Overflow::Visible {
+                    scroll_max.y
+                } else {
+                    Pixels::ZERO
+                },
+            );
+            if reach != Point::default() {
+                window.register_scroll_region(bounds, offset_cell, reach);
             }
 
             *scroll_offset
