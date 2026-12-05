@@ -101,7 +101,6 @@ icu_segmenter.workspace = true
 image = { version = "0.25.1", default-features = false }
 inventory.workspace = true
 itertools.workspace = true
-jiff.workspace = true
 log.workspace = true
 num_cpus = "1.13"
 parking = "2.0.0"
@@ -150,6 +149,7 @@ async-channel.workspace = true
 async-channel = { workspace = true, features = ["std"] }
 
 [target.'cfg(not(target_family = "wasm"))'.dependencies]
+jiff.workspace = true
 pollster.workspace = true
 # Astryx patch R58: decoders and the SVG renderer (usvg, resvg, tiny-skia and their parsers)
 # in native builds only; a browser build draws SVG and decodes images with the page's engines.
@@ -168,7 +168,10 @@ subsecond = { version = "=0.7.10", optional = true }
 [target.'cfg(target_family = "wasm")'.dependencies]
 getrandom = { version = "0.3.4", features = ["wasm_js"] }
 uuid = { workspace = true, features = ["js"] }
-jiff = { workspace = true, features = ["js"] }
+# Astryx: in a browser, jiff without its time zone features, so the module bundles no zone
+# database (about 76 KB); the accessibility debug capture stamps its frames in UTC
+# there.
+jiff = { version = "0.2", default-features = false, features = ["std", "js"] }
 # Astryx patch R58: SVG drawn and images decoded by the page.
 js-sys.workspace = true
 wasm-bindgen.workspace = true
