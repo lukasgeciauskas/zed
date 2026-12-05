@@ -9,7 +9,7 @@
 //! list when it changes. Platforms without DOM overlays get nothing and draw nothing.
 
 use crate::{App, Bounds, FocusHandle, Pixels, SharedString, Window};
-use collections::FxHashMap;
+use gpui_util::collections::FxHashMap;
 use std::{
     hash::{Hash, Hasher},
     ops::Range,
@@ -443,7 +443,7 @@ impl Window {
         } else {
             FxHashMap::default()
         };
-        let mut seen = collections::FxHashSet::default();
+        let mut seen = gpui_util::collections::FxHashSet::default();
         for entry in &self.next_frame.dom_overlays {
             if !seen.insert(entry.overlay.id) {
                 continue;

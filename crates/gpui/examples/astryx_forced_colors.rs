@@ -295,14 +295,14 @@ fn run_example() {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
                 ..Default::default()
             },
-            |_, cx| {
+            move |_, cx| {
                 cx.new(|_| ForcedColorsExample {
                     palette: index,
                     rtl,
                 })
             },
         )
-        .unwrap();
+        .detach_and_log_err(cx);
         cx.activate(true);
     });
 }

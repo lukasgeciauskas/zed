@@ -22,7 +22,7 @@ use std::{
     time::Duration,
 };
 
-use collections::FxHashMap;
+use gpui_util::collections::FxHashMap;
 use scheduler::Instant;
 
 use crate::{Bounds, ElementId, GlobalElementId, Pixels, Point, point, px};

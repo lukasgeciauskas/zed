@@ -72,7 +72,6 @@ pub(crate) struct TestWindowState {
     /// The accessibility adapter's callbacks and the last tree it was given, so a test can
     /// connect a screen reader and read what it would hear (Astryx patch R26).
     #[cfg(not(target_family = "wasm"))]
-    a11y_callbacks: Option<crate::A11yCallbacks>,
     #[cfg(not(target_family = "wasm"))]
     last_a11y_update: Option<accesskit::TreeUpdate>,
     /// The platform elements the window last gave, and its listener for their events
@@ -174,7 +173,6 @@ impl TestWindow {
             external_drag_files: Vec::new(),
             start_external_drag_result: false,
             #[cfg(not(target_family = "wasm"))]
-            a11y_callbacks: None,
             #[cfg(not(target_family = "wasm"))]
             last_a11y_update: None,
             dom_overlays: Vec::new(),
@@ -850,10 +848,6 @@ impl PlatformWindow for TestWindow {
     }
 
     #[cfg(not(target_family = "wasm"))]
-    fn a11y_init(&self, callbacks: crate::A11yCallbacks) {
-        self.0.lock().a11y_callbacks = Some(callbacks);
-    }
-
     #[cfg(not(target_family = "wasm"))]
     fn a11y_tree_update(&self, tree_update: accesskit::TreeUpdate) {
         self.0.lock().last_a11y_update = Some(tree_update);

@@ -19,8 +19,8 @@
 
 use crate::{ImageId, RenderImage, SendForegroundExecutor, atlas_staging};
 use anyhow::{Context as _, Result, anyhow, ensure};
-use collections::FxHashMap;
 use futures::channel::oneshot;
+use gpui_util::collections::FxHashMap;
 use image::{Frame, ImageBuffer};
 use parking_lot::Mutex;
 use smallvec::SmallVec;

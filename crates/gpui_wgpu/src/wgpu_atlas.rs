@@ -613,16 +613,14 @@ impl WgpuAtlasTextures {
                 None => upload,
                 Some(token) => {
                     took_deferred = true;
-                    let Some(bytes) = atlas_staging::deferred_atlas_bytes(
-                        token,
-                        id.kind,
-                        upload.bounds.size,
-                    ) else {
+                    let Some(bytes) =
+                        atlas_staging::deferred_atlas_bytes(token, id.kind, upload.bounds.size)
+                    else {
                         log::warn!("the page gave no pixels for a deferred atlas tile");
                         continue;
                     };
                     PendingUpload {
-                        data: swizzle_upload_data(&bytes, texture.format),
+                        data: swizzle_upload_data(&bytes, texture.format).into_owned(),
                         ..upload
                     }
                 }

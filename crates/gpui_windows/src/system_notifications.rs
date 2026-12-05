@@ -13,7 +13,7 @@
 //! notification center or after the app quit.
 
 use gpui_util::collections::FxHashMap;
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash as _, Hasher as _};
 use std::path::{Path, PathBuf};
@@ -65,6 +65,11 @@ pub(crate) struct SystemNotificationState {
     /// The cookie of the COM activator's class object while it is registered (Astryx patch R48);
     /// clicks then come through it instead of the toasts' `Activated` events.
     activator_cookie: Option<u32>,
+    /// Where the activator sends the clicks it hears (Astryx patch R48).
+    response_sender: mpsc::UnboundedSender<SystemNotificationResponse>,
+    /// Whether the activator is registered, shared with the toasts' task, which then leaves
+    /// the clicks to it (Astryx patch R48).
+    activator_registered: Rc<Cell<bool>>,
 }
 
 enum ToastCommand {
@@ -83,16 +88,19 @@ struct Toasts {
     notifier: Option<ToastNotifier>,
     active_toasts: FxHashMap<SharedString, ToastNotification>,
     response_sender: mpsc::UnboundedSender<SystemNotificationResponse>,
+    activator_registered: Rc<Cell<bool>>,
 }
 
 impl SystemNotificationState {
     pub(crate) fn new(executor: &ForegroundExecutor) -> Self {
         let (response_sender, response_receiver) = mpsc::unbounded();
         let (toast_commands, commands) = mpsc::unbounded();
+        let activator_registered = Rc::new(Cell::new(false));
         let toasts = Toasts {
             notifier: None,
             active_toasts: FxHashMap::default(),
-            response_sender,
+            response_sender: response_sender.clone(),
+            activator_registered: activator_registered.clone(),
         };
         Self {
             toast_commands,
@@ -101,6 +109,8 @@ impl SystemNotificationState {
             callback: Rc::new(RefCell::new(None)),
             _response_task: None,
             activator_cookie: None,
+            response_sender,
+            activator_registered,
         }
     }
 
@@ -121,7 +131,10 @@ impl SystemNotificationState {
         match unsafe {
             CoRegisterClassObject(&clsid, &factory, CLSCTX_LOCAL_SERVER, REGCLS_MULTIPLEUSE)
         } {
-            Ok(cookie) => self.activator_cookie = Some(cookie),
+            Ok(cookie) => {
+                self.activator_cookie = Some(cookie);
+                self.activator_registered.set(true);
+            }
             Err(error) => log::warn!("failed to register the notification activator: {error}"),
         }
     }
@@ -132,24 +145,7 @@ impl SystemNotificationState {
         has_package_identity: bool,
         app_identity: Option<(&str, &str)>,
     ) -> NotificationPermission {
-        match self.notifier(has_package_identity, app_identity) {
-            Ok(Some(notifier)) => match notifier.Setting() {
-                Ok(setting) => permission_for(setting),
-                Err(error) => {
-                    // An unpackaged app has no setting of its own until its first toast
-                    // ("Element not found"); the notification settings' switches still say
-                    // whether toasts are off.
-                    log::debug!("couldn't read the app's notification setting: {error}");
-                    let identifier = app_identity.map_or("", |(identifier, _)| identifier);
-                    switches_permission(&windows_registry::CURRENT_USER, identifier)
-                }
-            },
-            Ok(None) => NotificationPermission::Unsupported,
-            Err(error) => {
-                log::warn!("failed to create the toast notifier: {error}");
-                NotificationPermission::Unsupported
-            }
-        }
+        toast_permission(has_package_identity, app_identity)
     }
 
     pub(crate) fn show(
@@ -251,7 +247,7 @@ impl Toasts {
 
         // With a COM activator registered, Windows reports every click through it; the event
         // would report popup clicks a second time.
-        if self.activator_cookie.is_none() {
+        if !self.activator_registered.get() {
             let sender = self.response_sender.clone();
             let response_tag = notification.tag.clone();
             toast.Activated(&TypedEventHandler::<ToastNotification, IInspectable>::new(
@@ -303,7 +299,18 @@ impl Toasts {
         if let Some(notifier) = &self.notifier {
             return Ok(Some(notifier.clone()));
         }
+        let notifier = create_toast_notifier(has_package_identity, app_identity)?;
+        self.notifier = notifier.clone();
+        Ok(notifier)
+    }
+}
 
+/// A toast notifier for the app: its package's, or one for its registered AppUserModelID.
+fn create_toast_notifier(
+    has_package_identity: bool,
+    app_identity: Option<(&str, &str)>,
+) -> windows::core::Result<Option<ToastNotifier>> {
+    {
         let notifier = if has_package_identity {
             ToastNotificationManager::CreateToastNotifier()?
         } else {
@@ -317,9 +324,33 @@ impl Toasts {
             register_app_user_model_id(app_identifier, app_name);
             ToastNotificationManager::CreateToastNotifierWithId(&app_identifier.into())?
         };
-
-        self.notifier = Some(notifier.clone());
         Ok(Some(notifier))
+    }
+}
+
+/// Whether toasts are on for the app: its notifier's setting, or before its first toast the
+/// notification settings' switches (Astryx patch R48).
+fn toast_permission(
+    has_package_identity: bool,
+    app_identity: Option<(&str, &str)>,
+) -> NotificationPermission {
+    match create_toast_notifier(has_package_identity, app_identity) {
+        Ok(Some(notifier)) => match notifier.Setting() {
+            Ok(setting) => permission_for(setting),
+            Err(error) => {
+                // An unpackaged app has no setting of its own until its first toast
+                // ("Element not found"); the notification settings' switches still say
+                // whether toasts are off.
+                log::debug!("couldn't read the app's notification setting: {error}");
+                let identifier = app_identity.map_or("", |(identifier, _)| identifier);
+                switches_permission(&windows_registry::CURRENT_USER, identifier)
+            }
+        },
+        Ok(None) => NotificationPermission::Unsupported,
+        Err(error) => {
+            log::warn!("failed to create the toast notifier: {error}");
+            NotificationPermission::Unsupported
+        }
     }
 }
 
@@ -796,14 +827,13 @@ mod tests {
     fn an_unpackaged_apps_setting_can_be_read() {
         let identifier = format!("gpui.tests.{}", uuid::Uuid::new_v4().simple());
         register_app_user_model_id(&identifier, "GPUI tests");
-        let mut state = SystemNotificationState::new();
-        let permission = state.permission(false, Some((identifier.as_str(), "GPUI tests")));
+        let permission = toast_permission(false, Some((identifier.as_str(), "GPUI tests")));
         windows_registry::CURRENT_USER
             .remove_tree(format!(r"Software\Classes\AppUserModelId\{identifier}"))
             .unwrap();
         assert_ne!(permission, NotificationPermission::Unsupported);
         assert_eq!(
-            SystemNotificationState::new().permission(false, None),
+            toast_permission(false, None),
             NotificationPermission::Unsupported,
             "without an identity an unpackaged app has no toasts"
         );

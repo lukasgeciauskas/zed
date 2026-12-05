@@ -27,7 +27,7 @@
 use std::hash::{Hash, Hasher};
 
 use accesskit::{Node, NodeId, Rect, Role, TreeUpdate};
-use collections::{FxHashMap, FxHashSet};
+use gpui_util::collections::{FxHashMap, FxHashSet};
 
 use super::ROOT_NODE_ID;
 use crate::text_content::{FrameText, PaintedText};
@@ -194,7 +194,7 @@ pub(crate) fn apply(update: &mut TreeUpdate, text: &FrameText, scale_factor: f32
             name
         };
         // A relation's target read as accname reads it: its own label, else its contents.
-        let read_target = |id: &NodeId| {
+        let read_target = |id: &NodeId| -> Option<String> {
             let node = &nodes[*index.get(id)?].1;
             if let Some(label) = node.label() {
                 return Some(label.to_string());
@@ -202,7 +202,7 @@ pub(crate) fn apply(update: &mut TreeUpdate, text: &FrameText, scale_factor: f32
             let from_contents = span_of.get(id).map(|span| contents(*span));
             from_contents
                 .filter(|text| !text.is_empty())
-                .or_else(|| node.value().map(str::to_string))
+                .or_else(|| node.value().map(|value| value.to_string()))
         };
         let read_targets = |ids: &[NodeId]| {
             let mut text = String::new();

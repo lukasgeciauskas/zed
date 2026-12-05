@@ -38,8 +38,8 @@ use crate::{
     AssetSource, DevicePixels, EntityId, IsZero, RenderImage, Result, SendForegroundExecutor,
     SharedString, Size, atlas_staging, web_image,
 };
-use gpui_util::collections::FxHashMap;
 use futures::channel::oneshot;
+use gpui_util::collections::FxHashMap;
 use image::{Frame, ImageBuffer};
 use smallvec::SmallVec;
 use std::{borrow::Cow, cell::RefCell, fmt, future::Future, sync::Arc};

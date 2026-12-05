@@ -798,7 +798,7 @@ impl PlatformWindow for WindowsWindow {
         &self,
         request: gpui::NativePickerRequest,
     ) -> Option<Receiver<gpui::NativePickerOutcome>> {
-        crate::native_picker::show(self.0.hwnd, self.scale_factor(), request)
+        crate::native_picker::show(self.inner.hwnd, self.scale_factor(), request)
     }
 
     fn prompt(

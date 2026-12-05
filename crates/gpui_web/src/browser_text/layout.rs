@@ -121,7 +121,7 @@ pub(crate) fn layout_line(
             Some(run) if run.font_id == font_id => run.glyphs.push(glyph),
             _ => layout.runs.push(ShapedRun {
                 font_id,
-                glyphs: vec![glyph],
+                glyphs: gpui::ShapedGlyphs::from_vec(vec![glyph]),
             }),
         }
     }

@@ -117,6 +117,16 @@ impl ShapedGlyphs {
         self.glyphs.iter_mut().map(|glyph| &mut glyph.position)
     }
 
+    /// Astryx patch R38: each glyph's source byte index with its position, to move glyphs
+    /// without changing their order.
+    pub(crate) fn indexed_positions_mut(
+        &mut self,
+    ) -> impl Iterator<Item = (usize, &mut Point<Pixels>)> {
+        self.glyphs
+            .iter_mut()
+            .map(|glyph| (glyph.index, &mut glyph.position))
+    }
+
     /// Append a glyph in paint order.
     pub fn push(&mut self, glyph: ShapedGlyph) {
         if let Some(last) = self.last() {
@@ -1085,8 +1095,12 @@ fn apply_letter_spacing(layout: &mut LineLayout, text: &str, spacing: &[LetterSp
         shift[ix] = total;
         total += advance[ix];
     }
-    for glyph in layout.runs.iter_mut().flat_map(|run| run.glyphs.iter_mut()) {
-        glyph.position.x += shift[cluster_of(glyph.index)];
+    for (index, position) in layout
+        .runs
+        .iter_mut()
+        .flat_map(|run| run.glyphs.indexed_positions_mut())
+    {
+        position.x += shift[cluster_of(index)];
     }
     layout.width += total;
 }
@@ -1751,7 +1765,7 @@ mod letter_spacing_tests {
             descent: px(2.),
             runs: vec![ShapedRun {
                 font_id: FontId(1),
-                glyphs,
+                glyphs: crate::ShapedGlyphs::from_vec(glyphs),
             }],
             len,
         }

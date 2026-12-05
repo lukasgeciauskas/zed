@@ -572,7 +572,7 @@ impl DirectWriteState {
         font_runs: &[FontRun],
         tab_interval: Option<Pixels>,
     ) -> Result<LineLayout> {
-        self.layout_line_captured(components, text, font_size, font_runs, None)
+        self.layout_line_captured(components, text, font_size, font_runs, tab_interval, None)
     }
 
     /// Lays a line out, and hands `raw` what DirectWrite shaped: each glyph's advance and
@@ -583,6 +583,7 @@ impl DirectWriteState {
         text: &str,
         font_size: Pixels,
         font_runs: &[FontRun],
+        tab_interval: Option<Pixels>,
         raw: Option<&mut Vec<RawGlyph>>,
     ) -> Result<LineLayout> {
         if font_runs.is_empty() {
@@ -2091,6 +2092,7 @@ impl ComposedGlyphs {
                         len: text.len(),
                         font_id,
                     }],
+                    None,
                     Some(&mut raw),
                 )
                 .ok()?;
@@ -2303,7 +2305,10 @@ impl ComposedGlyphs {
             width: px(width),
             ascent: self.ascent,
             descent: self.descent,
-            runs: vec![ShapedRun { font_id, glyphs }],
+            runs: vec![ShapedRun {
+                font_id,
+                glyphs: ShapedGlyphs::from_vec(glyphs),
+            }],
             len: text.len(),
         }
     }
@@ -2548,6 +2553,7 @@ mod tests {
                             len: line.len(),
                             font_id,
                         }],
+                        None,
                     )?;
                     let run_font_id = state.font_info_cache[&table.face_key];
                     assert!(
@@ -2606,6 +2612,7 @@ mod tests {
                     &line,
                     font_size,
                     &run,
+                    None,
                 )?
             };
             assert_eq!(

@@ -3947,7 +3947,8 @@ mod tests {
 
     #[test]
     fn webgl_programs_match_create_pipelines() {
-        let source = include_str!("wgpu_renderer.rs");
+        // Line endings as the checkout has them (CRLF on a Windows checkout with autocrlf).
+        let source = include_str!("wgpu_renderer.rs").replace("\r\n", "\n");
         let start = source
             .find("fn create_pipelines(")
             .expect("create_pipelines");

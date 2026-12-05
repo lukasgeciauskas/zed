@@ -2113,7 +2113,7 @@ mod tests {
     fn draw_once(
         cx: &mut TestAppContext,
         render: impl Fn(&mut Window) -> AnyElement + 'static,
-    ) -> collections::FxHashMap<String, Bounds<Pixels>> {
+    ) -> gpui_util::collections::FxHashMap<String, Bounds<Pixels>> {
         let frames = Rc::new(vec![frame(render)]);
         let window = cx.open_window(size(px(800.), px(600.)), move |_, _| FrameView {
             frame: Rc::new(Cell::new(0)),

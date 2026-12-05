@@ -121,7 +121,7 @@ fn open_window(cx: &mut App) {
             })
         },
     )
-    .ok();
+    .detach_and_log_err(cx);
 }
 
 fn run_example() {

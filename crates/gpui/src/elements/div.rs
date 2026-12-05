@@ -2958,7 +2958,11 @@ impl Interactivity {
                                             element_state
                                                 .tooltip_source_bounds
                                                 .get_or_insert_with(Default::default)
-                                                .set(hitbox.bounds.intersect(&hitbox.content_mask.bounds));
+                                                .set(
+                                                    hitbox
+                                                        .bounds
+                                                        .intersect(&hitbox.content_mask.bounds),
+                                                );
                                         }
 
                                         let scroll_offset =
