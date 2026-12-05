@@ -1704,6 +1704,13 @@ pub struct Window {
     long_press_timer: Option<Task<()>>,
     long_press_capture: Option<EntityId>,
     pub(crate) refreshing: bool,
+    /// Whether a cached view around what is being drawn is drawing again (Astryx patch R71):
+    /// a cached view inside it may still reuse what the frame just drawn recorded for it.
+    pub(crate) nested_refresh: bool,
+    /// How many times this window has drawn, counting the draw in progress (Astryx patch
+    /// R71): a cached view's ranges are reusable inside a view drawing again only when they
+    /// were recorded in the draw just before.
+    pub(crate) draw_count: u64,
     /// Whether frames record their painted elements, and the element painting now
     /// (Astryx patch R26).
     #[cfg(any(test, feature = "test-support"))]
@@ -2964,6 +2971,8 @@ impl Window {
             long_press_timer: None,
             long_press_capture: None,
             refreshing: false,
+            nested_refresh: false,
+            draw_count: 0,
             #[cfg(any(test, feature = "test-support"))]
             painted_recorder: Default::default(),
             activation_observers: SingleSubscriberSet::new(),
@@ -4664,6 +4673,8 @@ impl Window {
     /// the contents of the new [`Scene`], use [`Self::present`].
     #[profiling::function]
     pub fn draw(&mut self, cx: &mut App) -> ArenaClearNeeded {
+        // Astryx patch R71.
+        self.draw_count = self.draw_count.wrapping_add(1);
         // Drain every draw in profiler builds so a previous frame's
         // first-invalidation timestamp can't be attributed to this one.
         #[cfg(feature = "profiler")]

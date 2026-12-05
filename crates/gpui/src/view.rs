@@ -381,6 +381,8 @@ struct ViewElementState {
     prepaint_range: Range<PrepaintStateIndex>,
     paint_range: Range<PaintIndex>,
     cache_key: ViewElementCacheKey,
+    /// The window's draw in which the ranges were recorded (Astryx patch R71).
+    recorded_in: u64,
     /// The entities the view accessed while it was last drawn, in any phase,
     /// restored when its prepaint is reused so the window stays subscribed.
     accessed_entities: FxHashSet<EntityId>,
@@ -676,10 +678,18 @@ fn prepaint_view(
             global_id.unwrap(),
             |element_state, window| {
                 let cache_key = ViewElementCacheKey::current(bounds, window);
+                // Astryx patch R71: inside a cached view that draws again, a view may still
+                // reuse its last frame when the frame just drawn recorded it (its ranges point
+                // into that frame). Upstream drew it again whenever a view around it did: when
+                // an ancestor was reused whole, the ranges it recorded are an older frame's.
+                let recorded_just_before = element_state
+                    .as_ref()
+                    .is_some_and(|state| state.recorded_in.wrapping_add(1) == window.draw_count);
                 if let Some(mut element_state) = element_state
                     && element_state.cache_key.matches(&cache_key)
                     && !window.dirty_views.contains(&entity_id)
                     && !window.refreshing
+                    && (!window.nested_refresh || recorded_just_before)
                     && !stale
                 {
                     let prepaint_start = window.prepaint_index();
@@ -688,11 +698,12 @@ fn prepaint_view(
                         .extend_accessed(element_state.accessed_entities.iter().copied());
                     let prepaint_end = window.prepaint_index();
                     element_state.prepaint_range = prepaint_start..prepaint_end;
+                    element_state.recorded_in = window.draw_count;
 
                     return (None, element_state);
                 }
 
-                let refreshing = mem::replace(&mut window.refreshing, true);
+                let refreshing = mem::replace(&mut window.nested_refresh, true);
                 let prepaint_start = window.prepaint_index();
                 let (element, accessed_entities) = cx.detect_accessed_entities(|cx| {
                     let mut element = render(window, cx);
@@ -702,7 +713,7 @@ fn prepaint_view(
                 });
 
                 let prepaint_end = window.prepaint_index();
-                window.refreshing = refreshing;
+                window.nested_refresh = refreshing;
 
                 (
                     Some(element),
@@ -711,6 +722,7 @@ fn prepaint_view(
                         prepaint_range: prepaint_start..prepaint_end,
                         paint_range: PaintIndex::default()..PaintIndex::default(),
                         cache_key,
+                        recorded_in: window.draw_count,
                     },
                 )
             },
@@ -869,6 +881,7 @@ fn prepaint_kept(
                         .extend_accessed(element_state.accessed_entities.iter().copied());
                     let prepaint_end = window.prepaint_index();
                     element_state.prepaint_range = prepaint_start..prepaint_end;
+                    element_state.recorded_in = window.draw_count;
                     return ((None, (root, states, lines)), element_state);
                 }
 
@@ -918,6 +931,7 @@ fn prepaint_kept(
                         prepaint_range: prepaint_start..prepaint_end,
                         paint_range: PaintIndex::default()..PaintIndex::default(),
                         cache_key,
+                        recorded_in: window.draw_count,
                     },
                 )
             });
@@ -979,11 +993,13 @@ fn paint_view(
                     // actually painted, and output replayed under a different opacity is
                     // redrawn on the next frame.
                     if let Some(element) = element {
-                        let refreshing = mem::replace(&mut window.refreshing, true);
+                        // Astryx patch R71: a view drawing again marks a nested refresh, not
+                        // a window-wide one.
+                        let refreshing = mem::replace(&mut window.nested_refresh, true);
                         let ((), accessed_entities) =
                             cx.detect_accessed_entities(|cx| element.paint(window, cx));
                         element_state.accessed_entities.extend(accessed_entities);
-                        window.refreshing = refreshing;
+                        window.nested_refresh = refreshing;
                         element_state.cache_key.opacity = opacity;
                         element_state.cache_key.transform = transform;
                     } else {
@@ -1274,5 +1290,185 @@ mod astryx_tests {
         assert_eq!(element.view_mut().map(|label| label.0), Some("docs"));
         assert_eq!(element.take_view().map(|label| label.0), Some("docs"));
         assert!(element.view_mut().is_none());
+    }
+}
+
+/// Astryx patch R71: a cached view inside a cached view that draws again.
+#[cfg(test)]
+mod nested_cache_tests {
+    use crate::{
+        AppContext as _, Bounds, Context, Entity, InteractiveElement as _, IntoElement,
+        ParentElement, Pixels, Render, StyleRefinement, Styled, TestAppContext, Window,
+        WindowHandle, div, px, relative,
+    };
+
+    /// The inner view: counts its draws.
+    struct Leaf {
+        renders: usize,
+    }
+
+    impl Render for Leaf {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            self.renders += 1;
+            div().size_full().debug_selector(|| "leaf".into())
+        }
+    }
+
+    /// A cached row: the leaf as a cached view, then a label of its own after it (a label
+    /// that changes moves nothing before it).
+    struct Row {
+        label: usize,
+        renders: usize,
+        leaf: Entity<Leaf>,
+    }
+
+    impl Render for Row {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            self.renders += 1;
+            let mut style = StyleRefinement::default();
+            style.size.width = Some(relative(1.).into());
+            style.size.height = Some(px(20.).into());
+            div()
+                .flex()
+                .w(px(200.))
+                .h(px(20.))
+                .child(
+                    div()
+                        .w(px(50.))
+                        .h(px(20.))
+                        .child(crate::AnyView::from(self.leaf.clone()).cached(style)),
+                )
+                .child(div().w(px(10. + self.label as f32)).h(px(20.)))
+        }
+    }
+
+    /// The window's root, uncached: a box of its own above the row, a cached view.
+    struct Page {
+        counter: usize,
+        row: Entity<Row>,
+    }
+
+    impl Render for Page {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            let mut style = StyleRefinement::default();
+            style.size.width = Some(px(200.).into());
+            style.size.height = Some(px(20.).into());
+            div()
+                .flex()
+                .flex_col()
+                .child(div().w(px(self.counter as f32 + 1.)).h(px(5.)))
+                .child(crate::AnyView::from(self.row.clone()).cached(style))
+        }
+    }
+
+    struct Fixture {
+        window: WindowHandle<Page>,
+        row: Entity<Row>,
+        leaf: Entity<Leaf>,
+    }
+
+    impl Fixture {
+        fn open(cx: &mut TestAppContext) -> Self {
+            let leaf = cx.new(|_| Leaf { renders: 0 });
+            let row = cx.new({
+                let leaf = leaf.clone();
+                move |_| Row {
+                    label: 0,
+                    renders: 0,
+                    leaf,
+                }
+            });
+            let window = cx.add_window({
+                let row = row.clone();
+                move |_, _| Page { counter: 0, row }
+            });
+            cx.run_until_parked();
+            Self { window, row, leaf }
+        }
+
+        fn renders(&self, cx: &mut TestAppContext) -> (usize, usize) {
+            (
+                self.row.read_with(cx, |row, _| row.renders),
+                self.leaf.read_with(cx, |leaf, _| leaf.renders),
+            )
+        }
+
+        /// Where the last frame has the leaf, drawn or replayed.
+        fn leaf_bounds(&self, cx: &mut TestAppContext) -> Option<Bounds<Pixels>> {
+            self.window
+                .update(cx, |_, window, _| {
+                    window.rendered_frame.debug_bounds.get("leaf").copied()
+                })
+                .unwrap()
+        }
+
+        fn change_row(&self, cx: &mut TestAppContext) {
+            self.row.update(cx, |row, cx| {
+                row.label += 1;
+                cx.notify();
+            });
+            cx.run_until_parked();
+        }
+
+        fn change_page(&self, cx: &mut TestAppContext) {
+            self.window
+                .update(cx, |page, _, cx| {
+                    page.counter += 1;
+                    cx.notify();
+                })
+                .unwrap();
+            cx.run_until_parked();
+        }
+    }
+
+    #[crate::test]
+    fn a_cached_view_is_kept_while_the_cached_view_around_it_draws_again(cx: &mut TestAppContext) {
+        let f = Fixture::open(cx);
+        assert_eq!(f.renders(cx), (1, 1));
+        let first = f.leaf_bounds(cx).expect("the leaf is in the frame");
+
+        // The row draws again; the leaf, unchanged and in the same place, is replayed.
+        f.change_row(cx);
+        assert_eq!(f.renders(cx), (2, 1), "the leaf is kept");
+        assert_eq!(
+            f.leaf_bounds(cx),
+            Some(first),
+            "and still in the frame, where it was"
+        );
+        f.change_row(cx);
+        assert_eq!(f.renders(cx), (3, 1), "frame after frame");
+        assert_eq!(f.leaf_bounds(cx), Some(first));
+    }
+
+    #[crate::test]
+    fn a_nested_view_whose_ranges_are_older_than_the_last_frame_draws_again(
+        cx: &mut TestAppContext,
+    ) {
+        let f = Fixture::open(cx);
+        // The page draws again and the row, reused whole, is moved down by nothing; the
+        // leaf's prepaint does not run, so what it recorded is the first frame's.
+        f.change_page(cx);
+        assert_eq!(f.renders(cx), (1, 1));
+        // Now the row draws again: the leaf's ranges point into a frame two draws old, so it
+        // is drawn again rather than replayed from the wrong frame.
+        f.change_row(cx);
+        assert_eq!(f.renders(cx), (2, 2));
+        assert!(f.leaf_bounds(cx).is_some());
+        // From then on it is kept while the row draws again.
+        f.change_row(cx);
+        assert_eq!(f.renders(cx), (3, 2), "kept");
+    }
+
+    #[crate::test]
+    fn a_window_wide_refresh_and_a_notified_leaf_still_draw(cx: &mut TestAppContext) {
+        let f = Fixture::open(cx);
+        f.window
+            .update(cx, |_, window, _| window.refresh())
+            .unwrap();
+        cx.run_until_parked();
+        assert_eq!(f.renders(cx), (2, 2), "a refresh draws every view");
+        f.leaf.update(cx, |_, cx| cx.notify());
+        cx.run_until_parked();
+        assert_eq!(f.renders(cx).1, 3, "a notified leaf draws inside its row");
     }
 }
