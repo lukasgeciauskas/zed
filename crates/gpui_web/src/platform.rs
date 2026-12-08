@@ -177,6 +177,8 @@ impl WebPlatform {
             allow_multi_threading,
         ));
         let background_executor = BackgroundExecutor::new(dispatcher.clone());
+        // Zed's code, left as it is: clippy for wasm (Astryx's fork checks) flags the clone.
+        #[allow(clippy::redundant_clone)]
         let foreground_executor = ForegroundExecutor::new(dispatcher.clone());
         #[cfg(not(feature = "browser-text"))]
         let text_system = Arc::new(WebTextSystem::new("IBM Plex Sans", canvas_font_fallback));
@@ -557,7 +559,7 @@ impl Platform for WebPlatform {
             })
         };
         let on_cancel = {
-            let (tx, input) = (tx.clone(), input.clone());
+            let input = input.clone();
             Closure::<dyn FnMut()>::new(move || {
                 input.remove();
                 if let Some(tx) = tx.borrow_mut().take() {

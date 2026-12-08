@@ -170,6 +170,9 @@ impl WebDispatcher {
             && wait_async_supported();
 
         if supports_threads {
+            // Zed's code, left as it is: without the `multithreaded` feature this is
+            // `browser_window`'s last use, and clippy for wasm (Astryx's fork checks) flags it.
+            #[allow(clippy::redundant_clone)]
             main_thread_mailbox.run_waker_loop(browser_window.clone());
         } else if cfg!(feature = "multithreaded") && allow_threads {
             log::warn!(

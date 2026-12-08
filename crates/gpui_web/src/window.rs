@@ -1030,7 +1030,7 @@ impl PlatformWindow for WebWindow {
         let (tx, rx) = futures::channel::oneshot::channel();
         let tx = Rc::new(RefCell::new(Some(tx)));
         let finish = {
-            let (tx, input, inner) = (tx.clone(), input.clone(), self.inner.clone());
+            let (input, inner) = (input.clone(), self.inner.clone());
             Rc::new(move |outcome: NativePickerOutcome| {
                 if let Some(tx) = tx.borrow_mut().take() {
                     input.remove();
@@ -1055,7 +1055,6 @@ impl PlatformWindow for WebWindow {
             Closure::<dyn FnMut()>::new(move || finish(NativePickerOutcome::Dismissed))
         };
         let on_key = {
-            let finish = finish.clone();
             Closure::<dyn FnMut(web_sys::KeyboardEvent)>::new(
                 move |event: web_sys::KeyboardEvent| {
                     if event.key() == "Escape" {
