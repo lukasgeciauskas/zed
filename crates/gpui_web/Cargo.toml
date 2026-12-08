@@ -76,6 +76,9 @@ web-sys = { workspace = true, features = [
     "ClipboardItem",
     "CompositionEvent",
     "CssStyleDeclaration",
+    # Astryx patch R72: the graphics-lost event, its detail naming the backend.
+    "CustomEvent",
+    "CustomEventInit",
     "DataTransfer",
     "DataTransferItem",
     "DataTransferItemList",

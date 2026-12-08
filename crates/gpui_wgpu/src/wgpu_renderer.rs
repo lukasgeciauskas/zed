@@ -1209,9 +1209,9 @@ impl WgpuRenderer {
         #[cfg(target_family = "wasm")]
         if self.device_lost() {
             if matches!(self.state, RendererState::Ready { .. }) {
-                log::error!(
-                    "Browser graphics context was lost; rendering has stopped. Reload the page to recover."
-                );
+                // Astryx patch R72: gpui_web tells the page (its graphics-lost event), which
+                // reloads, or says on the page that drawing stopped when nothing takes over.
+                log::warn!("Browser graphics context was lost; rendering has stopped.");
                 self.unconfigure_surface();
             }
             return false;

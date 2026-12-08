@@ -4,6 +4,7 @@ use crate::display::WebDisplay;
 use crate::events::EventListenerHandle;
 use crate::http_client::FetchHttpClient;
 use crate::keyboard::WebKeyboardLayout;
+use crate::page_backend::{BACKEND_PREFERENCE_PROPERTY, GRAPHICS_LOST_EVENT, PageBackend};
 #[cfg(not(feature = "browser-text"))]
 use crate::text_system::WebTextSystem;
 use crate::window::WebWindow;
@@ -17,7 +18,7 @@ use gpui::{
     PlatformKeyboardMapper, PlatformTextSystem, PlatformWindow, ScrollPhysics, Task, ThermalState,
     WindowAppearance, WindowKind, WindowParams, popup::PopupNotSupportedError,
 };
-use gpui_wgpu::{PreparedWebGraphics, WebBackendPreference, WgpuContext, wgpu};
+use gpui_wgpu::{PreparedWebGraphics, WebBackendPreference, WgpuBackend, WgpuContext, wgpu};
 use std::{
     cell::{Cell, RefCell},
     path::{Path, PathBuf},
@@ -171,6 +172,14 @@ impl WebPlatform {
     ) -> Self {
         let browser_window =
             web_sys::window().expect("must be running in a browser window context");
+        // Astryx patch R72: an app that leaves the backend to GPUI starts on the one the page
+        // names, if it names one (the web template: WebGL2 after WebGPU failed or was lost).
+        let backend_preference = match backend_preference {
+            WebBackendPreference::Auto => {
+                page_backend_preference(&browser_window).unwrap_or(WebBackendPreference::Auto)
+            }
+            chosen => chosen,
+        };
         let platform_info = crate::events::platform_info(&browser_window);
         let dispatcher = Arc::new(WebDispatcher::new(
             browser_window.clone(),
@@ -240,6 +249,60 @@ impl WebPlatform {
 
 /// The event a page can cancel when no graphics backend could start (Astryx patch R50).
 pub const GRAPHICS_UNAVAILABLE_EVENT: &str = "gpui:graphics-unavailable";
+
+/// Astryx patch R72: the backend the page names in `window.gpuiBackend`
+/// ([`BACKEND_PREFERENCE_PROPERTY`]), if any.
+fn page_backend_preference(browser_window: &web_sys::Window) -> Option<WebBackendPreference> {
+    let value = js_sys::Reflect::get(
+        browser_window,
+        &JsValue::from_str(BACKEND_PREFERENCE_PROPERTY),
+    )
+    .ok()?
+    .as_string()?;
+    let preference = match PageBackend::named(&value)? {
+        PageBackend::WebGpu => WebBackendPreference::WebGpu,
+        PageBackend::WebGl => WebBackendPreference::WebGl,
+    };
+    log::info!("The page asks for {value} ({BACKEND_PREFERENCE_PROPERTY})");
+    Some(preference)
+}
+
+/// Astryx patch R72: dispatches [`GRAPHICS_LOST_EVENT`] on the browser window, its detail
+/// naming the backend; true when a listener called `preventDefault`.
+fn graphics_lost_event_was_handled(browser_window: &web_sys::Window, backend: PageBackend) -> bool {
+    let init = web_sys::CustomEventInit::new();
+    init.set_cancelable(true);
+    init.set_detail(&JsValue::from_str(backend.name()));
+    web_sys::CustomEvent::new_with_event_init_dict(GRAPHICS_LOST_EVENT, &init)
+        .and_then(|event| browser_window.dispatch_event(&event))
+        .is_ok_and(|not_cancelled| !not_cancelled)
+}
+
+/// Astryx patch R72: what happens when the device of `context` is lost after start. The page
+/// hears it first; if it does not take over, the console and the page say drawing stopped.
+fn report_graphics_loss(context: &WgpuContext) {
+    let backend = match context.backend() {
+        WgpuBackend::BrowserWebGpu => PageBackend::WebGpu,
+        WgpuBackend::Gl | WgpuBackend::Native(_) => PageBackend::WebGl,
+    };
+    context.on_device_lost(move || {
+        let Some(browser_window) = web_sys::window() else {
+            return;
+        };
+        if graphics_lost_event_was_handled(&browser_window, backend) {
+            log::warn!("The browser lost its {} device; the page takes over", backend.name());
+            return;
+        }
+        log::error!(
+            "The browser lost its {} device; drawing has stopped. Reload the page to recover.",
+            backend.name()
+        );
+        show_page_message(
+            &browser_window,
+            "The browser's graphics were lost and drawing has stopped. Reload the page to continue.",
+        );
+    });
+}
 
 /// Dispatches [`GRAPHICS_UNAVAILABLE_EVENT`] on the browser window; true when a listener
 /// called `preventDefault`.
@@ -368,6 +431,7 @@ impl Platform for WebPlatform {
                         "Browser graphics initialized successfully with {:?}",
                         context.backend()
                     );
+                    report_graphics_loss(&context);
                     *wgpu_context.borrow_mut() = Some(context);
                     *prepared_window.borrow_mut() = Some(PreparedWebWindow { canvas, surface });
                     on_finish_launching();
@@ -977,6 +1041,14 @@ fn cursor_restore_listeners(
 }
 
 fn show_graphics_unavailable_message(browser_window: &web_sys::Window, error: &anyhow::Error) {
+    show_page_message(
+        browser_window,
+        &format!("Failed to initialize browser graphics: {error}"),
+    );
+}
+
+/// A paragraph of `text` at the end of the page's body.
+fn show_page_message(browser_window: &web_sys::Window, text: &str) {
     let Some(document) = browser_window.document() else {
         return;
     };
@@ -986,9 +1058,7 @@ fn show_graphics_unavailable_message(browser_window: &web_sys::Window, error: &a
     let Ok(message) = document.create_element("p") else {
         return;
     };
-    message.set_text_content(Some(&format!(
-        "Failed to initialize browser graphics: {error}"
-    )));
+    message.set_text_content(Some(text));
     body.append_child(&message).ok();
 }
 

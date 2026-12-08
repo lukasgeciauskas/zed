@@ -31,6 +31,8 @@ pub struct WgpuContext {
 pub struct DeviceErrorState {
     lost: AtomicBool,
     last_error: Mutex<(u64, Option<String>)>,
+    /// Astryx patch R72: told once when the device is lost ([`Self::on_lost`]).
+    on_lost: Mutex<Option<Box<dyn FnOnce() + Send>>>,
 }
 
 impl DeviceErrorState {
@@ -39,9 +41,15 @@ impl DeviceErrorState {
         device.set_device_lost_callback({
             let errors = Arc::clone(&errors);
             move |reason, message| {
+                // Astryx patch R72: a browser's page hears of a loss (gpui_web's
+                // graphics-lost event) and recovers by reloading, so its console gets a
+                // warning; whoever handles nothing says so at error level.
+                #[cfg(target_family = "wasm")]
+                log::warn!("wgpu device lost: reason={reason:?}, message={message}");
+                #[cfg(not(target_family = "wasm"))]
                 log::error!("wgpu device lost: reason={reason:?}, message={message}");
                 if reason != wgpu::DeviceLostReason::Destroyed {
-                    errors.lost.store(true, Ordering::Relaxed);
+                    errors.mark_lost();
                 }
             }
         });
@@ -55,6 +63,34 @@ impl DeviceErrorState {
     /// Returns true if the GPU device was lost (e.g., due to driver crash, suspend/resume).
     pub fn device_lost(&self) -> bool {
         self.lost.load(Ordering::Relaxed)
+    }
+
+    /// Records a loss and runs the hook [`Self::on_lost`] left, once.
+    fn mark_lost(&self) {
+        self.lost.store(true, Ordering::Relaxed);
+        let hook = self.on_lost.lock().take();
+        if let Some(hook) = hook {
+            hook();
+        }
+    }
+
+    /// Astryx patch R72: runs `hook` once when the device is lost (not when it is destroyed),
+    /// or at once if it already was. A device has one hook; a later call replaces one that has
+    /// not run. gpui_web tells the page with it, since nothing else would: a browser window
+    /// asks for no frame while it idles, so no draw would find the loss.
+    pub fn on_lost(&self, hook: impl FnOnce() + Send + 'static) {
+        if self.device_lost() {
+            hook();
+            return;
+        }
+        *self.on_lost.lock() = Some(Box::new(hook));
+        // Lost between the check and the store: the loss found no hook, so run it here.
+        if self.device_lost() {
+            let hook = self.on_lost.lock().take();
+            if let Some(hook) = hook {
+                hook();
+            }
+        }
     }
 
     fn record(&self, error: String) {
@@ -783,6 +819,12 @@ impl WgpuContext {
     pub fn errors(&self) -> &Arc<DeviceErrorState> {
         &self.errors
     }
+
+    /// Astryx patch R72: runs `hook` once when this context's device is lost
+    /// ([`DeviceErrorState::on_lost`]).
+    pub fn on_device_lost(&self, hook: impl FnOnce() + Send + 'static) {
+        self.errors.on_lost(hook);
+    }
 }
 
 #[cfg(not(target_family = "wasm"))]
@@ -845,6 +887,41 @@ mod tests {
             Some("replacement")
         );
         assert_eq!(replacement.observe_error(&mut generation), None);
+    }
+
+    /// Astryx patch R72: a loss tells its hook once, and a hook left after the loss runs at once.
+    #[test]
+    fn a_lost_device_runs_its_hook_once() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let errors = DeviceErrorState::default();
+        let runs = Arc::new(AtomicUsize::new(0));
+        let count = |runs: &Arc<AtomicUsize>| {
+            let runs = runs.clone();
+            move || {
+                runs.fetch_add(1, Ordering::SeqCst);
+            }
+        };
+        errors.on_lost(count(&runs));
+        assert_eq!(runs.load(Ordering::SeqCst), 0, "nothing is lost yet");
+        assert!(!errors.device_lost());
+
+        errors.mark_lost();
+        errors.mark_lost();
+        assert!(errors.device_lost());
+        assert_eq!(
+            runs.load(Ordering::SeqCst),
+            1,
+            "told once, however often it is lost"
+        );
+
+        errors.on_lost(count(&runs));
+        assert_eq!(
+            runs.load(Ordering::SeqCst),
+            2,
+            "a hook left after the loss runs at once"
+        );
     }
 
     #[test]

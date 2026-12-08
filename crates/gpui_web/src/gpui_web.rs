@@ -1,7 +1,8 @@
 //! GPUI's browser platform uses one document-owned canvas and supports one top-level window.
 //! Browser WebGPU is preferred by default, with an automatic WebGL2 fallback. Applications can
-//! force either backend with `WebBackendPreference`. Opening a second top-level window, or
-//! reopening one after it closes, returns `WebWindowError`.
+//! force either backend with `WebBackendPreference`, and a page can name one for an app that
+//! does not (`BACKEND_PREFERENCE_PROPERTY`, Astryx patch R72). Opening a second top-level
+//! window, or reopening one after it closes, returns `WebWindowError`.
 
 pub mod canvas_fallback;
 
@@ -41,6 +42,9 @@ mod notification_map;
 mod notifications;
 #[cfg(any(target_family = "wasm", test))]
 mod overlay_map;
+/// Astryx patch R72: the page's backend preference and the graphics-lost event.
+#[cfg(any(target_family = "wasm", test))]
+mod page_backend;
 #[cfg(target_family = "wasm")]
 mod platform;
 #[cfg(any(all(target_family = "wasm", not(feature = "browser-text")), test))]
@@ -72,6 +76,9 @@ pub use keyboard::WebKeyboardLayout;
 pub use logging::init_logging;
 #[cfg(target_family = "wasm")]
 pub use platform::{WebPlatform, WebWindowError};
+// Astryx patch R72.
+#[cfg(target_family = "wasm")]
+pub use page_backend::{BACKEND_PREFERENCE_PROPERTY, GRAPHICS_LOST_EVENT};
 // Astryx patch R50.
 #[cfg(target_family = "wasm")]
 pub use platform::GRAPHICS_UNAVAILABLE_EVENT;
