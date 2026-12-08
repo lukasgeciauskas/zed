@@ -41,11 +41,15 @@ doctest = false
 [dependencies]
 # Astryx patch R44: the accessibility tree mirrored as ARIA DOM (its mapping is tested natively).
 accesskit.workspace = true
-unicode-properties = "=0.1.3"
-unicode-script.workspace = true
 unicode-segmentation.workspace = true
 # Astryx patch R59: the bidi runs a browser-drawn line is measured in.
 unicode-bidi = { workspace = true, optional = true }
+
+# Astryx patch R74: a browser asks its RegExp for these properties (`src/unicode_props.rs`), so
+# only a native build (gpui_web's tests) links the tables.
+[target.'cfg(not(target_family = "wasm"))'.dependencies]
+unicode-properties = "=0.1.3"
+unicode-script.workspace = true
 
 [target.'cfg(target_family = "wasm")'.dependencies]
 gpui.workspace = true

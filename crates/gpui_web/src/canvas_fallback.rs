@@ -10,9 +10,11 @@
 //! support is limited to person/profession pairs and a small explicit allowlist;
 //! tags are limited to the three subdivision flags. Other sequences stay on Cosmic.
 
-use unicode_properties::{EmojiStatus, GeneralCategory, UnicodeEmoji, UnicodeGeneralCategory};
-use unicode_script::{Script, UnicodeScript};
 use unicode_segmentation::UnicodeSegmentation;
+
+// Astryx patch R74: the page's RegExp in a browser, unicode-properties' and unicode-script's
+// tables natively.
+use crate::unicode_props::{CharProps, is_regional_indicator};
 
 /// Controls browser-font fallback when loaded fonts lack a glyph or its emoji presentation.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -79,8 +81,7 @@ fn is_cjk(grapheme: &str) -> bool {
 
     // The script/category checks exclude unassigned holes; the ranges exclude
     // Han radicals, iteration marks, and other non-ideographic Han characters.
-    if base.script() == Script::Han
-        && base.general_category() == GeneralCategory::OtherLetter
+    if CharProps::of(base).is_han_letter()
         && matches!(base, '\u{3400}'..='\u{9fff}' | '\u{f900}'..='\u{faff}'
             | '\u{20000}'..='\u{323af}')
     {
@@ -132,10 +133,8 @@ fn classify_emoji(grapheme: &str) -> Option<bool> {
             _ => None,
         };
     }
-    if unicode_properties::emoji::is_regional_indicator(base) {
-        return (characters
-            .next()
-            .is_some_and(unicode_properties::emoji::is_regional_indicator)
+    if is_regional_indicator(base) {
+        return (characters.next().is_some_and(is_regional_indicator)
             && characters.next().is_none())
         .then_some(true);
     }
@@ -156,14 +155,11 @@ fn classify_emoji(grapheme: &str) -> Option<bool> {
 fn classify_emoji_unit(text: &str) -> Option<bool> {
     let mut characters = text.chars();
     let base = characters.next()?;
-    if !base.is_emoji_char() || base.is_emoji_component() {
+    let props = CharProps::of(base);
+    if !props.is_emoji() || props.is_emoji_component() {
         return None;
     }
-    let status = base.emoji_status();
-    let mut emoji_presentation = matches!(
-        status,
-        EmojiStatus::EmojiPresentation | EmojiStatus::EmojiPresentationAndModifierBase
-    );
+    let mut emoji_presentation = props.is_emoji_presentation();
     let mut next = characters.next();
     let explicit_text = next == Some('\u{fe0e}');
     if matches!(next, Some('\u{fe0e}' | '\u{fe0f}')) {
@@ -172,11 +168,8 @@ fn classify_emoji_unit(text: &str) -> Option<bool> {
     }
     if let Some(modifier) = next {
         if explicit_text
-            || !matches!(
-                status,
-                EmojiStatus::EmojiModifierBase | EmojiStatus::EmojiPresentationAndModifierBase
-            )
-            || modifier.emoji_status() != EmojiStatus::EmojiPresentationAndModifierAndEmojiComponent
+            || !props.is_emoji_modifier_base()
+            || !CharProps::of(modifier).is_emoji_modifier()
         {
             return None;
         }

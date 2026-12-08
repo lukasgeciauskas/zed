@@ -53,6 +53,8 @@ mod run_replacements;
 mod text_system;
 /// Astryx patch R56: what a touchscreen's pinch does over the canvas.
 mod touch_zoom;
+/// Astryx patch R74: the Unicode properties text asks about, from the page's RegExp.
+mod unicode_props;
 #[cfg(target_family = "wasm")]
 mod viewport;
 #[cfg(target_family = "wasm")]

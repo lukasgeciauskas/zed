@@ -6,10 +6,10 @@
 
 pub(crate) use super::glyphs::EMPTY_GLYPH;
 use crate::canvas_fallback::classify_canvas_fallback;
+use crate::unicode_props::CharProps;
 use gpui::{FontId, FontRun, GlyphId, LineLayout, Pixels, ShapedGlyph, ShapedRun, point, px};
 use std::ops::Range;
 use unicode_bidi::BidiInfo;
-use unicode_script::{Script, UnicodeScript as _};
 use unicode_segmentation::UnicodeSegmentation as _;
 
 /// A unit measured by prefixes is cut after this many clusters, which keeps the prefix
@@ -396,8 +396,8 @@ pub(crate) fn is_emoji(cluster: &str) -> bool {
     let mut chars = cluster.chars();
     let first = chars.next();
     first.is_some_and(|first| {
-        unicode_properties::UnicodeEmoji::is_emoji_char(first)
-            && !first.is_ascii()
+        !first.is_ascii()
+            && CharProps::of(first).is_emoji()
             && cluster.contains(['\u{200d}', '\u{fe0f}'])
     })
 }
@@ -405,16 +405,8 @@ pub(crate) fn is_emoji(cluster: &str) -> bool {
 /// Letters of the scripts Chromium calls cursive (`IsCursiveScript`), which take no letter
 /// spacing and whose words are drawn whole here.
 fn joins(c: char) -> bool {
-    matches!(
-        c.script(),
-        Script::Arabic
-            | Script::Syriac
-            | Script::Nko
-            | Script::Mandaic
-            | Script::Mongolian
-            | Script::Phags_Pa
-            | Script::Hanifi_Rohingya
-    )
+    // R74: asked of the page's RegExp in a browser; ASCII never joins.
+    !c.is_ascii() && CharProps::of(c).joins()
 }
 
 /// Characters of scripts written without spaces, each its own unit (a line may break between
