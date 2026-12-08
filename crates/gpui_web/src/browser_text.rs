@@ -24,7 +24,9 @@
 //!   of their own (one per face, and one per face and OpenType feature set, since features
 //!   reach a canvas only through `font-feature-settings`); a face is matched as the
 //!   cosmic-text system matches it (style, then the nearest weight), and drawn in its own
-//!   weight and style so the page synthesizes nothing. Line metrics are read from the font's
+//!   weight and style so the page synthesizes nothing. R73: a variable font (`fvar`'s `wght`
+//!   axis) is one face for its whole range, its `FontFace` given the range, and draws each
+//!   weight asked for within it. Line metrics are read from the font's
 //!   tables as swash reads them. Characters the app's fonts lack fall back to the page's
 //!   system fonts.
 //! - With the `browser-text-stats` feature (off by default, for measuring),

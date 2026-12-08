@@ -689,12 +689,14 @@ fn set_composite(context: &OffscreenCanvasRenderingContext2d, operation: &str) -
 pub(crate) fn register_face(
     family: &str,
     bytes: &[u8],
-    weight: u16,
+    weight: &str,
     style: &str,
     features: Option<&str>,
 ) -> Result<()> {
     let descriptors = web_sys::FontFaceDescriptors::new();
-    descriptors.set_weight(&weight.to_string());
+    // Astryx patch R73: a variable font's range ("400 700"), so the page draws each weight
+    // in it from this face's axis.
+    descriptors.set_weight(weight);
     descriptors.set_style(style);
     if let Some(features) = features {
         descriptors.set_feature_settings(features);

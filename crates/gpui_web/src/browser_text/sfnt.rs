@@ -50,6 +50,9 @@ pub(crate) struct FaceInfo {
     pub(crate) family: String,
     /// `OS/2`'s `usWeightClass`, 400 without the table.
     pub(crate) weight: u16,
+    /// Astryx patch R73: the weights the face draws: a variable font's `wght` axis (`fvar`),
+    /// else `weight` alone.
+    pub(crate) weights: (u16, u16),
     pub(crate) style: FaceStyle,
     /// `post`'s `isFixedPitch`.
     pub(crate) monospace: bool,
@@ -122,12 +125,78 @@ pub(crate) fn read_face(data: &[u8]) -> Option<FaceInfo> {
     }
     let names = table(b"name")?;
     let family = name(names, 16).or_else(|| name(names, 1))?;
+    let weights = table(b"fvar")
+        .and_then(weight_axis)
+        .unwrap_or((weight, weight));
     Some(FaceInfo {
         family,
         weight,
+        weights,
         style,
         monospace,
         metrics,
+    })
+}
+
+impl FaceInfo {
+    /// Astryx patch R73: how far `requested` is from the weights the face draws (0 inside a
+    /// variable font's range), for matching as the cosmic-text system matches: the nearest.
+    #[cfg_attr(not(target_family = "wasm"), allow(dead_code))]
+    pub(crate) fn weight_distance(&self, requested: f32) -> f32 {
+        let (lightest, boldest) = (f32::from(self.weights.0), f32::from(self.weights.1));
+        if requested < lightest {
+            lightest - requested
+        } else if requested > boldest {
+            requested - boldest
+        } else {
+            0.
+        }
+    }
+
+    /// Astryx patch R73: the weight the page draws `requested` in: a variable font's nearest
+    /// within its range, a static font's own (so the page synthesizes nothing).
+    #[cfg_attr(not(target_family = "wasm"), allow(dead_code))]
+    pub(crate) fn drawn_weight(&self, requested: f32) -> u16 {
+        if self.weights.0 == self.weights.1 {
+            return self.weight;
+        }
+        let requested = if requested.is_finite() {
+            requested.round().clamp(1., 1000.) as u16
+        } else {
+            self.weight
+        };
+        requested.clamp(self.weights.0, self.weights.1)
+    }
+
+    /// Astryx patch R73: the `FontFace`'s `weight` descriptor: `"400"`, or a variable font's
+    /// range, `"400 700"`.
+    #[cfg_attr(not(target_family = "wasm"), allow(dead_code))]
+    pub(crate) fn weight_descriptor(&self) -> String {
+        if self.weights.0 == self.weights.1 {
+            self.weight.to_string()
+        } else {
+            format!("{} {}", self.weights.0, self.weights.1)
+        }
+    }
+}
+
+/// Astryx patch R73: the `wght` axis of an `fvar` table, its least and greatest weights
+/// (16.16 fixed point, rounded, within CSS's 1 to 1000). `None` without one.
+fn weight_axis(fvar: &[u8]) -> Option<(u16, u16)> {
+    let axes = usize::from(u16_at(fvar, 4)?);
+    let count = usize::from(u16_at(fvar, 8)?);
+    let size = usize::from(u16_at(fvar, 10)?);
+    let weight = |at: usize| -> Option<u16> {
+        let fixed = i32::from_be_bytes(fvar.get(at..at + 4)?.try_into().ok()?);
+        Some((f64::from(fixed) / 65536.).round().clamp(1., 1000.) as u16)
+    };
+    (0..count).find_map(|index| {
+        let record = axes + index * size;
+        if fvar.get(record..record + 4)? != b"wght" {
+            return None;
+        }
+        let (least, greatest) = (weight(record + 4)?, weight(record + 12)?);
+        (least <= greatest).then_some((least, greatest))
     })
 }
 
@@ -252,6 +321,108 @@ mod tests {
         let mono = read_face(&font("lilex/Lilex-Bold.ttf")).expect("a face");
         assert_eq!(mono.family, "Lilex");
         assert_eq!((mono.weight, mono.monospace), (700, true));
+    }
+
+    /// `font` with one more table, its directory rebuilt (offsets and the count; checksums
+    /// are not read).
+    fn with_table(font: &[u8], tag: &[u8; 4], body: &[u8]) -> Vec<u8> {
+        let count = usize::from(u16_at(font, 4).unwrap());
+        let mut tables: Vec<([u8; 4], Vec<u8>)> = (0..count)
+            .map(|index| {
+                let record = 12 + index * 16;
+                let offset = u32_at(font, record + 8).unwrap() as usize;
+                let length = u32_at(font, record + 12).unwrap() as usize;
+                (
+                    font[record..record + 4].try_into().unwrap(),
+                    font[offset..offset + length].to_vec(),
+                )
+            })
+            .collect();
+        tables.push((*tag, body.to_vec()));
+        let mut out = font[0..12].to_vec();
+        out[4..6].copy_from_slice(&(tables.len() as u16).to_be_bytes());
+        let mut offset = 12 + tables.len() * 16;
+        let mut bodies = Vec::new();
+        for (tag, body) in &tables {
+            out.extend_from_slice(tag);
+            out.extend_from_slice(&[0; 4]);
+            out.extend_from_slice(&(offset as u32).to_be_bytes());
+            out.extend_from_slice(&(body.len() as u32).to_be_bytes());
+            let padded = body.len().next_multiple_of(4);
+            bodies.extend_from_slice(body);
+            bodies.resize(bodies.len() + padded - body.len(), 0);
+            offset += padded;
+        }
+        out.extend(bodies);
+        out
+    }
+
+    /// An `fvar` table with one `wght` axis from `least` to `greatest` (and a width axis
+    /// before it, so the reader looks past the first).
+    fn fvar(least: i32, default: i32, greatest: i32) -> Vec<u8> {
+        let mut table = Vec::new();
+        for value in [1u16, 0, 16, 2, 2, 20, 0, 0] {
+            table.extend_from_slice(&value.to_be_bytes());
+        }
+        for (tag, values) in [
+            (b"wdth", [75, 100, 100]),
+            (b"wght", [least, default, greatest]),
+        ] {
+            table.extend_from_slice(tag);
+            for value in values {
+                table.extend_from_slice(&(value << 16).to_be_bytes());
+            }
+            table.extend_from_slice(&[0, 0, 1, 0]);
+        }
+        table
+    }
+
+    /// Astryx patch R73: a variable font draws every weight its `wght` axis spans.
+    #[test]
+    fn a_variable_font_draws_its_weight_range() {
+        let regular = font("ibm-plex-sans/IBMPlexSans-Regular.ttf");
+        let face = read_face(&regular).expect("a face");
+        assert_eq!(
+            face.weights,
+            (400, 400),
+            "a static font draws its own weight"
+        );
+        assert_eq!(face.weight_descriptor(), "400");
+        assert_eq!(
+            (face.drawn_weight(700.), face.weight_distance(700.)),
+            (400, 300.)
+        );
+
+        let variable = read_face(&with_table(&regular, b"fvar", &fvar(400, 400, 700)))
+            .expect("a variable face");
+        assert_eq!((variable.weight, variable.weights), (400, (400, 700)));
+        assert_eq!(variable.weight_descriptor(), "400 700");
+        for (requested, drawn, distance) in [
+            (400., 400, 0.),
+            (500., 500, 0.),
+            (550.4, 550, 0.),
+            (700., 700, 0.),
+            (300., 400, 100.),
+            (900., 700, 200.),
+        ] {
+            assert_eq!(
+                variable.drawn_weight(requested),
+                drawn,
+                "drawn at {requested}"
+            );
+            assert_eq!(
+                variable.weight_distance(requested),
+                distance,
+                "from {requested}"
+            );
+        }
+        assert_eq!(variable.drawn_weight(f32::NAN), 400);
+
+        // An axis past CSS's range is clamped; one that runs backwards is no range.
+        let wide = read_face(&with_table(&regular, b"fvar", &fvar(0, 400, 1200))).unwrap();
+        assert_eq!(wide.weights, (1, 1000));
+        let backwards = read_face(&with_table(&regular, b"fvar", &fvar(700, 400, 400))).unwrap();
+        assert_eq!(backwards.weights, (400, 400));
     }
 
     #[test]

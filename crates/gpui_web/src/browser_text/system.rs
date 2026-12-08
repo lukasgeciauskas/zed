@@ -151,7 +151,8 @@ impl State {
             .min_by_key(|(_, face)| {
                 let face_italic = face.info.style != sfnt::FaceStyle::Normal;
                 let style_penalty = if face_italic == italic { 0 } else { 1000 };
-                style_penalty + (f32::from(face.info.weight) - font.weight.0).abs() as u32
+                // R73: a variable face is as near as its range comes.
+                style_penalty + face.info.weight_distance(font.weight.0) as u32
             })
             .map(|(index, _)| index)
     }
@@ -168,7 +169,7 @@ impl State {
         canvas::register_face(
             &alias,
             &face.bytes,
-            face.info.weight,
+            &face.info.weight_descriptor(),
             face.info.style.css(),
             Some(features),
         )?;
@@ -327,9 +328,13 @@ impl PlatformTextSystem for BrowserTextSystem {
                 continue;
             };
             let alias = format!("gpui {} {}", info.family, state.faces.len());
-            if let Err(error) =
-                canvas::register_face(&alias, &bytes, info.weight, info.style.css(), None)
-            {
+            if let Err(error) = canvas::register_face(
+                &alias,
+                &bytes,
+                &info.weight_descriptor(),
+                info.style.css(),
+                None,
+            ) {
                 log::warn!("skipping font {}: {error:#}", info.family);
                 continue;
             }
@@ -382,7 +387,8 @@ impl PlatformTextSystem for BrowserTextSystem {
                 let info = &state.faces[face].info;
                 (
                     quote(&alias),
-                    info.weight,
+                    // R73: a variable face draws the weight asked for, within its range.
+                    info.drawn_weight(font.weight.0),
                     info.style.css(),
                     face_metrics(&info.metrics),
                     info.monospace,
