@@ -79,6 +79,11 @@ pub struct Scene {
     pub surfaces: Vec<PaintSurface>,
     pub native_views: Vec<PaintNativeView>,
     animations: Vec<SpriteAnimation>,
+    /// The clips of the kept views drawn for a replay at another place, innermost last
+    /// (Astryx patch R75): a primitive painted under one is drawn clipped to it, and its
+    /// paint operation is followed by the primitive as painted, wider than it shows, which a
+    /// replay moved by a scroll draws again at its new place.
+    reuse_clips: Vec<ContentMask<ScaledPixels>>,
 }
 
 #[expect(missing_docs)]
@@ -103,6 +108,7 @@ impl Scene {
         self.surfaces.clear();
         self.native_views.clear();
         self.animations.clear();
+        self.reuse_clips.clear();
     }
 
     /// Inserts a sprite that [`Self::advance_animations`] keeps moving. The
@@ -302,6 +308,23 @@ impl Scene {
 
     /// Returns whether the primitive was kept, rather than clipped away.
     fn try_insert_primitive(&mut self, primitive: Primitive) -> bool {
+        // Astryx patch R75: under a kept view's reuse clip, drawn clipped to it, and recorded
+        // as painted (even where it does not show now) for a replay at another place.
+        if let Some(clip) = self.reuse_clips.last() {
+            if primitive.clipped_bounds().is_empty() {
+                return false;
+            }
+            let mut drawn = primitive.clone();
+            drawn.clip_to(clip);
+            let kept = self.try_insert_drawn(drawn);
+            self.paint_operations
+                .push(PaintOperation::Reuse(Box::new(primitive)));
+            return kept;
+        }
+        self.try_insert_drawn(primitive)
+    }
+
+    fn try_insert_drawn(&mut self, primitive: Primitive) -> bool {
         if let Some(build) = self.offscreen_stack.last_mut() {
             // Painted into the layer being built; recorded here as well, so
             // that a cached view replays it from this scene's operations.
@@ -387,6 +410,16 @@ impl Scene {
         // content, so they are only looked up here outside layers.
         for operation in &prev_scene.paint_operations[range] {
             match operation {
+                // Astryx patch R75: under a reuse clip a primitive is inserted as painted (the
+                // operation after the clipped one), which clips and records it again.
+                PaintOperation::PushReuseClip(clip) => self.push_reuse_clip(*clip),
+                PaintOperation::PopReuseClip => self.pop_reuse_clip(),
+                PaintOperation::Reuse(primitive) => {
+                    if !matches!(**primitive, Primitive::Layer(_)) {
+                        self.insert_primitive((**primitive).clone());
+                    }
+                }
+                PaintOperation::Primitive(_) if !self.reuse_clips.is_empty() => {}
                 // The layer's end, or its snapshot, inserts it again.
                 PaintOperation::Primitive(Primitive::Layer(_)) => {}
                 PaintOperation::AnimatedSprite(sprite, animation) => {
@@ -417,6 +450,99 @@ impl Scene {
                 }
                 PaintOperation::StartLayer => self.push_layer(),
                 PaintOperation::EndLayer => self.pop_layer(),
+            }
+        }
+    }
+
+    /// Paints under a kept view's reuse clip until [`Self::pop_reuse_clip`] (Astryx patch
+    /// R75).
+    pub(crate) fn push_reuse_clip(&mut self, clip: ContentMask<ScaledPixels>) {
+        self.reuse_clips.push(clip);
+        self.paint_operations
+            .push(PaintOperation::PushReuseClip(clip));
+    }
+
+    pub(crate) fn pop_reuse_clip(&mut self) {
+        self.reuse_clips.pop();
+        self.paint_operations.push(PaintOperation::PopReuseClip);
+    }
+
+    /// Whether a kept view's paint in `range` can be replayed at another place (Astryx patch
+    /// R75): painted under a reuse clip, with nothing in it that is drawn from more than its
+    /// place (paths, offscreen layers and their snapshots, animated or transformed sprites,
+    /// surfaces, native views, backdrop blurs).
+    pub(crate) fn movable(&self, range: Range<usize>) -> bool {
+        let Some(operations) = self.paint_operations.get(range) else {
+            return false;
+        };
+        if !matches!(operations.first(), Some(PaintOperation::PushReuseClip(_))) {
+            return false;
+        }
+        operations.iter().all(|operation| match operation {
+            PaintOperation::Reuse(primitive) => primitive.movable(),
+            PaintOperation::Primitive(_)
+            | PaintOperation::StartLayer
+            | PaintOperation::EndLayer
+            | PaintOperation::PushReuseClip(_)
+            | PaintOperation::PopReuseClip => true,
+            PaintOperation::AnimatedSprite(..)
+            | PaintOperation::StartOffscreen(_)
+            | PaintOperation::EndOffscreen
+            | PaintOperation::StartLayerMask
+            | PaintOperation::EndLayerMask
+            | PaintOperation::LayerSnapshot(_) => false,
+        })
+    }
+
+    /// Replays a kept view's paint from `prev_scene` moved by `delta` (Astryx patch R75): its
+    /// primitives as painted, moved, and drawn clipped to `clip`, the place it shows now.
+    /// `range` is one [`Self::movable`] accepted.
+    pub(crate) fn replay_moved(
+        &mut self,
+        range: Range<usize>,
+        prev_scene: &Scene,
+        delta: Point<ScaledPixels>,
+        clip: ContentMask<ScaledPixels>,
+    ) {
+        let mut depth = 0usize;
+        for operation in &prev_scene.paint_operations[range] {
+            match operation {
+                PaintOperation::PushReuseClip(inner) => {
+                    let moved = if depth == 0 {
+                        clip
+                    } else {
+                        ContentMask {
+                            bounds: Bounds {
+                                origin: inner.bounds.origin + delta,
+                                size: inner.bounds.size,
+                            }
+                            .intersect(&clip.bounds),
+                        }
+                    };
+                    depth += 1;
+                    self.push_reuse_clip(moved);
+                }
+                PaintOperation::PopReuseClip => {
+                    depth = depth.saturating_sub(1);
+                    self.pop_reuse_clip();
+                }
+                PaintOperation::Reuse(primitive) => {
+                    let mut primitive = (**primitive).clone();
+                    primitive.translate(delta);
+                    self.insert_primitive(primitive);
+                }
+                PaintOperation::StartLayer => self.push_layer(),
+                PaintOperation::EndLayer => self.pop_layer(),
+                // Clipped copies of the `Reuse` operations after them.
+                PaintOperation::Primitive(_) => {}
+                PaintOperation::AnimatedSprite(..)
+                | PaintOperation::StartOffscreen(_)
+                | PaintOperation::EndOffscreen
+                | PaintOperation::StartLayerMask
+                | PaintOperation::EndLayerMask
+                | PaintOperation::LayerSnapshot(_) => {
+                    debug_assert!(false, "a moved replay of a paint that cannot move");
+                }
             }
         }
     }
@@ -904,6 +1030,7 @@ impl Clone for Scene {
             surfaces: self.surfaces.clone(),
             native_views: self.native_views.clone(),
             animations: self.animations.clone(),
+            reuse_clips: Vec::new(),
         }
     }
 }
@@ -1183,6 +1310,13 @@ pub(crate) enum PaintOperation {
     StartLayerMask,
     EndLayerMask,
     LayerSnapshot(Box<LayerSnapshotOperation>),
+    /// A kept view drawn for a replay at another place starts painting under this clip
+    /// (Astryx patch R75).
+    PushReuseClip(ContentMask<ScaledPixels>),
+    PopReuseClip,
+    /// The primitive the operation before was clipped from, as painted (Astryx patch R75);
+    /// alone when the clip left nothing of it.
+    Reuse(Box<Primitive>),
 }
 
 pub(crate) struct LayerSnapshotOperation {
@@ -1277,6 +1411,69 @@ impl Primitive {
         }
         let bounds = self.clipped_bounds();
         (bounds.size.width.0 > 0. && bounds.size.height.0 > 0.).then_some(bounds)
+    }
+
+    fn content_mask_mut(&mut self) -> &mut ContentMask<ScaledPixels> {
+        match self {
+            Primitive::Shadow(shadow) => &mut shadow.content_mask,
+            Primitive::Quad(quad) => &mut quad.content_mask,
+            Primitive::Path(path) => &mut path.paint.content_mask,
+            Primitive::Underline(underline) => &mut underline.content_mask,
+            Primitive::MonochromeSprite(sprite) => &mut sprite.content_mask,
+            Primitive::SubpixelSprite(sprite) => &mut sprite.content_mask,
+            Primitive::PolychromeSprite(sprite) => &mut sprite.content_mask,
+            Primitive::Surface(surface) => &mut surface.content_mask,
+            Primitive::NativeView(native_view) => &mut native_view.content_mask,
+            Primitive::Layer(composite) => &mut composite.content_mask,
+            Primitive::BackdropBlur(blur) => &mut blur.content_mask,
+        }
+    }
+
+    /// Clips it to `clip` too (Astryx patch R75).
+    fn clip_to(&mut self, clip: &ContentMask<ScaledPixels>) {
+        let mask = self.content_mask_mut();
+        mask.bounds = mask.bounds.intersect(&clip.bounds);
+    }
+
+    /// Whether moving its bounds and mask moves all it draws (Astryx patch R75): not a path
+    /// (its tiles are placed), a transformed sprite, a surface, a native view, a layer or a
+    /// backdrop blur.
+    fn movable(&self) -> bool {
+        match self {
+            Primitive::Shadow(_) | Primitive::Quad(_) | Primitive::Underline(_) => true,
+            Primitive::MonochromeSprite(sprite) => {
+                sprite.transformation == TransformationMatrix::unit()
+            }
+            Primitive::SubpixelSprite(sprite) => {
+                sprite.transformation == TransformationMatrix::unit()
+            }
+            Primitive::PolychromeSprite(_) => true,
+            Primitive::Path(_)
+            | Primitive::Surface(_)
+            | Primitive::NativeView(_)
+            | Primitive::Layer(_)
+            | Primitive::BackdropBlur(_) => false,
+        }
+    }
+
+    /// Moves it by `delta` (Astryx patch R75); only for one that is [`Self::movable`].
+    fn translate(&mut self, delta: Point<ScaledPixels>) {
+        let bounds = match self {
+            Primitive::Shadow(shadow) => &mut shadow.bounds,
+            Primitive::Quad(quad) => &mut quad.bounds,
+            Primitive::Underline(underline) => &mut underline.bounds,
+            Primitive::MonochromeSprite(sprite) => &mut sprite.bounds,
+            Primitive::SubpixelSprite(sprite) => &mut sprite.bounds,
+            Primitive::PolychromeSprite(sprite) => &mut sprite.bounds,
+            Primitive::Path(_)
+            | Primitive::Surface(_)
+            | Primitive::NativeView(_)
+            | Primitive::Layer(_)
+            | Primitive::BackdropBlur(_) => return,
+        };
+        bounds.origin = bounds.origin + delta;
+        let mask = self.content_mask_mut();
+        mask.bounds.origin = mask.bounds.origin + delta;
     }
 
     pub fn content_mask(&self) -> &ContentMask<ScaledPixels> {

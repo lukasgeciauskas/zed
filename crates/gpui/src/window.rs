@@ -771,6 +771,39 @@ pub(crate) type AnyTouchListener = Box<dyn FnMut(&TouchEvent, &mut Window, &mut 
 pub(crate) type AnyMouseListener =
     Box<dyn FnMut(&dyn Any, DispatchPhase, &mut Window, &mut App) + 'static>;
 
+/// A mouse listener of a kept view that a moved replay shows away from where it was painted
+/// (Astryx patch R75): it sees each event's position moved back by `offset`.
+fn shifted_listener(
+    mut listener: AnyMouseListener,
+    offset: Rc<std::cell::Cell<Point<Pixels>>>,
+) -> AnyMouseListener {
+    Box::new(move |event: &dyn Any, phase, window, cx| {
+        let shift = offset.get();
+        if shift == Point::default() {
+            return listener(event, phase, window, cx);
+        }
+        macro_rules! moved_back {
+            ($($event:ty),*) => {$(
+                if let Some(event) = event.downcast_ref::<$event>() {
+                    let mut event = event.clone();
+                    event.position = event.position - shift;
+                    return listener(&event, phase, window, cx);
+                }
+            )*};
+        }
+        moved_back!(
+            MouseMoveEvent,
+            crate::MouseDownEvent,
+            MouseUpEvent,
+            crate::ScrollEvent,
+            crate::MousePressureEvent,
+            crate::MouseExitEvent,
+            crate::PinchEvent
+        );
+        listener(event, phase, window, cx)
+    })
+}
+
 #[derive(Clone)]
 pub(crate) struct CursorStyleRequest {
     pub(crate) hitbox_id: Option<HitboxId>,
@@ -1136,6 +1169,9 @@ pub(crate) struct Frame {
     pub(crate) dom_overlays: Vec<dom_overlay::DomOverlayEntry>,
     /// The scroll containers this frame prepainted, outermost first (Astryx patch R70).
     pub(crate) scroll_regions: Vec<ScrollRegion>,
+    /// The masks hitboxes were inserted under before a reuse clip clipped them, for a replay
+    /// at another place (Astryx patch R75).
+    pub(crate) hitbox_raw_masks: FxHashMap<HitboxId, ContentMask<Pixels>>,
 }
 
 /// A scroll container a frame prepainted, so that what it scrolls can be revealed: a screen
@@ -1229,6 +1265,7 @@ impl Frame {
             text: Default::default(),
             dom_overlays: Vec::new(),
             scroll_regions: Vec::new(),
+            hitbox_raw_masks: FxHashMap::default(),
         }
     }
 
@@ -1262,6 +1299,7 @@ impl Frame {
         self.text.clear();
         self.dom_overlays.clear();
         self.scroll_regions.clear();
+        self.hitbox_raw_masks.clear();
         self.focus = None;
 
         #[cfg(any(test, feature = "test-support"))]
@@ -1637,6 +1675,12 @@ pub struct Window {
     pub(crate) layer_snapshots: crate::LayerSnapshots,
     pub(crate) element_opacity: f32,
     pub(crate) content_mask_stack: Vec<ContentMask<Pixels>>,
+    /// Whether a kept view moved by a scroll replays its last frame moved (Astryx patch R75;
+    /// off unless [`Window::set_moved_view_reuse`] turns it on).
+    pub(crate) moved_view_reuse: bool,
+    /// What shows of the kept view being prepainted for a replay at another place, which
+    /// paints a wider area than that (Astryx patch R75): its hitboxes are clipped to it.
+    pub(crate) reuse_clip: Option<ContentMask<Pixels>>,
     pub(crate) requested_autoscroll: Option<Bounds<Pixels>>,
     /// The [`TextInputConfiguration`] most recently forwarded to the platform
     /// window, so that only actual changes are forwarded (reconfiguring a live
@@ -2911,6 +2955,8 @@ impl Window {
             layer_hit_steps: None,
             layer_snapshots: Default::default(),
             content_mask_stack: Vec::new(),
+            moved_view_reuse: false,
+            reuse_clip: None,
             element_opacity: 1.0,
             requested_autoscroll: None,
             last_text_input_configuration: None,
@@ -5336,6 +5382,14 @@ impl Window {
                 }
             }
         }
+        // And the masks they were inserted under before a reuse clip (Astryx patch R75).
+        if !self.rendered_frame.hitbox_raw_masks.is_empty() {
+            for hitbox in reused_hitboxes {
+                if let Some(mask) = self.rendered_frame.hitbox_raw_masks.get(&hitbox.id) {
+                    self.next_frame.hitbox_raw_masks.insert(hitbox.id, *mask);
+                }
+            }
+        }
         self.next_frame
             .hitboxes
             .extend(reused_hitboxes.iter().cloned());
@@ -5384,6 +5438,72 @@ impl Window {
                     accessed_entities: deferred_draw.accessed_entities.clone(),
                 }),
         );
+    }
+
+    /// [`Self::reuse_prepaint`] for a kept view a scroll moved by `delta` since the last
+    /// frame, which shows within `clip` now (Astryx patch R75): its hitboxes moved, each hit
+    /// where it shows.
+    pub(crate) fn reuse_prepaint_moved(
+        &mut self,
+        range: Range<PrepaintStateIndex>,
+        delta: Point<Pixels>,
+        clip: ContentMask<Pixels>,
+    ) {
+        let first = self.next_frame.hitboxes.len();
+        self.reuse_prepaint(range);
+        let frame = &mut self.next_frame;
+        for hitbox in &mut frame.hitboxes[first..] {
+            hitbox.bounds.origin = hitbox.bounds.origin + delta;
+            let raw = frame
+                .hitbox_raw_masks
+                .get(&hitbox.id)
+                .copied()
+                .unwrap_or(hitbox.content_mask);
+            let raw = ContentMask {
+                bounds: Bounds {
+                    origin: raw.bounds.origin + delta,
+                    size: raw.bounds.size,
+                },
+            };
+            hitbox.content_mask = raw.intersect(&clip);
+            frame.hitbox_raw_masks.insert(hitbox.id, raw);
+        }
+    }
+
+    /// Whether what a kept view prepainted in `prepaint` and painted in `paint` of the frame
+    /// being drawn can be replayed moved (Astryx patch R75): nothing a move would leave behind
+    /// (tooltips, deferred draws, scroll containers, input handlers, platform elements,
+    /// accessibility records), and a scene [`Scene::movable`] accepts.
+    pub(crate) fn movable_in_next_frame(
+        &self,
+        prepaint: &Range<PrepaintStateIndex>,
+        paint: &Range<PaintIndex>,
+    ) -> bool {
+        let (p, q) = (&prepaint.start, &prepaint.end);
+        let (s, e) = (&paint.start, &paint.end);
+        p.tooltips_index == q.tooltips_index
+            && p.deferred_draws_index == q.deferred_draws_index
+            && p.scroll_regions_index == q.scroll_regions_index
+            && p.a11y_index == q.a11y_index
+            && s.input_handlers_index == e.input_handlers_index
+            && s.dom_overlays_index == e.dom_overlays_index
+            && s.a11y_actions_index == e.a11y_actions_index
+            && self.next_frame.scene.movable(s.scene_index..e.scene_index)
+    }
+
+    /// The mouse listeners painted since `from` see events moved back by `offset` (Astryx patch
+    /// R75): the way from where a kept view painted them to where a moved replay shows them, so
+    /// what they compare with the bounds they kept still holds.
+    pub(crate) fn shift_mouse_listeners(
+        &mut self,
+        from: &PaintIndex,
+        offset: Rc<std::cell::Cell<Point<Pixels>>>,
+    ) {
+        for slot in &mut self.next_frame.mouse_listeners[from.mouse_listeners_index..] {
+            if let Some(listener) = slot.take() {
+                *slot = Some(shifted_listener(listener, offset.clone()));
+            }
+        }
     }
 
     /// Where the element states accessed and the line layouts used so far this frame end:
@@ -5458,19 +5578,43 @@ impl Window {
     }
 
     pub(crate) fn reuse_paint(&mut self, range: Range<PaintIndex>) {
+        self.reuse_paint_at(range, None);
+    }
+
+    /// [`Self::reuse_paint`] for a kept view a scroll moved by `delta` since the last frame,
+    /// which shows within `clip` now (Astryx patch R75): what it painted, moved.
+    pub(crate) fn reuse_paint_moved(
+        &mut self,
+        range: Range<PaintIndex>,
+        delta: Point<Pixels>,
+        clip: ContentMask<Pixels>,
+    ) {
+        self.reuse_paint_at(range, Some((delta, clip)));
+    }
+
+    fn reuse_paint_at(
+        &mut self,
+        range: Range<PaintIndex>,
+        moved: Option<(Point<Pixels>, ContentMask<Pixels>)>,
+    ) {
+        let shift = moved.map_or(Point::default(), |(delta, _)| delta);
+        let shifted = move |bounds: Bounds<Pixels>| Bounds {
+            origin: bounds.origin + shift,
+            size: bounds.size,
+        };
         // Cached elements keep the bounds they painted their focus handles at (R30) and
         // their clicks from code (R32).
         self.next_frame.focus_bounds.extend(
             self.rendered_frame.focus_bounds
                 [range.start.focus_bounds_index..range.end.focus_bounds_index]
                 .iter()
-                .copied(),
+                .map(|(id, bounds)| (*id, shifted(*bounds))),
         );
         self.next_frame.programmatic_clicks.extend(
             self.rendered_frame.programmatic_clicks
                 [range.start.programmatic_clicks_index..range.end.programmatic_clicks_index]
                 .iter()
-                .cloned(),
+                .map(|(id, bounds, listeners)| (*id, shifted(*bounds), listeners.clone())),
         );
         // And the platform elements they painted (R45, R46), at the scene's new place: the
         // scene's range is replayed at its end below.
@@ -5486,8 +5630,12 @@ impl Window {
                     entry
                 }),
         );
-        // And the text they painted (R41).
+        // And the text they painted (R41), moved with them (R75).
+        let text_from = self.text_index();
         self.reuse_text(range.start.text_index..range.end.text_index);
+        if moved.is_some() {
+            self.translate_text_since(text_from, shift);
+        }
         // And their accessibility action listeners (R15's addition).
         self.a11y
             .reuse_paint(range.start.a11y_actions_index..range.end.a11y_actions_index);
@@ -5497,7 +5645,7 @@ impl Window {
             [range.start.debug_bounds_index..range.end.debug_bounds_index]
         {
             self.next_frame
-                .record_debug_bounds(selector.clone(), *bounds);
+                .record_debug_bounds(selector.clone(), shifted(*bounds));
         }
         self.next_frame.cursor_styles.extend(
             self.rendered_frame.cursor_styles
@@ -5530,10 +5678,21 @@ impl Window {
 
         self.text_system
             .reuse_layouts(range.start.line_layout_index..range.end.line_layout_index);
-        self.next_frame.scene.replay(
-            range.start.scene_index..range.end.scene_index,
-            &self.rendered_frame.scene,
-        );
+        match moved {
+            Some((delta, clip)) => {
+                let scale = self.scale_factor();
+                self.next_frame.scene.replay_moved(
+                    range.start.scene_index..range.end.scene_index,
+                    &self.rendered_frame.scene,
+                    delta.scale(scale),
+                    clip.scale(scale),
+                );
+            }
+            None => self.next_frame.scene.replay(
+                range.start.scene_index..range.end.scene_index,
+                &self.rendered_frame.scene,
+            ),
+        }
         self.next_frame.painted_images.extend_from_slice(
             &self.rendered_frame.painted_images
                 [range.start.painted_images_index..range.end.painted_images_index],
@@ -5589,6 +5748,23 @@ impl Window {
             .tooltip_requests
             .push(Some(TooltipRequest { id, tooltip }));
         id
+    }
+
+    /// Astryx patch R75, a prototype (off by default): a kept view ([`Entity::kept`]) that a
+    /// scroll moves, with nothing it draws from changed, replays its last frame moved instead
+    /// of being drawn again. One drawn where its scroll container clips it paints a wider area
+    /// than shows (its container's size again on every side), clipped where it shows; a replay
+    /// moves its scene, hitboxes, focus bounds, text and the positions its mouse listeners see,
+    /// and draws it again once the scroll passes what it painted. A view with what cannot move
+    /// (paths, layers, transformed or animated sprites, tooltips, deferred draws, input
+    /// handlers, scroll containers, platform elements, an accessibility tree) is drawn again.
+    pub fn set_moved_view_reuse(&mut self, on: bool) {
+        self.moved_view_reuse = on;
+    }
+
+    /// Whether [`Self::set_moved_view_reuse`] is on.
+    pub fn moved_view_reuse(&self) -> bool {
+        self.moved_view_reuse
     }
 
     /// Invoke the given function with the given content mask after intersecting it
@@ -7428,10 +7604,15 @@ impl Window {
     pub fn insert_hitbox(&mut self, bounds: Bounds<Pixels>, behavior: HitboxBehavior) -> Hitbox {
         self.invalidator.debug_assert_prepaint();
 
-        let content_mask = self.screen_content_mask();
+        let mut content_mask = self.screen_content_mask();
         let bounds = self.element_transform().apply_bounds(bounds);
         let id = self.next_hitbox_id;
         self.next_hitbox_id = self.next_hitbox_id.next();
+        // Astryx patch R75: hit only where it shows, and kept as inserted for a moved replay.
+        if let Some(clip) = &self.reuse_clip {
+            self.next_frame.hitbox_raw_masks.insert(id, content_mask);
+            content_mask = content_mask.intersect(clip);
+        }
         let hitbox = Hitbox {
             id,
             bounds,

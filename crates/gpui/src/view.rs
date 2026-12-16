@@ -1,14 +1,16 @@
 use crate::{
     AnyElement, AnyEntity, AnyWeakEntity, App, AvailableSpace, Bounds, ContentMask, Context,
     Element, ElementId, Entity, EntityId, GlobalElementId, InspectorElementId, IntoElement,
-    LayoutId, LineLayoutIndex, PaintIndex, Pixels, PrepaintStateIndex, Render, RenderOnce, Size,
-    Style, StyleRefinement, TextStyle, WeakEntity,
+    LayoutId, LineLayoutIndex, PaintIndex, Pixels, Point, PrepaintStateIndex, Render, RenderOnce,
+    Size, Style, StyleRefinement, TextStyle, WeakEntity, point, px, size,
 };
 use crate::{Empty, Window};
 use anyhow::Result;
 use gpui_util::collections::FxHashSet;
 use refineable::Refineable;
+use std::cell::Cell;
 use std::mem;
+use std::rc::Rc;
 use std::{
     any::{TypeId, type_name},
     fmt,
@@ -384,6 +386,63 @@ struct ViewElementState {
     /// The entities the view accessed while it was last drawn, in any phase,
     /// restored when its prepaint is reused so the window stays subscribed.
     accessed_entities: FxHashSet<EntityId>,
+    /// A kept view drawn for a replay at another place (Astryx patch R75).
+    moved: Option<MovedDraw>,
+}
+
+/// A kept view drawn where its scroll container clips it, for a replay moved by a scroll
+/// (Astryx patch R75, [`Window::set_moved_view_reuse`]).
+struct MovedDraw {
+    /// Where it was drawn.
+    drawn_origin: Point<Pixels>,
+    /// What it painted there: wider than what showed, which a replay may show.
+    painted: Bounds<Pixels>,
+    /// What shows of it in this frame.
+    clip: ContentMask<Pixels>,
+    /// Its move since the last frame, which its paint replays; `None` when it did not move.
+    delta: Option<Point<Pixels>>,
+    /// The way from where it was drawn to where it shows: its mouse listeners see events
+    /// moved back by it.
+    offset: Rc<Cell<Point<Pixels>>>,
+    /// Whether its last draw holds only what a replay can move.
+    movable: bool,
+}
+
+/// How far a kept view drawn for moved replays has moved since the last frame, when a replay
+/// moved by that shows it as a draw would (Astryx patch R75): drawn under the same style and
+/// at the same size, with what shows of it now inside what it painted.
+fn moved_by(state: &ViewElementState, key: &ViewElementCacheKey) -> Option<Point<Pixels>> {
+    let moved = state.moved.as_ref().filter(|moved| moved.movable)?;
+    let last = &state.cache_key;
+    let same = last.bounds.size == key.bounds.size
+        && last.text_style == key.text_style
+        && last.inherited_paint == key.inherited_paint
+        && last.opacity.to_bits() == key.opacity.to_bits()
+        && last.transform == key.transform
+        && last.in_offscreen_layer == key.in_offscreen_layer
+        && last.layer_hit_steps == key.layer_hit_steps
+        && last.a11y_active == key.a11y_active;
+    if !same {
+        return None;
+    }
+    // What shows of it now, where it was drawn.
+    let since_drawn = key.bounds.origin - moved.drawn_origin;
+    let shown = Bounds {
+        origin: key.content_mask.bounds.origin - since_drawn,
+        size: key.content_mask.bounds.size,
+    }
+    .intersect(&Bounds {
+        origin: moved.drawn_origin,
+        size: key.bounds.size,
+    });
+    let painted = moved.painted;
+    let inside = shown.size.width <= px(0.)
+        || shown.size.height <= px(0.)
+        || (shown.left() >= painted.left()
+            && shown.top() >= painted.top()
+            && shown.right() <= painted.right()
+            && shown.bottom() <= painted.bottom());
+    inside.then(|| key.bounds.origin - last.bounds.origin)
 }
 
 struct ViewElementCacheKey {
@@ -434,6 +493,14 @@ impl ViewElementCacheKey {
             && self.layer_hit_steps == other.layer_hit_steps
             && self.a11y_active == other.a11y_active
     }
+}
+
+/// Whether `outer` holds all of `inner`.
+fn contains(outer: &Bounds<Pixels>, inner: &Bounds<Pixels>) -> bool {
+    inner.left() >= outer.left()
+        && inner.top() >= outer.top()
+        && inner.right() <= outer.right()
+        && inner.bottom() <= outer.bottom()
 }
 
 #[cfg(not(gpui_hot_reload))]
@@ -711,6 +778,7 @@ fn prepaint_view(
                         prepaint_range: prepaint_start..prepaint_end,
                         paint_range: PaintIndex::default()..PaintIndex::default(),
                         cache_key,
+                        moved: None,
                     },
                 )
             },
@@ -859,18 +927,71 @@ fn prepaint_kept(
         let (element, kept) =
             window.with_element_state::<ViewElementState, _>(global_id, |element_state, window| {
                 let cache_key = ViewElementCacheKey::current(bounds, window);
-                if !rendered
-                    && let Some(mut element_state) = element_state
-                    && element_state.cache_key.matches(&cache_key)
-                {
-                    let prepaint_start = window.prepaint_index();
-                    window.reuse_prepaint(element_state.prepaint_range.clone());
-                    cx.entities
-                        .extend_accessed(element_state.accessed_entities.iter().copied());
-                    let prepaint_end = window.prepaint_index();
-                    element_state.prepaint_range = prepaint_start..prepaint_end;
-                    return ((None, (root, states, lines)), element_state);
+                if !rendered && let Some(mut element_state) = element_state {
+                    if element_state.cache_key.matches(&cache_key) {
+                        let prepaint_start = window.prepaint_index();
+                        window.reuse_prepaint(element_state.prepaint_range.clone());
+                        cx.entities
+                            .extend_accessed(element_state.accessed_entities.iter().copied());
+                        let prepaint_end = window.prepaint_index();
+                        element_state.prepaint_range = prepaint_start..prepaint_end;
+                        if let Some(moved) = element_state.moved.as_mut() {
+                            moved.delta = None;
+                        }
+                        return ((None, (root, states, lines)), element_state);
+                    }
+                    // Astryx patch R75: moved by a scroll, its last frame replayed moved.
+                    if window.moved_view_reuse
+                        && let Some(delta) = moved_by(&element_state, &cache_key)
+                    {
+                        let prepaint_start = window.prepaint_index();
+                        window.reuse_prepaint_moved(
+                            element_state.prepaint_range.clone(),
+                            delta,
+                            cache_key.content_mask,
+                        );
+                        cx.entities
+                            .extend_accessed(element_state.accessed_entities.iter().copied());
+                        let prepaint_end = window.prepaint_index();
+                        element_state.prepaint_range = prepaint_start..prepaint_end;
+                        if let Some(moved) = element_state.moved.as_mut() {
+                            moved.delta = Some(delta);
+                            moved.clip = cache_key.content_mask;
+                            moved.offset.set(bounds.origin - moved.drawn_origin);
+                        }
+                        element_state.cache_key = cache_key;
+                        return ((None, (root, states, lines)), element_state);
+                    }
                 }
+
+                // Astryx patch R75: one its scroll container clips is drawn over a wider area
+                // than shows, its container's size again on every side, clipped where it shows.
+                let record = window.moved_view_reuse
+                    && cache_key.transform == crate::ElementTransform::default()
+                    && !cache_key.in_offscreen_layer
+                    && !cache_key.a11y_active
+                    && !contains(&cache_key.content_mask.bounds, &bounds);
+                let moved = record.then(|| {
+                    let shows = cache_key.content_mask.bounds;
+                    MovedDraw {
+                        drawn_origin: bounds.origin,
+                        painted: Bounds {
+                            origin: shows.origin - point(shows.size.width, shows.size.height),
+                            size: size(shows.size.width * 3., shows.size.height * 3.),
+                        }
+                        .union(&bounds),
+                        clip: cache_key.content_mask,
+                        delta: None,
+                        offset: Rc::new(Cell::new(Point::default())),
+                        movable: false,
+                    }
+                });
+                let outer_clip = moved.as_ref().map(|moved| {
+                    window.content_mask_stack.push(ContentMask {
+                        bounds: moved.painted,
+                    });
+                    window.reuse_clip.replace(moved.clip)
+                });
 
                 let refreshing = mem::replace(&mut window.refreshing, true);
                 let prepaint_start = window.prepaint_index();
@@ -911,6 +1032,10 @@ fn prepaint_kept(
                 accessed_entities.extend(accessed);
                 let prepaint_end = window.prepaint_index();
                 window.refreshing = refreshing;
+                if let Some(outer) = outer_clip {
+                    window.reuse_clip = outer;
+                    window.content_mask_stack.pop();
+                }
                 (
                     (Some(element), kept),
                     ViewElementState {
@@ -918,6 +1043,7 @@ fn prepaint_kept(
                         prepaint_range: prepaint_start..prepaint_end,
                         paint_range: PaintIndex::default()..PaintIndex::default(),
                         cache_key,
+                        moved,
                     },
                 )
             });
@@ -978,7 +1104,21 @@ fn paint_view(
                     // isn't known until prepaint finishes. The key records what was
                     // actually painted, and output replayed under a different opacity is
                     // redrawn on the next frame.
+                    let fresh = element.is_some();
                     if let Some(element) = element {
+                        // Astryx patch R75: drawn for a moved replay, under its wider mask
+                        // and clipped where it shows.
+                        let recording = element_state
+                            .moved
+                            .as_ref()
+                            .map(|moved| (moved.painted, moved.clip));
+                        if let Some((painted, clip)) = recording {
+                            window
+                                .content_mask_stack
+                                .push(ContentMask { bounds: painted });
+                            let scale = window.scale_factor();
+                            window.next_frame.scene.push_reuse_clip(clip.scale(scale));
+                        }
                         let refreshing = mem::replace(&mut window.refreshing, true);
                         let ((), accessed_entities) =
                             cx.detect_accessed_entities(|cx| element.paint(window, cx));
@@ -986,8 +1126,28 @@ fn paint_view(
                         window.refreshing = refreshing;
                         element_state.cache_key.opacity = opacity;
                         element_state.cache_key.transform = transform;
+                        if recording.is_some() {
+                            window.next_frame.scene.pop_reuse_clip();
+                            window.content_mask_stack.pop();
+                            if let Some(moved) = element_state.moved.as_mut() {
+                                moved.offset.set(Point::default());
+                                moved.delta = None;
+                                window.shift_mouse_listeners(&paint_start, moved.offset.clone());
+                            }
+                        }
                     } else {
-                        window.reuse_paint(element_state.paint_range.clone());
+                        let moved = element_state
+                            .moved
+                            .as_mut()
+                            .and_then(|moved| moved.delta.take().map(|delta| (delta, moved.clip)));
+                        match moved {
+                            Some((delta, clip)) => window.reuse_paint_moved(
+                                element_state.paint_range.clone(),
+                                delta,
+                                clip,
+                            ),
+                            None => window.reuse_paint(element_state.paint_range.clone()),
+                        }
                         if element_state.cache_key.opacity.to_bits() != opacity.to_bits()
                             || element_state.cache_key.transform != transform
                         {
@@ -997,6 +1157,12 @@ fn paint_view(
 
                     let paint_end = window.paint_index();
                     element_state.paint_range = paint_start..paint_end;
+                    if fresh && let Some(moved) = element_state.moved.as_mut() {
+                        moved.movable = window.movable_in_next_frame(
+                            &element_state.prepaint_range,
+                            &element_state.paint_range,
+                        );
+                    }
 
                     ((), element_state)
                 },
@@ -1023,8 +1189,9 @@ fn paint_component(
 mod astryx_tests {
     use super::ViewElement;
     use crate::{
-        App, AppContext as _, Bounds, Context, Entity, IntoElement, ParentElement, Pixels, Render,
-        RenderOnce, Styled, TestAppContext, Window, WindowHandle, canvas, div, px,
+        App, AppContext as _, Bounds, Context, Entity, InteractiveElement as _, IntoElement,
+        ParentElement, Pixels, Render, RenderOnce, StatefulInteractiveElement as _, Styled,
+        TestAppContext, Window, WindowHandle, canvas, div, px,
     };
     use std::{cell::Cell, rc::Rc};
 
@@ -1257,6 +1424,235 @@ mod astryx_tests {
             "and frames that draw it again reuse them"
         );
         assert_eq!(kept.after_top(), 50.);
+    }
+
+    /// Rows of a kept list (Astryx patch R75): each a quad of its own color, which a press
+    /// names, through its own listener and through one its canvas painted with the bounds it
+    /// had then.
+    struct Rows {
+        renders: usize,
+        pressed: Rc<Cell<Option<usize>>>,
+        pressed_by_bounds: Rc<Cell<Option<usize>>>,
+    }
+
+    impl Render for Rows {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            self.renders += 1;
+            let by_bounds = self.pressed_by_bounds.clone();
+            div()
+                .relative()
+                .flex()
+                .flex_col()
+                .children((0..10usize).map(|i| {
+                    let pressed = self.pressed.clone();
+                    div()
+                        .id(("row", i))
+                        .h(px(30.))
+                        .w(px(100.))
+                        .bg(crate::rgb(0x100000 * (i as u32 + 1)))
+                        .on_mouse_down(crate::MouseButton::Left, move |_, _, _| {
+                            pressed.set(Some(i))
+                        })
+                }))
+                .child(
+                    canvas(
+                        |bounds, _, _| bounds,
+                        move |_, bounds, window, _| {
+                            window.on_mouse_event(
+                                move |event: &crate::MouseDownEvent, phase, _, _| {
+                                    if phase == crate::DispatchPhase::Bubble
+                                        && bounds.contains(&event.position)
+                                    {
+                                        let row = (event.position.y - bounds.top()) / px(30.);
+                                        by_bounds.set(Some(row as usize));
+                                    }
+                                },
+                            );
+                        },
+                    )
+                    .absolute()
+                    .top_0()
+                    .left_0()
+                    .size_full(),
+                )
+        }
+    }
+
+    /// A 100 px scroll container, 20 px down the window, around the kept rows.
+    struct Scroller {
+        rows: Entity<Rows>,
+        handle: crate::ScrollHandle,
+    }
+
+    impl Render for Scroller {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div().pt(px(20.)).child(
+                div()
+                    .id("scroller")
+                    .h(px(100.))
+                    .w(px(100.))
+                    .overflow_y_scroll()
+                    .track_scroll(&self.handle)
+                    .child(self.rows.clone().kept()),
+            )
+        }
+    }
+
+    struct Scrolled<'a> {
+        cx: &'a mut crate::VisualTestContext,
+        root: Entity<Scroller>,
+        rows: Entity<Rows>,
+        pressed: Rc<Cell<Option<usize>>>,
+        pressed_by_bounds: Rc<Cell<Option<usize>>>,
+    }
+
+    impl Scrolled<'_> {
+        fn open(cx: &mut TestAppContext, moved_reuse: bool) -> Scrolled<'_> {
+            let pressed = Rc::new(Cell::new(None));
+            let pressed_by_bounds = Rc::new(Cell::new(None));
+            let rows = cx.new({
+                let (pressed, pressed_by_bounds) = (pressed.clone(), pressed_by_bounds.clone());
+                move |_| Rows {
+                    renders: 0,
+                    pressed,
+                    pressed_by_bounds,
+                }
+            });
+            let (root, cx) = cx.add_window_view({
+                let rows = rows.clone();
+                move |_, _| Scroller {
+                    rows,
+                    handle: crate::ScrollHandle::new(),
+                }
+            });
+            cx.update(|window, _| window.set_moved_view_reuse(moved_reuse));
+            // Drawn again with the switch set.
+            rows.update(cx, |_, cx| cx.notify());
+            cx.run_until_parked();
+            Scrolled {
+                cx,
+                root,
+                rows,
+                pressed,
+                pressed_by_bounds,
+            }
+        }
+
+        /// Scrolls to `y` (down is positive) and draws, as a scroll's notify does.
+        fn scroll_to(&mut self, y: f32) {
+            self.root.update(self.cx, |root, cx| {
+                root.handle.set_offset(crate::point(px(0.), px(-y)));
+                cx.notify();
+            });
+            self.cx.run_until_parked();
+        }
+
+        fn renders(&mut self) -> usize {
+            self.rows.read_with(self.cx, |rows, _| rows.renders)
+        }
+
+        /// What the last frame drew: each quad's bounds, clip and color.
+        fn quads(&mut self) -> Vec<String> {
+            let mut quads = self.cx.update(|window, _| {
+                window
+                    .rendered_frame
+                    .scene
+                    .quads
+                    .iter()
+                    .map(|quad| {
+                        format!(
+                            "{:?} {:?} {:?}",
+                            quad.bounds, quad.content_mask, quad.background
+                        )
+                    })
+                    .collect::<Vec<_>>()
+            });
+            quads.sort();
+            quads
+        }
+
+        /// The same frame drawn from scratch.
+        fn drawn_quads(&mut self) -> Vec<String> {
+            self.rows.update(self.cx, |_, cx| cx.notify());
+            self.cx.run_until_parked();
+            self.quads()
+        }
+
+        fn press(&mut self, y: f32) -> (Option<usize>, Option<usize>) {
+            self.pressed.set(None);
+            self.pressed_by_bounds.set(None);
+            self.cx
+                .simulate_click(crate::point(px(50.), px(y)), crate::Modifiers::none());
+            (self.pressed.get(), self.pressed_by_bounds.get())
+        }
+    }
+
+    /// Astryx patch R75: a kept view its scroll container moves replays its last frame moved,
+    /// drawing what a draw at its new place draws, quad by quad (the strip that scrolled into
+    /// view included), and a press lands on the row that shows there, for its own listener and
+    /// for one that kept the bounds it painted with.
+    #[crate::test]
+    fn a_kept_view_moved_by_a_scroll_replays_its_last_frame_moved(cx: &mut TestAppContext) {
+        let mut s = Scrolled::open(cx, true);
+        // Rows 0-3 show (20-120 px); the press at 75 px is on row 1. (A press draws the
+        // rows again: their pressed state.)
+        assert_eq!(s.press(75.), (Some(1), Some(1)));
+        let first = s.renders();
+
+        s.scroll_to(40.);
+        assert_eq!(s.renders(), first, "replayed, not drawn again");
+        let replayed = s.quads();
+        let drawn = s.drawn_quads();
+        assert_eq!(s.renders(), first + 1);
+        assert_eq!(replayed, drawn, "a moved replay draws what a draw draws");
+
+        // Two steps from the frame drawn there, down and back up, then presses on the
+        // replayed frame.
+        s.scroll_to(70.);
+        assert_eq!(s.renders(), first + 1, "replayed");
+        assert_eq!(
+            s.press(75.),
+            (Some(4), Some(4)),
+            "the press lands on what shows there now"
+        );
+        let first = s.renders();
+        s.scroll_to(10.);
+        assert_eq!(s.renders(), first, "replayed");
+        assert_eq!(s.press(25.), (Some(0), Some(0)), "row 0 scrolled into view");
+        let first = s.renders();
+        s.scroll_to(50.);
+        assert_eq!(s.renders(), first, "replayed");
+        assert_eq!(s.press(115.), (Some(4), Some(4)));
+        let first = s.renders();
+        s.scroll_to(60.);
+        let replayed = s.quads();
+        assert_eq!(s.renders(), first, "replayed");
+        assert_eq!(replayed, s.drawn_quads());
+    }
+
+    /// Astryx patch R75: one drawn for moved replays paints all of itself (and its
+    /// container's size again around what shows), so a scroll to its end replays it too; with
+    /// the switch off, every move draws it again (R68).
+    #[crate::test]
+    fn a_kept_view_scrolled_to_its_end_is_replayed(cx: &mut TestAppContext) {
+        let mut s = Scrolled::open(cx, true);
+        let first = s.renders();
+        s.scroll_to(90.);
+        s.scroll_to(200.);
+        assert_eq!(s.renders(), first, "replayed");
+        let replayed = s.quads();
+        assert_eq!(replayed, s.drawn_quads());
+        // 5 px into the container, 205 px into the rows: row 6.
+        assert_eq!(s.press(25.), (Some(6), Some(6)));
+    }
+
+    #[crate::test]
+    fn without_the_switch_a_kept_view_moved_by_a_scroll_draws_again(cx: &mut TestAppContext) {
+        let mut s = Scrolled::open(cx, false);
+        let first = s.renders();
+        s.scroll_to(40.);
+        assert_eq!(s.renders(), first + 1);
+        assert_eq!(s.press(75.), (Some(3), Some(3)));
     }
 
     struct Label(&'static str);

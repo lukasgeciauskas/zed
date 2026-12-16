@@ -862,6 +862,19 @@ impl Window {
         self.next_frame.text.index()
     }
 
+    /// Moves the text recorded since `from` by `delta` (Astryx patch R75: a kept view's replay
+    /// moved by a scroll).
+    pub(crate) fn translate_text_since(&mut self, from: FrameTextIndex, delta: Point<Pixels>) {
+        let text = &mut self.next_frame.text;
+        for run in text.runs.iter_mut().skip(from.runs) {
+            run.bounds.origin = run.bounds.origin + delta;
+            run.mask.origin = run.mask.origin + delta;
+        }
+        for region in text.unselectable.iter_mut().skip(from.unselectable) {
+            region.visible.origin = region.visible.origin + delta;
+        }
+    }
+
     /// Copies a cached view's text record from the last frame.
     pub(crate) fn reuse_text(&mut self, range: Range<FrameTextIndex>) {
         let first = self.next_frame.text.runs.len();
