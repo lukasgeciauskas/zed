@@ -128,7 +128,28 @@ try {
             } finally {
                 globalThis.fetch = originalFetch;
             }
-            return { chunksPerResponse: 32768, workerResponses: responses };
+            // Astryx patch R76: a request from the main thread calls fetch() before the next
+            // frame and before any timer: in the microtasks of the task that sent it.
+            let frames = 0;
+            let timerRan = false;
+            let fetchedAt = null;
+            const tick = () => { frames++; requestAnimationFrame(tick); };
+            requestAnimationFrame(tick);
+            globalThis.fetch = async () => {
+                fetchedAt = { frames, timerRan };
+                return new Response("ok");
+            };
+            try {
+                const sentAt = frames;
+                setTimeout(() => { timerRan = true; }, 0);
+                await fixture.test_fetch_before_frame(location.origin + "/ok");
+                check(fetchedAt !== null, "The request must reach fetch()");
+                check(fetchedAt.frames === sentAt, "fetch() must be called before the next frame");
+                check(!fetchedAt.timerRan, "fetch() must be called before the next task");
+            } finally {
+                globalThis.fetch = originalFetch;
+            }
+            return { chunksPerResponse: 32768, workerResponses: responses, fetchBeforeFrame: true };
         })()`,
     });
     assert.equal(result.exceptionDetails, undefined, JSON.stringify(result.exceptionDetails));

@@ -85,21 +85,38 @@ impl HttpClient for FetchHttpClient {
         Box::pin(async move {
             let body_bytes = read_body_to_bytes(body).await?;
             let (sender, receiver) = oneshot::channel();
+            // The request is made where it runs: its future holds the page's objects.
+            let request = move || async move {
+                let result = fetch(parts, body_bytes, credentials).await;
+                if sender.send(result).is_err() {
+                    log::debug!("fetch response receiver was dropped");
+                }
+            };
 
-            foreground_executor
-                .spawn(async move {
-                    wasm_bindgen_futures::spawn_local(async move {
-                        let result = fetch(parts, body_bytes, credentials).await;
-                        if sender.send(result).is_err() {
-                            log::debug!("fetch response receiver was dropped");
-                        }
-                    });
-                })
-                .detach();
+            // Astryx patch R76: polled on the browser's main thread, the request goes to
+            // `fetch()` in this task's microtasks, before the next frame, with no hop through
+            // the foreground executor (whose queue a frame may run first). Polled on a worker,
+            // it goes to the main thread as before: `fetch` and the body's pump live there.
+            if on_browser_main_thread() {
+                wasm_bindgen_futures::spawn_local(request());
+            } else {
+                foreground_executor
+                    .spawn(async move {
+                        wasm_bindgen_futures::spawn_local(request());
+                    })
+                    .detach();
+            }
 
             receiver.await.context("browser fetch task was canceled")?
         })
     }
+}
+
+/// Whether this code runs on the page's own thread, whose global scope is a `Window` (a
+/// worker's is a `WorkerGlobalScope`): there `spawn_local` queues on the page's
+/// microtasks (Astryx patch R76).
+fn on_browser_main_thread() -> bool {
+    js_sys::global().dyn_ref::<web_sys::Window>().is_some()
 }
 
 async fn fetch(

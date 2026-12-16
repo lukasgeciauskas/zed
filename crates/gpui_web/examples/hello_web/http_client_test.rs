@@ -48,3 +48,17 @@ pub async fn test_worker_fetch(url: String) -> Result<(), JsValue> {
         .map(|_| ())
         .map_err(|error| JsValue::from_str(&error.to_string()))
 }
+
+/// Astryx patch R76: a request polled on the page's main thread reaches `fetch()` in that
+/// task's microtasks, before any timer or animation frame runs; the page's `fetch` stub
+/// records when.
+#[wasm_bindgen]
+pub async fn test_fetch_before_frame(url: String) -> Result<(), JsValue> {
+    let platform = WebPlatform::new(true);
+    let client = FetchHttpClient::new(platform.foreground_executor().to_send());
+    client
+        .get(&url, Default::default(), true)
+        .await
+        .map(|_| ())
+        .map_err(|error| JsValue::from_str(&error.to_string()))
+}
