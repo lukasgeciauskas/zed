@@ -406,6 +406,8 @@ struct MovedDraw {
     offset: Rc<Cell<Point<Pixels>>>,
     /// Whether its last draw holds only what a replay can move.
     movable: bool,
+    /// Whether its last draw holds a sticky element, which a move leaves where it is.
+    sticky: bool,
 }
 
 /// How far a kept view drawn for moved replays has moved since the last frame, when a replay
@@ -959,6 +961,9 @@ fn prepaint_kept(
                             moved.clip = cache_key.content_mask;
                             moved.offset.set(bounds.origin - moved.drawn_origin);
                         }
+                        let mut counts = window.moved_view_counts.get();
+                        counts.replayed += 1;
+                        window.moved_view_counts.set(counts);
                         element_state.cache_key = cache_key;
                         return ((None, (root, states, lines)), element_state);
                     }
@@ -969,7 +974,6 @@ fn prepaint_kept(
                 let record = window.moved_view_reuse
                     && cache_key.transform == crate::ElementTransform::default()
                     && !cache_key.in_offscreen_layer
-                    && !cache_key.a11y_active
                     && !contains(&cache_key.content_mask.bounds, &bounds);
                 let moved = record.then(|| {
                     let shows = cache_key.content_mask.bounds;
@@ -984,8 +988,10 @@ fn prepaint_kept(
                         delta: None,
                         offset: Rc::new(Cell::new(Point::default())),
                         movable: false,
+                        sticky: false,
                     }
                 });
+                let sticky_before = window.sticky_prepaints;
                 let outer_clip = moved.as_ref().map(|moved| {
                     window.content_mask_stack.push(ContentMask {
                         bounds: moved.painted,
@@ -1035,6 +1041,10 @@ fn prepaint_kept(
                 if let Some(outer) = outer_clip {
                     window.reuse_clip = outer;
                     window.content_mask_stack.pop();
+                }
+                let mut moved = moved;
+                if let Some(moved) = moved.as_mut() {
+                    moved.sticky = window.sticky_prepaints != sticky_before;
                 }
                 (
                     (Some(element), kept),
@@ -1127,6 +1137,9 @@ fn paint_view(
                         element_state.cache_key.opacity = opacity;
                         element_state.cache_key.transform = transform;
                         if recording.is_some() {
+                            let mut counts = window.moved_view_counts.get();
+                            counts.drawn += 1;
+                            window.moved_view_counts.set(counts);
                             window.next_frame.scene.pop_reuse_clip();
                             window.content_mask_stack.pop();
                             if let Some(moved) = element_state.moved.as_mut() {
@@ -1161,7 +1174,12 @@ fn paint_view(
                         moved.movable = window.movable_in_next_frame(
                             &element_state.prepaint_range,
                             &element_state.paint_range,
-                        );
+                        ) && !moved.sticky;
+                        if moved.sticky {
+                            let mut counts = window.moved_view_counts.get();
+                            counts.refused = Some("a sticky element");
+                            window.moved_view_counts.set(counts);
+                        }
                     }
 
                     ((), element_state)
@@ -1433,48 +1451,101 @@ mod astryx_tests {
         renders: usize,
         pressed: Rc<Cell<Option<usize>>>,
         pressed_by_bounds: Rc<Cell<Option<usize>>>,
+        extra: Extra,
+    }
+
+    /// What else the kept rows hold (Astryx patch R75's tests).
+    #[derive(Clone, Copy, PartialEq)]
+    enum Extra {
+        Nothing,
+        /// A filled path over row 2.
+        Path,
+        /// A sticky band at the scrollport's top.
+        Sticky,
+        /// A scroll container of its own after the rows.
+        Nested,
+        /// Rows with an accessibility role each.
+        Roles,
     }
 
     impl Render for Rows {
         fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
             self.renders += 1;
             let by_bounds = self.pressed_by_bounds.clone();
-            div()
-                .relative()
-                .flex()
-                .flex_col()
-                .children((0..10usize).map(|i| {
-                    let pressed = self.pressed.clone();
+            let extra = self.extra;
+            let mut rows = div().relative().flex().flex_col();
+            if extra == Extra::Sticky {
+                rows = rows.child(
                     div()
-                        .id(("row", i))
-                        .h(px(30.))
+                        .sticky_top(px(0.))
+                        .h(px(10.))
                         .w(px(100.))
-                        .bg(crate::rgb(0x100000 * (i as u32 + 1)))
-                        .on_mouse_down(crate::MouseButton::Left, move |_, _, _| {
-                            pressed.set(Some(i))
-                        })
-                }))
-                .child(
-                    canvas(
-                        |bounds, _, _| bounds,
-                        move |_, bounds, window, _| {
-                            window.on_mouse_event(
-                                move |event: &crate::MouseDownEvent, phase, _, _| {
-                                    if phase == crate::DispatchPhase::Bubble
-                                        && bounds.contains(&event.position)
-                                    {
-                                        let row = (event.position.y - bounds.top()) / px(30.);
-                                        by_bounds.set(Some(row as usize));
-                                    }
-                                },
-                            );
-                        },
-                    )
-                    .absolute()
-                    .top_0()
-                    .left_0()
-                    .size_full(),
+                        .bg(crate::rgb(0xabcdef)),
+                );
+            }
+            rows.children((0..10usize).map(|i| {
+                let pressed = self.pressed.clone();
+                let row = div()
+                    .id(("row", i))
+                    .h(px(30.))
+                    .w(px(100.))
+                    .bg(crate::rgb(0x100000 * (i as u32 + 1)))
+                    .on_mouse_down(crate::MouseButton::Left, move |_, _, _| {
+                        pressed.set(Some(i))
+                    });
+                if extra == Extra::Roles {
+                    row.role(accesskit::Role::Button)
+                } else {
+                    row
+                }
+            }))
+            .children((extra == Extra::Nested).then(|| {
+                div()
+                    .id("inner")
+                    .h(px(30.))
+                    .w(px(100.))
+                    .overflow_y_scroll()
+                    .child(div().h(px(90.)).w(px(100.)).bg(crate::rgb(0x123456)))
+            }))
+            .children((extra == Extra::Path).then(|| {
+                canvas(
+                    |_, _, _| {},
+                    |bounds, _, window, _| {
+                        let mut path = crate::PathBuilder::fill();
+                        path.move_to(bounds.origin);
+                        path.line_to(crate::point(bounds.right(), bounds.top()));
+                        path.line_to(crate::point(bounds.left(), bounds.bottom()));
+                        path.close();
+                        if let Ok(path) = path.build() {
+                            window.paint_path(path, crate::rgb(0x00ff00));
+                        }
+                    },
                 )
+                .absolute()
+                .top(px(60.))
+                .left_0()
+                .w(px(100.))
+                .h(px(30.))
+            }))
+            .child(
+                canvas(
+                    |bounds, _, _| bounds,
+                    move |_, bounds, window, _| {
+                        window.on_mouse_event(move |event: &crate::MouseDownEvent, phase, _, _| {
+                            if phase == crate::DispatchPhase::Bubble
+                                && bounds.contains(&event.position)
+                            {
+                                let row = (event.position.y - bounds.top()) / px(30.);
+                                by_bounds.set(Some(row as usize));
+                            }
+                        });
+                    },
+                )
+                .absolute()
+                .top_0()
+                .left_0()
+                .size_full(),
+            )
         }
     }
 
@@ -1508,6 +1579,10 @@ mod astryx_tests {
 
     impl Scrolled<'_> {
         fn open(cx: &mut TestAppContext, moved_reuse: bool) -> Scrolled<'_> {
+            Self::open_with(cx, moved_reuse, Extra::Nothing)
+        }
+
+        fn open_with(cx: &mut TestAppContext, moved_reuse: bool, extra: Extra) -> Scrolled<'_> {
             let pressed = Rc::new(Cell::new(None));
             let pressed_by_bounds = Rc::new(Cell::new(None));
             let rows = cx.new({
@@ -1516,6 +1591,7 @@ mod astryx_tests {
                     renders: 0,
                     pressed,
                     pressed_by_bounds,
+                    extra,
                 }
             });
             let (root, cx) = cx.add_window_view({
@@ -1526,6 +1602,9 @@ mod astryx_tests {
                 }
             });
             cx.update(|window, _| window.set_moved_view_reuse(moved_reuse));
+            if extra == Extra::Roles {
+                assert!(cx.activate_accessibility(), "a screen reader connected");
+            }
             // Drawn again with the switch set.
             rows.update(cx, |_, cx| cx.notify());
             cx.run_until_parked();
@@ -1573,9 +1652,45 @@ mod astryx_tests {
 
         /// The same frame drawn from scratch.
         fn drawn_quads(&mut self) -> Vec<String> {
+            self.redraw();
+            self.quads()
+        }
+
+        fn redraw(&mut self) {
             self.rows.update(self.cx, |_, cx| cx.notify());
             self.cx.run_until_parked();
-            self.quads()
+        }
+
+        /// What the last frame drew besides quads: its paths as the renderer gets them, its
+        /// scroll containers' viewports (R70), and its accessibility nodes' bounds.
+        fn rest(&mut self) -> (Vec<String>, Vec<String>, Vec<String>) {
+            self.cx.update(|window, _| {
+                let paths = window
+                    .rendered_frame
+                    .scene
+                    .paths
+                    .iter()
+                    .map(|path| path.drawn())
+                    .collect();
+                let regions = window
+                    .rendered_frame
+                    .scroll_regions
+                    .iter()
+                    .map(|region| format!("{:?}", region.viewport))
+                    .collect();
+                let mut nodes: Vec<String> = window
+                    .a11y
+                    .node_bounds
+                    .iter()
+                    .map(|(id, bounds)| format!("{id:?} {bounds:?}"))
+                    .collect();
+                nodes.sort();
+                (paths, regions, nodes)
+            })
+        }
+
+        fn counts(&mut self) -> crate::MovedViewCounts {
+            self.cx.update(|window, _| window.moved_view_counts())
         }
 
         fn press(&mut self, y: f32) -> (Option<usize>, Option<usize>) {
@@ -1644,6 +1759,116 @@ mod astryx_tests {
         assert_eq!(replayed, s.drawn_quads());
         // 5 px into the container, 205 px into the rows: row 6.
         assert_eq!(s.press(25.), (Some(6), Some(6)));
+    }
+
+    /// Astryx patch R75: what a moved replay of a kept view with a path, a scroll container of
+    /// its own or accessibility nodes draws is what a draw at its new place draws: the path's
+    /// tiles and curves moved, the inner container's viewport, the nodes' bounds.
+    #[crate::test]
+    fn a_kept_view_with_a_path_replays_it_moved(cx: &mut TestAppContext) {
+        let mut s = Scrolled::open_with(cx, true, Extra::Path);
+        for y in [40., 64., 7.5] {
+            let first = s.renders();
+            s.scroll_to(y);
+            assert_eq!(s.renders(), first, "replayed at {y}");
+            let (quads, rest) = (s.quads(), s.rest());
+            assert_eq!(rest.0.len(), 1, "the path drawn");
+            s.redraw();
+            assert_eq!((quads, rest), (s.quads(), s.rest()), "at {y}");
+            s.scroll_to(0.);
+            s.redraw();
+        }
+    }
+
+    #[crate::test]
+    fn a_kept_view_with_a_scroll_container_replays_it_moved(cx: &mut TestAppContext) {
+        let mut s = Scrolled::open_with(cx, true, Extra::Nested);
+        let first = s.renders();
+        // To its end (330 - 100 px): the inner container shows at 90-120 px.
+        s.scroll_to(230.);
+        assert_eq!(s.renders(), first, "replayed");
+        let (quads, rest) = (rounded(s.quads()), s.rest());
+        assert_eq!(rest.1.len(), 2, "both scroll containers");
+        s.redraw();
+        // (Its scrollbar's slices, clipped where they were drawn and moved, differ from a
+        // draw's in the fifth decimal of a pixel.)
+        assert_eq!((quads, rest), (rounded(s.quads()), s.rest()));
+        // A press on the inner container, past the rows: only the canvas's listener hears it.
+        assert_eq!(s.press(100.), (None, Some(10)));
+    }
+
+    #[crate::test]
+    fn a_kept_view_with_accessibility_nodes_replays_them_moved(cx: &mut TestAppContext) {
+        let mut s = Scrolled::open_with(cx, true, Extra::Roles);
+        let first = s.renders();
+        s.scroll_to(40.);
+        assert_eq!(
+            s.renders(),
+            first,
+            "replayed with a screen reader connected"
+        );
+        let (quads, rest) = (s.quads(), s.rest());
+        assert_eq!(rest.2.len(), 10, "a node for each row");
+        s.redraw();
+        assert_eq!((quads, rest), (s.quads(), s.rest()));
+        assert_eq!(s.press(75.), (Some(3), Some(3)));
+    }
+
+    /// Astryx patch R75: a sticky element sticks where the kept view shows, and a view with one
+    /// is drawn again when moved, as the element stays where it is.
+    #[crate::test]
+    fn a_kept_view_with_a_sticky_element_draws_again_when_moved(cx: &mut TestAppContext) {
+        let mut s = Scrolled::open_with(cx, true, Extra::Sticky);
+        let first = s.renders();
+        s.scroll_to(40.);
+        assert_eq!(s.renders(), first + 1, "drawn again");
+        assert_eq!(s.counts().refused, Some("a sticky element"));
+        let quads = s.quads();
+        let band = format!("{:?}", crate::Background::from(crate::rgb(0xabcdef)));
+        let band = quads.iter().find(|q| q.ends_with(&band)).expect("the band");
+        assert!(
+            band.starts_with("Bounds { origin: Point { x: 0px (scaled), y: 40px (scaled) }"),
+            "stuck at the scrollport's top: {band}"
+        );
+        assert_eq!(quads, s.drawn_quads());
+    }
+
+    /// Each number in `lines` to a hundredth.
+    fn rounded(lines: Vec<String>) -> Vec<String> {
+        lines
+            .into_iter()
+            .map(|line| {
+                let (mut out, mut number) = (String::new(), String::new());
+                for ch in line.chars().chain(std::iter::once(' ')) {
+                    if ch.is_ascii_digit() || ch == '.' || (ch == '-' && number.is_empty()) {
+                        number.push(ch);
+                        continue;
+                    }
+                    if !number.is_empty() {
+                        match number.parse::<f64>() {
+                            Ok(value) => out += &format!("{value:.2}"),
+                            Err(_) => out += &number,
+                        }
+                        number.clear();
+                    }
+                    out.push(ch);
+                }
+                out.pop();
+                out
+            })
+            .collect()
+    }
+
+    /// Astryx patch R75: replays and moved draws are counted, for an app's tests.
+    #[crate::test]
+    fn moved_replays_are_counted(cx: &mut TestAppContext) {
+        let mut s = Scrolled::open(cx, true);
+        let before = s.counts();
+        s.scroll_to(40.);
+        s.scroll_to(80.);
+        let after = s.counts();
+        assert_eq!(after.replayed, before.replayed + 2);
+        assert_eq!(after.drawn, before.drawn);
     }
 
     #[crate::test]

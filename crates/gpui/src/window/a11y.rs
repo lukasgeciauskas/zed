@@ -184,6 +184,9 @@ pub(crate) enum A11yRelation {
 }
 
 pub(crate) struct A11y {
+    /// How far a kept view's replay moved by a scroll moves the nodes it replays, and the
+    /// window's scale (Astryx patch R75; `Window::reuse_prepaint_moved`).
+    pub(crate) replay_shift: Option<(crate::Point<Pixels>, f32)>,
     /// Whether accessibility has been [forcibly disabled] for this window.
     ///
     /// [forcibly disabled]: crate::Application::new_inaccessible
@@ -240,6 +243,7 @@ impl A11y {
             nodes: A11yNodeBuilder::new(),
             focus_ids: FxHashMap::default(),
             node_bounds: FxHashMap::default(),
+            replay_shift: None,
             action_listeners: Vec::new(),
             previous_action_listeners: Vec::new(),
             window_title,
@@ -461,7 +465,7 @@ impl A11y {
                         Some(id),
                         "a replayed node closes where it opened"
                     );
-                    let mut node = node.clone();
+                    let mut node = self.shifted(node);
                     if node.children().iter().any(|child| skipped.contains(child)) {
                         let children: Vec<NodeId> = node
                             .children()
@@ -478,11 +482,21 @@ impl A11y {
                     open -= 1;
                 }
                 A11yRecord::Leaf(id, node) => {
-                    if !self.nodes.push_leaf(*id, node.clone()) {
+                    let node = self.shifted(node);
+                    if !self.nodes.push_leaf(*id, node) {
                         skipped.push(*id);
                     }
                 }
-                A11yRecord::Bounds(id, bounds) => self.set_node_bounds(*id, *bounds),
+                A11yRecord::Bounds(id, bounds) => {
+                    let bounds = match self.replay_shift {
+                        Some((delta, _)) => Bounds {
+                            origin: bounds.origin + delta,
+                            size: bounds.size,
+                        },
+                        None => *bounds,
+                    };
+                    self.set_node_bounds(*id, bounds)
+                }
                 A11yRecord::Focusable(id, focus_id) => {
                     self.set_focusable(*id, *focus_id);
                     if focus == Some(*focus_id) {
@@ -505,6 +519,23 @@ impl A11y {
         for _ in 0..open {
             self.nodes.pop();
         }
+    }
+
+    /// A replayed node, moved where a replay moved by a scroll shows it (Astryx patch R75).
+    fn shifted(&self, node: &accesskit::Node) -> accesskit::Node {
+        let mut node = node.clone();
+        if let Some((delta, scale)) = self.replay_shift
+            && let Some(rect) = node.bounds()
+        {
+            let (dx, dy) = ((delta.x.0 * scale) as f64, (delta.y.0 * scale) as f64);
+            node.set_bounds(accesskit::Rect {
+                x0: rect.x0 + dx,
+                y0: rect.y0 + dy,
+                x1: rect.x1 + dx,
+                y1: rect.y1 + dy,
+            });
+        }
+        node
     }
 
     /// Moves the action listeners that `range` of the last frame's paint registered to this

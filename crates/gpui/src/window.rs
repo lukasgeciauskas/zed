@@ -771,6 +771,19 @@ pub(crate) type AnyTouchListener = Box<dyn FnMut(&TouchEvent, &mut Window, &mut 
 pub(crate) type AnyMouseListener =
     Box<dyn FnMut(&dyn Any, DispatchPhase, &mut Window, &mut App) + 'static>;
 
+/// How a window's kept views moved by a scroll were drawn (Astryx patch R75,
+/// [`Window::moved_view_counts`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct MovedViewCounts {
+    /// Frames in which a kept view was replayed moved.
+    pub replayed: u64,
+    /// Frames in which one was drawn over a wider area than shows, for a moved replay.
+    pub drawn: u64,
+    /// Why the last one drawn so could not be replayed moved (a tooltip, a deferred draw, an
+    /// input handler, a platform element, a sticky element, its scene).
+    pub refused: Option<&'static str>,
+}
+
 /// A mouse listener of a kept view that a moved replay shows away from where it was painted
 /// (Astryx patch R75): it sees each event's position moved back by `offset`.
 fn shifted_listener(
@@ -1681,6 +1694,11 @@ pub struct Window {
     /// What shows of the kept view being prepainted for a replay at another place, which
     /// paints a wider area than that (Astryx patch R75): its hitboxes are clipped to it.
     pub(crate) reuse_clip: Option<ContentMask<Pixels>>,
+    /// What [`Window::moved_view_counts`] reports (Astryx patch R75).
+    pub(crate) moved_view_counts: std::cell::Cell<MovedViewCounts>,
+    /// Sticky elements prepainted since the window opened (Astryx patch R75: a kept view with
+    /// one is not replayed moved, as a sticky element stays where it is).
+    pub(crate) sticky_prepaints: usize,
     pub(crate) requested_autoscroll: Option<Bounds<Pixels>>,
     /// The [`TextInputConfiguration`] most recently forwarded to the platform
     /// window, so that only actual changes are forwarded (reconfiguring a live
@@ -2957,6 +2975,8 @@ impl Window {
             content_mask_stack: Vec::new(),
             moved_view_reuse: false,
             reuse_clip: None,
+            moved_view_counts: Default::default(),
+            sticky_prepaints: 0,
             element_opacity: 1.0,
             requested_autoscroll: None,
             last_text_input_configuration: None,
@@ -5450,8 +5470,16 @@ impl Window {
         clip: ContentMask<Pixels>,
     ) {
         let first = self.next_frame.hitboxes.len();
+        let first_region = self.next_frame.scroll_regions.len();
+        // Its accessibility nodes moved with it.
+        self.a11y.replay_shift = Some((delta, self.scale_factor()));
         self.reuse_prepaint(range);
+        self.a11y.replay_shift = None;
         let frame = &mut self.next_frame;
+        // And the scroll containers inside it (R70).
+        for region in &mut frame.scroll_regions[first_region..] {
+            region.viewport.origin = region.viewport.origin + delta;
+        }
         for hitbox in &mut frame.hitboxes[first..] {
             hitbox.bounds.origin = hitbox.bounds.origin + delta;
             let raw = frame
@@ -5472,8 +5500,9 @@ impl Window {
 
     /// Whether what a kept view prepainted in `prepaint` and painted in `paint` of the frame
     /// being drawn can be replayed moved (Astryx patch R75): nothing a move would leave behind
-    /// (tooltips, deferred draws, scroll containers, input handlers, platform elements,
-    /// accessibility records), and a scene [`Scene::movable`] accepts.
+    /// (tooltips, deferred draws, input handlers, platform elements), and a scene
+    /// [`Scene::movable`] accepts. Its scroll containers and accessibility nodes move with it.
+    /// Why one cannot is kept for [`Self::moved_view_counts`].
     pub(crate) fn movable_in_next_frame(
         &self,
         prepaint: &Range<PrepaintStateIndex>,
@@ -5481,14 +5510,23 @@ impl Window {
     ) -> bool {
         let (p, q) = (&prepaint.start, &prepaint.end);
         let (s, e) = (&paint.start, &paint.end);
-        p.tooltips_index == q.tooltips_index
-            && p.deferred_draws_index == q.deferred_draws_index
-            && p.scroll_regions_index == q.scroll_regions_index
-            && p.a11y_index == q.a11y_index
-            && s.input_handlers_index == e.input_handlers_index
-            && s.dom_overlays_index == e.dom_overlays_index
-            && s.a11y_actions_index == e.a11y_actions_index
-            && self.next_frame.scene.movable(s.scene_index..e.scene_index)
+        let refused = if p.tooltips_index != q.tooltips_index {
+            Some("a tooltip")
+        } else if p.deferred_draws_index != q.deferred_draws_index {
+            Some("a deferred draw")
+        } else if s.input_handlers_index != e.input_handlers_index {
+            Some("an input handler")
+        } else if s.dom_overlays_index != e.dom_overlays_index {
+            Some("a platform element")
+        } else if !self.next_frame.scene.movable(s.scene_index..e.scene_index) {
+            Some("its scene")
+        } else {
+            None
+        };
+        let mut counts = self.moved_view_counts.get();
+        counts.refused = refused.or(counts.refused);
+        self.moved_view_counts.set(counts);
+        refused.is_none()
     }
 
     /// The mouse listeners painted since `from` see events moved back by `offset` (Astryx patch
@@ -5765,6 +5803,13 @@ impl Window {
     /// Whether [`Self::set_moved_view_reuse`] is on.
     pub fn moved_view_reuse(&self) -> bool {
         self.moved_view_reuse
+    }
+
+    /// How often kept views were replayed moved and drawn for a moved replay since the window
+    /// opened, and why the last one that could not be replayed moved could not (Astryx patch
+    /// R75): what an app's test reads to see a scroll replayed.
+    pub fn moved_view_counts(&self) -> MovedViewCounts {
+        self.moved_view_counts.get()
     }
 
     /// Invoke the given function with the given content mask after intersecting it
@@ -6090,7 +6135,12 @@ impl Window {
     pub(crate) fn screen_sticky_scrollport(&self) -> Bounds<Pixels> {
         match self.sticky_ports.last() {
             Some((depth, port)) if *depth == self.content_mask_stack.len() => *port,
-            _ => self.screen_content_mask().bounds,
+            // Astryx patch R75: a kept view drawn for a moved replay paints a wider area than
+            // shows; its sticky elements stick where it shows.
+            _ => match &self.reuse_clip {
+                Some(clip) => self.screen_content_mask().intersect(clip).bounds,
+                None => self.screen_content_mask().bounds,
+            },
         }
     }
 

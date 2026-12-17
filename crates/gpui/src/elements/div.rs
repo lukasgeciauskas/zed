@@ -2300,6 +2300,7 @@ impl Element for Div {
         // leaving its parent's box.
         let sticky = &self.interactivity.base_style.sticky;
         self.sticky_delta = if is_sticky(sticky) {
+            window.sticky_prepaints += 1;
             sticky_delta(
                 bounds,
                 sticky,

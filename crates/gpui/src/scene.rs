@@ -310,18 +310,51 @@ impl Scene {
     fn try_insert_primitive(&mut self, primitive: Primitive) -> bool {
         // Astryx patch R75: under a kept view's reuse clip, drawn clipped to it, and recorded
         // as painted (even where it does not show now) for a replay at another place.
-        if let Some(clip) = self.reuse_clips.last() {
+        if !self.reuse_clips.is_empty() {
             if primitive.clipped_bounds().is_empty() {
                 return false;
             }
-            let mut drawn = primitive.clone();
-            drawn.clip_to(clip);
-            let kept = self.try_insert_drawn(drawn);
-            self.paint_operations
-                .push(PaintOperation::Reuse(Box::new(primitive)));
-            return kept;
+            if let Primitive::Layer(_) = primitive {
+                // Drawn here; a replay inserts it again from its layer's end or snapshot.
+                let mut drawn = primitive.clone();
+                drawn.clip_to(&self.reuse_clips[self.reuse_clips.len() - 1]);
+                let kept = self.try_insert_drawn(drawn);
+                self.paint_operations
+                    .push(PaintOperation::Reuse(Rc::new(primitive), Point::default()));
+                return kept;
+            }
+            return self.insert_recorded(&Rc::new(primitive), Point::default());
         }
         self.try_insert_drawn(primitive)
+    }
+
+    /// Under a kept view's reuse clip (Astryx patch R75): `primitive`, as painted and moved by
+    /// `offset` since, is recorded for a later replay and drawn clipped to the clip; only where
+    /// it lands in the clip is it copied and drawn, so a replay of a long page costs what shows
+    /// of it, and what is recorded is shared between frames.
+    fn insert_recorded(&mut self, primitive: &Rc<Primitive>, offset: Point<ScaledPixels>) -> bool {
+        let Some(clip) = self.reuse_clips.last().copied() else {
+            return false;
+        };
+        let bounds = primitive.clipped_bounds();
+        let landed = Bounds {
+            origin: bounds.origin + offset,
+            size: bounds.size,
+        }
+        .intersect(&clip.bounds);
+        let kept = !landed.is_empty()
+            && !matches!(**primitive, Primitive::Layer(_))
+            && self.try_insert_drawn({
+                let mut drawn = (**primitive).clone();
+                if offset != Point::default() {
+                    drawn.translate(offset);
+                }
+                drawn.clip_to(&clip);
+                drawn
+            });
+        self.paint_operations
+            .push(PaintOperation::Reuse(primitive.clone(), offset));
+        kept
     }
 
     fn try_insert_drawn(&mut self, primitive: Primitive) -> bool {
@@ -414,10 +447,8 @@ impl Scene {
                 // operation after the clipped one), which clips and records it again.
                 PaintOperation::PushReuseClip(clip) => self.push_reuse_clip(*clip),
                 PaintOperation::PopReuseClip => self.pop_reuse_clip(),
-                PaintOperation::Reuse(primitive) => {
-                    if !matches!(**primitive, Primitive::Layer(_)) {
-                        self.insert_primitive((**primitive).clone());
-                    }
+                PaintOperation::Reuse(primitive, offset) => {
+                    self.insert_recorded(primitive, *offset);
                 }
                 PaintOperation::Primitive(_) if !self.reuse_clips.is_empty() => {}
                 // The layer's end, or its snapshot, inserts it again.
@@ -479,7 +510,7 @@ impl Scene {
             return false;
         }
         operations.iter().all(|operation| match operation {
-            PaintOperation::Reuse(primitive) => primitive.movable(),
+            PaintOperation::Reuse(primitive, _) => primitive.movable(),
             PaintOperation::Primitive(_)
             | PaintOperation::StartLayer
             | PaintOperation::EndLayer
@@ -526,10 +557,8 @@ impl Scene {
                     depth = depth.saturating_sub(1);
                     self.pop_reuse_clip();
                 }
-                PaintOperation::Reuse(primitive) => {
-                    let mut primitive = (**primitive).clone();
-                    primitive.translate(delta);
-                    self.insert_primitive(primitive);
+                PaintOperation::Reuse(primitive, offset) => {
+                    self.insert_recorded(primitive, *offset + delta);
                 }
                 PaintOperation::StartLayer => self.push_layer(),
                 PaintOperation::EndLayer => self.pop_layer(),
@@ -1314,9 +1343,10 @@ pub(crate) enum PaintOperation {
     /// (Astryx patch R75).
     PushReuseClip(ContentMask<ScaledPixels>),
     PopReuseClip,
-    /// The primitive the operation before was clipped from, as painted (Astryx patch R75);
-    /// alone when the clip left nothing of it.
-    Reuse(Box<Primitive>),
+    /// A primitive as painted under a reuse clip, and how far it moved since (Astryx patch
+    /// R75): after the copy of it clipped to the clip, or alone where the clip left nothing of
+    /// it. Shared between the frames that replay it.
+    Reuse(Rc<Primitive>, Point<ScaledPixels>),
 }
 
 pub(crate) struct LayerSnapshotOperation {
@@ -1435,9 +1465,9 @@ impl Primitive {
         mask.bounds = mask.bounds.intersect(&clip.bounds);
     }
 
-    /// Whether moving its bounds and mask moves all it draws (Astryx patch R75): not a path
-    /// (its tiles are placed), a transformed sprite, a surface, a native view, a layer or a
-    /// backdrop blur.
+    /// Whether moving its bounds and mask moves all it draws (Astryx patch R75): not a
+    /// transformed sprite, a surface, a native view, a layer or a backdrop blur. A path moves
+    /// its tiles and curves where they are drawn (`PaintedPath::append_to`).
     fn movable(&self) -> bool {
         match self {
             Primitive::Shadow(_) | Primitive::Quad(_) | Primitive::Underline(_) => true,
@@ -1447,9 +1477,8 @@ impl Primitive {
             Primitive::SubpixelSprite(sprite) => {
                 sprite.transformation == TransformationMatrix::unit()
             }
-            Primitive::PolychromeSprite(_) => true,
-            Primitive::Path(_)
-            | Primitive::Surface(_)
+            Primitive::PolychromeSprite(_) | Primitive::Path(_) => true,
+            Primitive::Surface(_)
             | Primitive::NativeView(_)
             | Primitive::Layer(_)
             | Primitive::BackdropBlur(_) => false,
@@ -1465,8 +1494,12 @@ impl Primitive {
             Primitive::MonochromeSprite(sprite) => &mut sprite.bounds,
             Primitive::SubpixelSprite(sprite) => &mut sprite.bounds,
             Primitive::PolychromeSprite(sprite) => &mut sprite.bounds,
-            Primitive::Path(_)
-            | Primitive::Surface(_)
+            Primitive::Path(path) => {
+                path.offset = path.offset + delta;
+                path.paint.bounds.origin = path.paint.bounds.origin + delta;
+                &mut path.bounds
+            }
+            Primitive::Surface(_)
             | Primitive::NativeView(_)
             | Primitive::Layer(_)
             | Primitive::BackdropBlur(_) => return,
@@ -2269,6 +2302,9 @@ pub struct PaintedPath {
     bounds: Bounds<ScaledPixels>,
     tiles: Rc<PathTiles>,
     paint: PathPaint,
+    /// How far it moved since its tiles were binned (Astryx patch R75: a kept view's replay
+    /// moved by a scroll), added to its tiles and curves where they are drawn.
+    offset: Point<ScaledPixels>,
 }
 
 #[expect(missing_docs)]
@@ -2295,11 +2331,40 @@ impl PaintedPath {
             bounds: tiles.painted_bounds(),
             tiles: Rc::new(tiles),
             paint,
+            offset: Point::default(),
         }
     }
 
     pub fn tile_count(&self) -> usize {
         self.tiles.tiles().len()
+    }
+
+    /// What it draws, as the renderer is handed it: its bounds, mask and color, and its tiles
+    /// and curves, rounded to a hundredth of a pixel (Astryx patch R75's tests).
+    #[cfg(any(test, feature = "test-support"))]
+    pub(crate) fn drawn(&self) -> String {
+        let (mut paints, mut curves, mut tiles) = (Vec::new(), Vec::new(), Vec::new());
+        self.append_to(&mut paints, &mut curves, &mut tiles);
+        let p = |p: Point<f32>| format!("({:.2},{:.2})", p.x, p.y);
+        let mut out = format!(
+            "{:?} {:?} {:?} {:?}",
+            self.bounds, self.paint.bounds, self.paint.content_mask, self.paint.color
+        );
+        for curve in &curves {
+            out += &format!(" c{}{}", p(curve.p0), p(curve.p1));
+        }
+        for tile in &tiles {
+            out += &format!(
+                " t{}{}{}{}{}{}",
+                tile.backdrop,
+                p(tile.top_left),
+                p(tile.bottom_right),
+                p(tile.reference),
+                p(tile.curves_top_left),
+                p(tile.curves_bottom_right)
+            );
+        }
+        out
     }
 
     pub fn append_to(
@@ -2311,10 +2376,34 @@ impl PaintedPath {
         let paint_index = paints.len() as u32;
         let curve_start = curves.len() as u32;
         paints.push(self.paint);
-        curves.extend_from_slice(self.tiles.curves());
+        if self.offset == Point::default() {
+            curves.extend_from_slice(self.tiles.curves());
+            tiles.extend(self.tiles.tiles().iter().map(|tile| PathTile {
+                paint: paint_index,
+                curve_start: curve_start + tile.curve_start,
+                ..*tile
+            }));
+            return;
+        }
+        // Moved since it was binned (Astryx patch R75): a curve's `a` and `b` are its
+        // polynomial's coefficients, which a move leaves as they are.
+        let by = Point {
+            x: self.offset.x.0,
+            y: self.offset.y.0,
+        };
+        curves.extend(self.tiles.curves().iter().map(|curve| PathCurve {
+            p0: curve.p0 + by,
+            p1: curve.p1 + by,
+            ..*curve
+        }));
         tiles.extend(self.tiles.tiles().iter().map(|tile| PathTile {
             paint: paint_index,
             curve_start: curve_start + tile.curve_start,
+            top_left: tile.top_left + by,
+            bottom_right: tile.bottom_right + by,
+            reference: tile.reference + by,
+            curves_top_left: tile.curves_top_left + by,
+            curves_bottom_right: tile.curves_bottom_right + by,
             ..*tile
         }));
     }
