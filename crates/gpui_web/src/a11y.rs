@@ -69,6 +69,9 @@ struct Mirror {
     node: Node,
     owns: Vec<String>,
     stand_in: bool,
+    /// The children last written into it, in order (Astryx patch R75: when they are the same
+    /// elements in the same order, they are not checked against the DOM again).
+    children: Vec<NodeId>,
 }
 
 impl A11yMirror {
@@ -249,7 +252,7 @@ impl A11yMirror {
             .get(&root)
             .map(|node| node.children().to_vec())
             .unwrap_or_default();
-        writer.write_children(&children, self.root.as_ref(), (0., 0.), None);
+        writer.write_children(&children, self.root.as_ref(), (0., 0.), None, false);
     }
 }
 
@@ -263,33 +266,87 @@ struct Writer<'a> {
 }
 
 impl Writer<'_> {
-    /// Writes `children` in order into `parent`, after `leading` (its text).
+    /// Writes `children` in order into `parent`, after `leading` (its text). `in_order`:
+    /// they are the children last written there, after the same text, so a child whose
+    /// element was kept is in its place already (Astryx patch R75).
     fn write_children(
         &mut self,
         children: &[NodeId],
         parent: &web_sys::Element,
         origin: (f64, f64),
         leading: Option<web_sys::Node>,
+        mut in_order: bool,
     ) {
         let mut previous = leading;
         for child in children {
-            let Some(element) = self.write(*child, origin) else {
+            let Some((element, fresh)) = self.write(*child, origin) else {
+                in_order = false;
                 continue;
             };
             let element: web_sys::Node = element.into();
-            let expected = match &previous {
-                Some(previous) => previous.next_sibling(),
-                None => parent.first_child(),
-            };
-            if expected.as_ref() != Some(&element) {
-                parent.insert_before(&element, expected.as_ref()).ok();
+            in_order &= !fresh;
+            if !in_order {
+                let expected = match &previous {
+                    Some(previous) => previous.next_sibling(),
+                    None => parent.first_child(),
+                };
+                if expected.as_ref() != Some(&element) {
+                    parent.insert_before(&element, expected.as_ref()).ok();
+                }
             }
             previous = Some(element);
         }
     }
 
-    /// Writes node `id` where its parent is at `parent_origin`, and returns its element.
-    fn write(&mut self, id: NodeId, parent_origin: (f64, f64)) -> Option<web_sys::HtmlElement> {
+    /// Whether node `id`'s element shows `node` already but for where it is: the same node
+    /// but for its bounds, at the same place in its parent (to a millionth of a pixel), so a
+    /// move of its parent moved it (Astryx patch R75: a kept view's replay moved by a
+    /// scroll). Its record then takes the new place, and its element stays as it is.
+    fn moved_with_parent(
+        &mut self,
+        id: NodeId,
+        node: &Node,
+        owns: &[String],
+        stand_in: bool,
+        absolute: Option<CssRect>,
+        parent_origin: (f64, f64),
+    ) -> bool {
+        let Some(mirror) = self.elements.get_mut(&id) else {
+            return false;
+        };
+        let (Some(was), Some(now), Some(absolute), Some(rect)) =
+            (mirror.node.bounds(), node.bounds(), absolute, mirror.rect)
+        else {
+            return false;
+        };
+        let relative = absolute.relative_to(parent_origin);
+        let close = |a: f64, b: f64| (a - b).abs() < 1e-6;
+        if mirror.owns != owns
+            || mirror.stand_in != stand_in
+            || !close(relative.left, rect.left)
+            || !close(relative.top, rect.top)
+            || !close(relative.width, rect.width)
+            || !close(relative.height, rect.height)
+        {
+            return false;
+        }
+        mirror.node.set_bounds(now);
+        if mirror.node != *node {
+            mirror.node.set_bounds(was);
+            return false;
+        }
+        mirror.origin = (absolute.left, absolute.top);
+        mirror.parent_origin = parent_origin;
+        true
+    }
+
+    /// Writes node `id` where its parent is at `parent_origin`, and returns its element and
+    /// whether it is a new one.
+    fn write(
+        &mut self,
+        id: NodeId,
+        parent_origin: (f64, f64),
+    ) -> Option<(web_sys::HtmlElement, bool)> {
         let node = self.nodes.get(&id)?;
         let owns = self.owners.get(&id).cloned().unwrap_or_default();
         let stand_in = self.stand_ins.contains(&id);
@@ -303,6 +360,9 @@ impl Writer<'_> {
                 && mirror.owns == owns
                 && mirror.stand_in == stand_in
         });
+        let unchanged =
+            unchanged || self.moved_with_parent(id, node, &owns, stand_in, absolute, parent_origin);
+        let mut fresh = false;
         if !unchanged {
             let mirrored = a11y_map::mirror(node, &owns, stand_in);
             let rect = absolute.map(|rect| rect.relative_to(parent_origin));
@@ -316,6 +376,7 @@ impl Writer<'_> {
                 old.element.remove();
             }
             if !self.elements.contains_key(&id) {
+                fresh = true;
                 let element: web_sys::HtmlElement = self
                     .document
                     .create_element(mirrored.tag)
@@ -337,6 +398,7 @@ impl Writer<'_> {
                         node: Node::default(),
                         owns: Vec::new(),
                         stand_in: false,
+                        children: Vec::new(),
                     },
                 );
             }
@@ -404,8 +466,13 @@ impl Writer<'_> {
         let element = mirror.element.clone();
         let leading = mirror.text.clone().map(web_sys::Node::from);
         let children = node.children().to_vec();
-        self.write_children(&children, element.as_ref(), origin, leading);
-        Some(element)
+        // Its text and children as written last (a changed node may have rewritten its text).
+        let in_order = unchanged && mirror.children == children;
+        self.write_children(&children, element.as_ref(), origin, leading, in_order);
+        if let Some(mirror) = self.elements.get_mut(&id) {
+            mirror.children = children;
+        }
+        Some((element, fresh))
     }
 }
 
