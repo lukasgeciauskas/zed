@@ -8,9 +8,11 @@ use crate::{Empty, Window};
 use anyhow::Result;
 use gpui_util::collections::FxHashSet;
 use refineable::Refineable;
+use scheduler::Instant;
 use std::cell::Cell;
 use std::mem;
 use std::rc::Rc;
+use std::time::Duration;
 use std::{
     any::{TypeId, type_name},
     fmt,
@@ -388,7 +390,14 @@ struct ViewElementState {
     accessed_entities: FxHashSet<EntityId>,
     /// A kept view drawn for a replay at another place (Astryx patch R75).
     moved: Option<MovedDraw>,
+    /// When a scroll last moved it (Astryx patch R75).
+    scrolled_at: Option<Instant>,
 }
+
+/// How long after a scroll last moved it a kept view is still drawn for moved replays (Astryx
+/// patch R75): a change during a scroll, or between two scrolls that follow each other, is
+/// drawn once, and the next step replays it.
+const MOVED_REPLAY_HOLD: Duration = Duration::from_secs(2);
 
 /// A kept view drawn where its scroll container clips it, for a replay moved by a scroll
 /// (Astryx patch R75, [`Window::set_moved_view_reuse`]).
@@ -781,6 +790,7 @@ fn prepaint_view(
                         paint_range: PaintIndex::default()..PaintIndex::default(),
                         cache_key,
                         moved: None,
+                        scrolled_at: None,
                     },
                 )
             },
@@ -929,6 +939,17 @@ fn prepaint_kept(
         let (element, kept) =
             window.with_element_state::<ViewElementState, _>(global_id, |element_state, window| {
                 let cache_key = ViewElementCacheKey::current(bounds, window);
+                // Astryx patch R75: when a scroll last moved it: it showed elsewhere than in the
+                // frame before with nothing in it changed. One drawn again because it changed
+                // is not scrolled, wherever it shows now (a banner above it came or went).
+                let now = cx.background_executor().now();
+                let scrolled_at = element_state.as_ref().and_then(|last| {
+                    if !rendered && last.cache_key.bounds.origin != bounds.origin {
+                        Some(now)
+                    } else {
+                        last.scrolled_at
+                    }
+                });
                 if !rendered && let Some(mut element_state) = element_state {
                     if element_state.cache_key.matches(&cache_key) {
                         let prepaint_start = window.prepaint_index();
@@ -965,13 +986,19 @@ fn prepaint_kept(
                         counts.replayed += 1;
                         window.moved_view_counts.set(counts);
                         element_state.cache_key = cache_key;
+                        element_state.scrolled_at = scrolled_at;
                         return ((None, (root, states, lines)), element_state);
                     }
                 }
 
                 // Astryx patch R75: one its scroll container clips is drawn over a wider area
                 // than shows, its container's size again on every side, clipped where it shows.
+                // Only while it is scrolled ([`MOVED_REPLAY_HOLD`]): one that stands still is
+                // drawn as it shows, so a page that only changes never pays for (or holds) what
+                // is out of view.
                 let record = window.moved_view_reuse
+                    && scrolled_at
+                        .is_some_and(|at| now.saturating_duration_since(at) < MOVED_REPLAY_HOLD)
                     && cache_key.transform == crate::ElementTransform::default()
                     && !cache_key.in_offscreen_layer
                     && !contains(&cache_key.content_mask.bounds, &bounds);
@@ -1054,6 +1081,7 @@ fn prepaint_kept(
                         paint_range: PaintIndex::default()..PaintIndex::default(),
                         cache_key,
                         moved,
+                        scrolled_at,
                     },
                 )
             });
@@ -1628,6 +1656,18 @@ mod astryx_tests {
             self.cx.run_until_parked();
         }
 
+        /// Scrolls to `y` in two steps, as a scroll goes: the first (a pixel) draws the rows
+        /// for moved replays, the second replays that draw moved.
+        fn scroll_on_to(&mut self, y: f32) {
+            let now = self
+                .root
+                .read_with(self.cx, |root, _| -f32::from(root.handle.offset().y));
+            self.scroll_to(if y > now { now + 1. } else { now - 1. });
+            let renders = self.renders();
+            self.scroll_to(y);
+            assert_eq!(self.renders(), renders, "replayed at {y}, not drawn again");
+        }
+
         fn renders(&mut self) -> usize {
             self.rows.read_with(self.cx, |rows, _| rows.renders)
         }
@@ -1716,34 +1756,31 @@ mod astryx_tests {
         assert_eq!(s.press(75.), (Some(1), Some(1)));
         let first = s.renders();
 
-        s.scroll_to(40.);
-        assert_eq!(s.renders(), first, "replayed, not drawn again");
+        s.scroll_on_to(40.);
+        assert_eq!(
+            s.renders(),
+            first + 1,
+            "drawn once, by the scroll's first step"
+        );
         let replayed = s.quads();
         let drawn = s.drawn_quads();
-        assert_eq!(s.renders(), first + 1);
+        assert_eq!(s.renders(), first + 2);
         assert_eq!(replayed, drawn, "a moved replay draws what a draw draws");
 
-        // Two steps from the frame drawn there, down and back up, then presses on the
-        // replayed frame.
-        s.scroll_to(70.);
-        assert_eq!(s.renders(), first + 1, "replayed");
+        // On from the frame drawn there, down and back up, then presses on the replayed
+        // frame.
+        s.scroll_on_to(70.);
         assert_eq!(
             s.press(75.),
             (Some(4), Some(4)),
             "the press lands on what shows there now"
         );
-        let first = s.renders();
-        s.scroll_to(10.);
-        assert_eq!(s.renders(), first, "replayed");
+        s.scroll_on_to(10.);
         assert_eq!(s.press(25.), (Some(0), Some(0)), "row 0 scrolled into view");
-        let first = s.renders();
-        s.scroll_to(50.);
-        assert_eq!(s.renders(), first, "replayed");
+        s.scroll_on_to(50.);
         assert_eq!(s.press(115.), (Some(4), Some(4)));
-        let first = s.renders();
-        s.scroll_to(60.);
+        s.scroll_on_to(60.);
         let replayed = s.quads();
-        assert_eq!(s.renders(), first, "replayed");
         assert_eq!(replayed, s.drawn_quads());
     }
 
@@ -1753,8 +1790,8 @@ mod astryx_tests {
     #[crate::test]
     fn a_kept_view_scrolled_to_its_end_is_replayed(cx: &mut TestAppContext) {
         let mut s = Scrolled::open(cx, true);
+        s.scroll_on_to(90.);
         let first = s.renders();
-        s.scroll_to(90.);
         s.scroll_to(200.);
         assert_eq!(s.renders(), first, "replayed");
         let replayed = s.quads();
@@ -1770,9 +1807,7 @@ mod astryx_tests {
     fn a_kept_view_with_a_path_replays_it_moved(cx: &mut TestAppContext) {
         let mut s = Scrolled::open_with(cx, true, Extra::Path);
         for y in [40., 64., 7.5] {
-            let first = s.renders();
-            s.scroll_to(y);
-            assert_eq!(s.renders(), first, "replayed at {y}");
+            s.scroll_on_to(y);
             let (quads, rest) = (s.quads(), s.rest());
             assert_eq!(rest.0.len(), 1, "the path drawn");
             s.redraw();
@@ -1785,10 +1820,8 @@ mod astryx_tests {
     #[crate::test]
     fn a_kept_view_with_a_scroll_container_replays_it_moved(cx: &mut TestAppContext) {
         let mut s = Scrolled::open_with(cx, true, Extra::Nested);
-        let first = s.renders();
         // To its end (330 - 100 px): the inner container shows at 90-120 px.
-        s.scroll_to(230.);
-        assert_eq!(s.renders(), first, "replayed");
+        s.scroll_on_to(230.);
         let (quads, rest) = (rounded(s.quads()), s.rest());
         assert_eq!(rest.1.len(), 2, "both scroll containers");
         s.redraw();
@@ -1802,13 +1835,8 @@ mod astryx_tests {
     #[crate::test]
     fn a_kept_view_with_accessibility_nodes_replays_them_moved(cx: &mut TestAppContext) {
         let mut s = Scrolled::open_with(cx, true, Extra::Roles);
-        let first = s.renders();
-        s.scroll_to(40.);
-        assert_eq!(
-            s.renders(),
-            first,
-            "replayed with a screen reader connected"
-        );
+        // Replayed with a screen reader connected.
+        s.scroll_on_to(40.);
         let (quads, rest) = (s.quads(), s.rest());
         assert_eq!(rest.2.len(), 10, "a node for each row");
         s.redraw();
@@ -1822,8 +1850,9 @@ mod astryx_tests {
     fn a_kept_view_with_a_sticky_element_draws_again_when_moved(cx: &mut TestAppContext) {
         let mut s = Scrolled::open_with(cx, true, Extra::Sticky);
         let first = s.renders();
+        s.scroll_to(20.);
         s.scroll_to(40.);
-        assert_eq!(s.renders(), first + 1, "drawn again");
+        assert_eq!(s.renders(), first + 2, "drawn again at each step");
         assert_eq!(s.counts().refused, Some("a sticky element"));
         let quads = s.quads();
         let band = format!("{:?}", crate::Background::from(crate::rgb(0xabcdef)));
@@ -1868,8 +1897,9 @@ mod astryx_tests {
         let visible = |cx: &mut TestAppContext, moved_reuse: bool| {
             let mut s = Scrolled::open(cx, moved_reuse);
             s.cx.update(|window, _| window.set_record_painted_elements(true));
+            // Drawn by the scroll's first step, for moved replays with the switch on.
             s.scroll_to(40.);
-            s.redraw();
+            assert_eq!(s.counts().drawn, u64::from(moved_reuse));
             let mut rows: Vec<String> = s.cx.update(|window, _| {
                 window
                     .painted_elements()
@@ -1886,16 +1916,55 @@ mod astryx_tests {
         assert_eq!(moved, visible(cx, false));
     }
 
-    /// Astryx patch R75: replays and moved draws are counted, for an app's tests.
+    /// Astryx patch R75: one that stands still is drawn as it shows, whatever changes in it:
+    /// nothing out of view is painted or recorded for a replay. The first step of a scroll
+    /// draws it for moved replays, the steps after it replay that draw, and the first change
+    /// once it has stood still drops it. Replays and moved draws are counted, for an app's
+    /// tests.
     #[crate::test]
-    fn moved_replays_are_counted(cx: &mut TestAppContext) {
+    fn a_kept_view_is_drawn_for_moved_replays_only_once_a_scroll_moves_it(cx: &mut TestAppContext) {
         let mut s = Scrolled::open(cx, true);
-        let before = s.counts();
+        let recorded = |s: &mut Scrolled| {
+            s.cx.update(|window, _| {
+                let operations = &window.rendered_frame.scene.paint_operations;
+                operations
+                    .iter()
+                    .filter(|op| matches!(op, crate::scene::PaintOperation::Reuse(..)))
+                    .count()
+            })
+        };
+        s.redraw();
+        assert_eq!((s.counts().drawn, s.counts().replayed), (0, 0));
+        assert_eq!(recorded(&mut s), 0, "standing still, nothing is recorded");
         s.scroll_to(40.);
+        assert_eq!((s.counts().drawn, s.counts().replayed), (1, 0));
+        assert!(recorded(&mut s) >= 10, "every row, in view or not");
         s.scroll_to(80.);
-        let after = s.counts();
-        assert_eq!(after.replayed, before.replayed + 2);
-        assert_eq!(after.drawn, before.drawn);
+        s.scroll_to(120.);
+        assert_eq!((s.counts().drawn, s.counts().replayed), (1, 2));
+        // A change during the scroll is drawn for moved replays too: the next step replays it.
+        s.redraw();
+        s.scroll_to(100.);
+        assert_eq!((s.counts().drawn, s.counts().replayed), (2, 3));
+        // Once it has stood still, a change is drawn as it shows again.
+        s.cx.background_executor
+            .advance_clock(super::MOVED_REPLAY_HOLD);
+        s.redraw();
+        assert_eq!((s.counts().drawn, s.counts().replayed), (2, 3));
+        assert_eq!(recorded(&mut s), 0, "standing still again");
+        // Changed in the frame that moves it: not a scroll (a banner above it came); the next
+        // step is, and draws it for moved replays.
+        s.root.update(s.cx, |root, cx| {
+            root.handle.set_offset(crate::point(px(0.), px(-60.)));
+            root.rows.update(cx, |_, cx| cx.notify());
+            cx.notify();
+        });
+        s.cx.run_until_parked();
+        assert_eq!((s.counts().drawn, s.counts().replayed), (2, 3));
+        assert_eq!(recorded(&mut s), 0, "a change is not a scroll");
+        s.scroll_to(50.);
+        s.scroll_to(40.);
+        assert_eq!((s.counts().drawn, s.counts().replayed), (3, 4));
     }
 
     #[crate::test]
