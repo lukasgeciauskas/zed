@@ -54,6 +54,10 @@ struct Layer {
 #[expect(missing_docs)]
 pub struct Scene {
     pub(crate) paint_operations: Vec<PaintOperation>,
+    /// The primitives [`PaintOperation::Primitive`] names, in paint order: kept out of the
+    /// operations, most of which hold none, so that each operation is small (Astryx patch
+    /// R77).
+    painted: Vec<Primitive>,
     /// The offscreen layers composited into this scene, each drawn to its own
     /// texture before this scene is drawn (Astryx patch R3). A layer's own
     /// nested layers are in its content's list.
@@ -90,6 +94,7 @@ pub struct Scene {
 impl Scene {
     pub fn clear(&mut self) {
         self.paint_operations.clear();
+        self.painted.clear();
         self.offscreen_layers.clear();
         self.layer_composites.clear();
         self.backdrop_blurs.clear();
@@ -123,7 +128,9 @@ impl Scene {
             // sprite and its animation are kept together for replays.
             build.scene.insert_animated_sprite(sprite, animation);
             self.paint_operations
-                .push(PaintOperation::AnimatedSprite(sprite, animation));
+                .push(PaintOperation::AnimatedSprite(Box::new((
+                    sprite, animation,
+                ))));
             return;
         }
         sprite.animation = SpriteAnimationId(self.animations.len() as u32);
@@ -202,9 +209,24 @@ impl Scene {
         self.paint_operations[index.min(self.paint_operations.len())..]
             .iter()
             .filter_map(|operation| match operation {
-                PaintOperation::Primitive(primitive) => Some(primitive),
+                PaintOperation::Primitive(index) => self.painted.get(*index as usize),
                 _ => None,
             })
+    }
+
+    /// Records `primitive` as painted, for its layer's insertion and for replays.
+    fn record(&mut self, primitive: Primitive) {
+        self.paint_operations
+            .push(PaintOperation::Primitive(self.painted.len() as u32));
+        self.painted.push(primitive);
+    }
+
+    /// The primitive that paint operation `index` painted, if it painted one.
+    fn painted_at(&self, index: usize) -> Option<&Primitive> {
+        match self.paint_operations.get(index) {
+            Some(PaintOperation::Primitive(index)) => self.painted.get(*index as usize),
+            _ => None,
+        }
     }
 
     pub fn push_layer(&mut self) {
@@ -251,8 +273,7 @@ impl Scene {
             self.primitive_bounds
                 .insert(layer.bounds, layer.max_kind, layer.max_shared_kind);
         for index in layer.primitives.into_iter().flatten() {
-            if let PaintOperation::Primitive(primitive) = &self.paint_operations[index] {
-                let primitive = primitive.clone();
+            if let Some(primitive) = self.painted_at(index).cloned() {
                 self.push_primitive(primitive, order);
             }
         }
@@ -267,10 +288,9 @@ impl Scene {
     fn insert_layer_around_native_views(&mut self, layer: Layer) {
         let mut part = Vec::new();
         for index in layer.primitives.into_iter().flatten() {
-            let PaintOperation::Primitive(primitive) = &self.paint_operations[index] else {
+            let Some(primitive) = self.painted_at(index).cloned() else {
                 continue;
             };
-            let primitive = primitive.clone();
             if primitive.kind() == PrimitiveKind::NativeView {
                 self.insert_layer_part(std::mem::take(&mut part));
                 self.insert_layer_part(vec![primitive]);
@@ -363,8 +383,7 @@ impl Scene {
             // that a cached view replays it from this scene's operations.
             let kept = build.scene.try_insert_primitive(primitive.clone());
             if kept {
-                self.paint_operations
-                    .push(PaintOperation::Primitive(primitive));
+                self.record(primitive);
             }
             return kept;
         }
@@ -396,8 +415,7 @@ impl Scene {
                 .insert(clipped_bounds, kind, kind.max_shared_kind());
             self.push_primitive(primitive.clone(), order);
         }
-        self.paint_operations
-            .push(PaintOperation::Primitive(primitive));
+        self.record(primitive);
         true
     }
 
@@ -451,10 +469,9 @@ impl Scene {
                     self.insert_recorded(primitive, *offset);
                 }
                 PaintOperation::Primitive(_) if !self.reuse_clips.is_empty() => {}
-                // The layer's end, or its snapshot, inserts it again.
-                PaintOperation::Primitive(Primitive::Layer(_)) => {}
-                PaintOperation::AnimatedSprite(sprite, animation) => {
-                    self.insert_animated_sprite(*sprite, *animation);
+                PaintOperation::AnimatedSprite(animated) => {
+                    let (sprite, animation) = **animated;
+                    self.insert_animated_sprite(sprite, animation);
                 }
                 PaintOperation::StartOffscreen(params) => self.push_offscreen((**params).clone()),
                 PaintOperation::EndOffscreen => self.pop_offscreen(),
@@ -468,7 +485,14 @@ impl Scene {
                     } = &**snapshot;
                     self.insert_layer_snapshot(content.clone(), mask.clone(), params.clone());
                 }
-                PaintOperation::Primitive(primitive) => {
+                PaintOperation::Primitive(index) => {
+                    let Some(primitive) = prev_scene.painted.get(*index as usize) else {
+                        continue;
+                    };
+                    // The layer's end, or its snapshot, inserts it again.
+                    if let Primitive::Layer(_) = primitive {
+                        continue;
+                    }
                     // Animation ids index the scene they were inserted into.
                     if let Primitive::MonochromeSprite(sprite) = primitive
                         && let Some(animation) =
@@ -634,7 +658,8 @@ impl Scene {
         }
         let mut first_painted: Vec<(NativeViewId, HitboxId)> = Vec::new();
         for operation in &self.paint_operations {
-            if let PaintOperation::Primitive(Primitive::NativeView(native_view)) = operation
+            if let PaintOperation::Primitive(index) = operation
+                && let Some(Primitive::NativeView(native_view)) = self.painted.get(*index as usize)
                 && !first_painted.iter().any(|(id, _)| *id == native_view.id)
             {
                 first_painted.push((native_view.id, native_view.hitbox_id));
@@ -1041,6 +1066,7 @@ impl Clone for Scene {
     fn clone(&self) -> Self {
         Self {
             paint_operations: Vec::new(),
+            painted: Vec::new(),
             offscreen_layers: self.offscreen_layers.clone(),
             layer_composites: self.layer_composites.clone(),
             backdrop_blurs: self.backdrop_blurs.clone(),
@@ -1328,12 +1354,16 @@ impl PrimitiveKind {
     }
 }
 
+/// One step of a scene's painting. A frame records thousands, and a kept view drawn for moved
+/// replays one for each primitive in view or not, so none holds a primitive in place (Astryx
+/// patch R77).
 pub(crate) enum PaintOperation {
-    Primitive(Primitive),
+    /// The primitive at this place in [`Scene::painted`].
+    Primitive(u32),
     StartLayer,
     EndLayer,
     /// A sprite animated by the window, painted into an offscreen layer.
-    AnimatedSprite(MonochromeSprite, SpriteAnimation),
+    AnimatedSprite(Box<(MonochromeSprite, SpriteAnimation)>),
     StartOffscreen(Box<LayerParams>),
     EndOffscreen,
     StartLayerMask,
@@ -2419,6 +2449,14 @@ impl From<PaintedPath> for Primitive {
 mod tests {
     use super::*;
     use crate::{point, size};
+
+    /// Astryx patch R77: a frame records thousands of operations, so none holds a primitive
+    /// (over 100 bytes) in place.
+    #[test]
+    fn a_paint_operation_is_small() {
+        assert!(std::mem::size_of::<PaintOperation>() <= 24);
+        assert!(std::mem::size_of::<Primitive>() > 4 * std::mem::size_of::<PaintOperation>());
+    }
 
     fn square(x: f32) -> Bounds<ScaledPixels> {
         Bounds {
