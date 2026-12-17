@@ -1122,13 +1122,14 @@ fn paint_view(
                             .moved
                             .as_ref()
                             .map(|moved| (moved.painted, moved.clip));
-                        if let Some((painted, clip)) = recording {
+                        let outer_reuse = recording.map(|(painted, clip)| {
                             window
                                 .content_mask_stack
                                 .push(ContentMask { bounds: painted });
                             let scale = window.scale_factor();
                             window.next_frame.scene.push_reuse_clip(clip.scale(scale));
-                        }
+                            window.reuse_clip.replace(clip)
+                        });
                         let refreshing = mem::replace(&mut window.refreshing, true);
                         let ((), accessed_entities) =
                             cx.detect_accessed_entities(|cx| element.paint(window, cx));
@@ -1136,7 +1137,8 @@ fn paint_view(
                         window.refreshing = refreshing;
                         element_state.cache_key.opacity = opacity;
                         element_state.cache_key.transform = transform;
-                        if recording.is_some() {
+                        if let Some(outer) = outer_reuse {
+                            window.reuse_clip = outer;
                             let mut counts = window.moved_view_counts.get();
                             counts.drawn += 1;
                             window.moved_view_counts.set(counts);
@@ -1857,6 +1859,31 @@ mod astryx_tests {
                 out
             })
             .collect()
+    }
+
+    /// Astryx patch R75: an element a kept view drawn for moved replays paints is recorded as
+    /// showing only where the view shows (its reuse clip), as without the switch.
+    #[crate::test]
+    fn painted_elements_show_where_the_kept_view_shows(cx: &mut TestAppContext) {
+        let visible = |cx: &mut TestAppContext, moved_reuse: bool| {
+            let mut s = Scrolled::open(cx, moved_reuse);
+            s.cx.update(|window, _| window.set_record_painted_elements(true));
+            s.scroll_to(40.);
+            s.redraw();
+            let mut rows: Vec<String> = s.cx.update(|window, _| {
+                window
+                    .painted_elements()
+                    .iter()
+                    .filter(|e| e.path.iter().any(|id| id.contains("row")))
+                    .map(|e| format!("{:?} {:?}", e.bounds, e.visible_bounds))
+                    .collect()
+            });
+            rows.sort();
+            rows
+        };
+        let moved = visible(cx, true);
+        assert_eq!(moved.len(), 10, "every row painted");
+        assert_eq!(moved, visible(cx, false));
     }
 
     /// Astryx patch R75: replays and moved draws are counted, for an app's tests.

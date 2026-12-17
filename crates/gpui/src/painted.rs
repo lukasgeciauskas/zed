@@ -131,7 +131,12 @@ impl Window {
             role: None,
             label: None,
             bounds,
-            visible_bounds: bounds.intersect(&self.content_mask().bounds),
+            // (Astryx patch R75: a kept view drawn for a moved replay paints a wider area
+            // than shows; what shows of it is its reuse clip.)
+            visible_bounds: match &self.reuse_clip {
+                Some(clip) => bounds.intersect(&self.content_mask().intersect(clip).bounds),
+                None => bounds.intersect(&self.content_mask().bounds),
+            },
             opacity: self.element_opacity(),
             layer_opacity: None,
             background: None,
