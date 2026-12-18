@@ -13,6 +13,8 @@ use std::{
     time::Duration,
 };
 
+#[cfg(any(test, target_family = "wasm"))]
+use crate::DeviceErrorState;
 use crate::WgpuContext;
 
 const DEFAULT_ATLAS_SIZE: Size<DevicePixels> = Size {
@@ -80,6 +82,10 @@ struct WgpuAtlasTextures {
     dropped_texture_count: u64,
     #[cfg(not(target_family = "wasm"))]
     reclaim_poll: Arc<Mutex<ReclaimPollState>>,
+    /// Astryx patch R78: the device's error state, which a snapshot copy the browser refuses
+    /// marks lost.
+    #[cfg(target_family = "wasm")]
+    errors: Arc<DeviceErrorState>,
 }
 
 pub struct WgpuTextureInfo {
@@ -107,15 +113,22 @@ impl WgpuAtlas {
             dropped_texture_count: 0,
             #[cfg(not(target_family = "wasm"))]
             reclaim_poll: Arc::new(Mutex::new(ReclaimPollState::default())),
+            #[cfg(target_family = "wasm")]
+            errors: Arc::default(),
         })))
     }
 
     pub fn from_context(context: &WgpuContext) -> Self {
-        Self::new(
+        let atlas = Self::new(
             context.device.clone(),
             context.queue.clone(),
             context.color_texture_format(),
-        )
+        );
+        #[cfg(target_family = "wasm")]
+        {
+            atlas.0.lock().backend.errors = context.errors().clone();
+        }
+        atlas
     }
 
     pub fn before_frame(&self) {
@@ -262,6 +275,10 @@ impl WgpuAtlas {
             textures.storage = WgpuAtlasStorage::default();
             textures.pending_uploads.clear();
             textures.dropped_textures = false;
+            #[cfg(target_family = "wasm")]
+            {
+                textures.errors = context.errors().clone();
+            }
             #[cfg(not(target_family = "wasm"))]
             {
                 textures.reclaim_poll.lock().stopped = true;
@@ -561,7 +578,10 @@ impl WgpuAtlasTextures {
     }
 
     /// Astryx patch R60: copies a staged snapshot into `tile` (queued now, not with the frame's
-    /// other uploads).
+    /// other uploads). Astryx patch R78: on the browser's WebGPU through its own call, whose
+    /// error wgpu would unwrap: a lost device's copy throws there (Chrome: "Failed to copy
+    /// content from external image"), so nothing is copied once the device is lost, and a copy
+    /// the browser refuses counts as a loss (R72 tells the page, which reloads onto WebGL2).
     #[cfg(target_family = "wasm")]
     fn copy_snapshot(&self, tile: &AtlasTile, image: web_sys::ImageBitmap) {
         let Some(texture) = self.storage.get(tile.texture_id) else {
@@ -571,6 +591,27 @@ impl WgpuAtlasTextures {
             log::warn!("an atlas texture made before staged uploads were on cannot take one");
             return;
         }
+        copy_unless_lost(&self.errors, || {
+            match (self.queue.as_webgpu(), texture.texture.as_webgpu()) {
+                (Some(queue), Some(target)) => {
+                    copy_external_image_on_webgpu(queue, target, &image, tile.bounds)
+                }
+                _ => {
+                    self.copy_snapshot_through_wgpu(&texture.texture, tile, image);
+                    Ok(())
+                }
+            }
+        });
+    }
+
+    /// The WebGL2 backend's copy (wgpu reports its errors to the device instead of throwing).
+    #[cfg(target_family = "wasm")]
+    fn copy_snapshot_through_wgpu(
+        &self,
+        texture: &wgpu::Texture,
+        tile: &AtlasTile,
+        image: web_sys::ImageBitmap,
+    ) {
         self.queue.copy_external_image_to_texture(
             &wgpu::CopyExternalImageSourceInfo {
                 source: wgpu::ExternalImageSource::ImageBitmap(image),
@@ -578,7 +619,7 @@ impl WgpuAtlasTextures {
                 flip_y: false,
             },
             wgpu::CopyExternalImageDestInfo {
-                texture: &texture.texture,
+                texture,
                 mip_level: 0,
                 origin: wgpu::Origin3d {
                     x: tile.bounds.origin.x.0 as u32,
@@ -770,6 +811,80 @@ fn swizzle_upload_data<'a>(bytes: &'a [u8], format: wgpu::TextureFormat) -> Cow<
         }
         _ => Cow::Borrowed(bytes),
     }
+}
+
+/// Astryx patch R78: runs a staged snapshot's `copy` unless the device is lost; a copy that
+/// fails marks it lost (R72's hook then tells the page). True when it copied.
+#[cfg(any(test, target_family = "wasm"))]
+fn copy_unless_lost(errors: &DeviceErrorState, copy: impl FnOnce() -> Result<(), String>) -> bool {
+    if errors.device_lost() {
+        return false;
+    }
+    match copy() {
+        Ok(()) => true,
+        Err(error) => {
+            log::warn!(
+                "the browser refused to copy a snapshot into GPUI's atlas ({error}); its graphics \
+                 device counts as lost"
+            );
+            errors.mark_lost();
+            false
+        }
+    }
+}
+
+/// Astryx patch R78: the browser's `GPUQueue.copyExternalImageToTexture` with the dictionaries
+/// wgpu's own call builds, its exception returned (wgpu's call unwraps it).
+#[cfg(target_family = "wasm")]
+fn copy_external_image_on_webgpu(
+    queue: &wgpu::webgpu::GpuQueue,
+    texture: &wgpu::webgpu::GpuTexture,
+    image: &web_sys::ImageBitmap,
+    bounds: Bounds<DevicePixels>,
+) -> Result<(), String> {
+    use js_sys::wasm_bindgen::{JsCast as _, JsValue};
+    use js_sys::{Object, Reflect};
+
+    fn dictionary(entries: &[(&str, &JsValue)]) -> Result<Object, JsValue> {
+        let dictionary = Object::new();
+        for (key, value) in entries {
+            Reflect::set(&dictionary, &JsValue::from_str(key), value)?;
+        }
+        Ok(dictionary)
+    }
+    let number = |value: i32| JsValue::from_f64(f64::from(value));
+    let zero = JsValue::from_f64(0.0);
+
+    let copy = || -> Result<JsValue, JsValue> {
+        let queue: &JsValue = queue.as_ref();
+        let source_origin = dictionary(&[("x", &zero), ("y", &zero)])?;
+        let source = dictionary(&[
+            ("source", image.as_ref()),
+            ("origin", &source_origin),
+            ("flipY", &JsValue::FALSE),
+        ])?;
+        let origin = dictionary(&[
+            ("x", &number(bounds.origin.x.0)),
+            ("y", &number(bounds.origin.y.0)),
+            ("z", &zero),
+        ])?;
+        let destination = dictionary(&[
+            ("texture", texture.as_ref()),
+            ("mipLevel", &zero),
+            ("origin", &origin),
+            ("aspect", &JsValue::from_str("all")),
+            ("premultipliedAlpha", &JsValue::FALSE),
+        ])?;
+        let size = dictionary(&[
+            ("width", &number(bounds.size.width.0)),
+            ("height", &number(bounds.size.height.0)),
+            ("depthOrArrayLayers", &JsValue::from_f64(1.0)),
+        ])?;
+        Reflect::get(queue, &JsValue::from_str("copyExternalImageToTexture"))?
+            .dyn_into::<js_sys::Function>()?
+            .call3(queue, &source, &destination, &size)
+    };
+    copy().map(|_| ()).map_err(|error| format!("{error:?}"))
 }
 
 #[cfg(all(test, not(target_family = "wasm")))]
@@ -1182,5 +1297,47 @@ mod tests {
             assert_ne!(mono_replacement.bounds.origin, mono_keeper.bounds.origin);
         }
         Ok(())
+    }
+
+    /// Astryx patch R78: a lost device copies no snapshot; a copy the browser refuses marks the
+    /// device lost and tells the page once, and no later copy is tried.
+    #[test]
+    fn a_refused_snapshot_copy_counts_as_a_lost_device() {
+        use std::sync::atomic::AtomicUsize;
+
+        let errors = DeviceErrorState::default();
+        let told = Arc::new(AtomicUsize::new(0));
+        errors.on_lost({
+            let told = told.clone();
+            move || {
+                told.fetch_add(1, Ordering::SeqCst);
+            }
+        });
+        let tries = AtomicUsize::new(0);
+        let copy = |result: Result<(), String>| {
+            let tries = &tries;
+            move || {
+                tries.fetch_add(1, Ordering::SeqCst);
+                result
+            }
+        };
+
+        assert!(copy_unless_lost(&errors, copy(Ok(()))));
+        assert!(!errors.device_lost());
+        assert!(!copy_unless_lost(
+            &errors,
+            copy(Err(
+                "TypeError: Failed to copy content from external image.".into()
+            ))
+        ));
+        assert!(errors.device_lost());
+        assert_eq!(told.load(Ordering::SeqCst), 1);
+        assert!(!copy_unless_lost(&errors, copy(Ok(()))));
+        assert_eq!(
+            tries.load(Ordering::SeqCst),
+            2,
+            "a lost device is not asked again"
+        );
+        assert_eq!(told.load(Ordering::SeqCst), 1);
     }
 }

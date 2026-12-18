@@ -36,7 +36,9 @@ pub struct DeviceErrorState {
 }
 
 impl DeviceErrorState {
-    fn install(device: &wgpu::Device) -> Arc<Self> {
+    /// `destroyed_is_lost`: Astryx patch R78, a loss the device reports as destroyed counts
+    /// too ([`Self::lost_with`]).
+    fn install(device: &wgpu::Device, destroyed_is_lost: bool) -> Arc<Self> {
         let errors = Arc::new(Self::default());
         device.set_device_lost_callback({
             let errors = Arc::clone(&errors);
@@ -48,9 +50,7 @@ impl DeviceErrorState {
                 log::warn!("wgpu device lost: reason={reason:?}, message={message}");
                 #[cfg(not(target_family = "wasm"))]
                 log::error!("wgpu device lost: reason={reason:?}, message={message}");
-                if reason != wgpu::DeviceLostReason::Destroyed {
-                    errors.mark_lost();
-                }
+                errors.lost_with(reason, destroyed_is_lost);
             }
         });
         device.on_uncaptured_error(Arc::new({
@@ -65,8 +65,19 @@ impl DeviceErrorState {
         self.lost.load(Ordering::Relaxed)
     }
 
+    /// A loss the device reported. One reported as destroyed is GPUI's own doing (a device it
+    /// destroyed or dropped) unless `destroyed_is_lost`. Astryx patch R78: the browser's WebGPU
+    /// device sets it, since GPUI never destroys that one (wgpu's drop of it is a no-op) and
+    /// Chrome reports a device it took away as destroyed (headless Chrome on GitHub's ubuntu
+    /// image of 2026-12-07: "Device was destroyed.", where it had said "unknown").
+    fn lost_with(&self, reason: wgpu::DeviceLostReason, destroyed_is_lost: bool) {
+        if reason != wgpu::DeviceLostReason::Destroyed || destroyed_is_lost {
+            self.mark_lost();
+        }
+    }
+
     /// Records a loss and runs the hook [`Self::on_lost`] left, once.
-    fn mark_lost(&self) {
+    pub(crate) fn mark_lost(&self) {
         self.lost.store(true, Ordering::Relaxed);
         let hook = self.on_lost.lock().take();
         if let Some(hook) = hook {
@@ -343,7 +354,7 @@ impl WgpuContext {
         dual_source_blending: bool,
         color_texture_format: TextureFormat,
     ) -> Self {
-        let errors = DeviceErrorState::install(&device);
+        let errors = DeviceErrorState::install(&device, false);
 
         log::info!(
             "Selected GPU adapter: {:?} ({:?})",
@@ -465,7 +476,7 @@ impl WgpuContext {
 
         let (device, queue, dual_source_blending, color_texture_format) =
             Self::create_device(&adapter).await?;
-        let errors = DeviceErrorState::install(&device);
+        let errors = DeviceErrorState::install(&device, backend == WgpuBackend::BrowserWebGpu);
         log::info!(
             "Browser graphics initialized: requested={preference:?}, selected={backend:?}, \
              adapter={:?}, limits={:?}, dual_source_blending={dual_source_blending}",
@@ -922,6 +933,39 @@ mod tests {
             2,
             "a hook left after the loss runs at once"
         );
+    }
+
+    /// Astryx patch R78: a device reported destroyed is lost only where GPUI never destroys it
+    /// (the browser's WebGPU device); there its hook runs once, as for any other loss.
+    #[test]
+    fn a_destroyed_device_is_lost_only_where_gpui_never_destroys_it() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let native = DeviceErrorState::default();
+        native.lost_with(wgpu::DeviceLostReason::Destroyed, false);
+        assert!(
+            !native.device_lost(),
+            "a native device GPUI destroyed is no loss"
+        );
+        native.lost_with(wgpu::DeviceLostReason::Unknown, false);
+        assert!(native.device_lost());
+
+        let browser = DeviceErrorState::default();
+        let runs = Arc::new(AtomicUsize::new(0));
+        browser.on_lost({
+            let runs = runs.clone();
+            move || {
+                runs.fetch_add(1, Ordering::SeqCst);
+            }
+        });
+        browser.lost_with(wgpu::DeviceLostReason::Destroyed, true);
+        browser.lost_with(wgpu::DeviceLostReason::Unknown, true);
+        assert!(
+            browser.device_lost(),
+            "the browser took its WebGPU device away"
+        );
+        assert_eq!(runs.load(Ordering::SeqCst), 1, "the page is told once");
     }
 
     #[test]
