@@ -59,6 +59,9 @@ mod unicode_props;
 mod viewport;
 #[cfg(target_family = "wasm")]
 pub mod web_files;
+/// Astryx patch R79: which browser wheel events are a mouse wheel's notches.
+#[cfg(any(target_family = "wasm", test))]
+mod wheel_notch;
 #[cfg(target_family = "wasm")]
 mod window;
 

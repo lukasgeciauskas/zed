@@ -155,6 +155,13 @@ const INVERSE_DELTA_OFFSET: f64 =
     INVERSE_DELTA_MAX_DURATION - INVERSE_DELTA_RAMP_START_PX * INVERSE_DELTA_SLOPE;
 /// `kEpsilon`.
 const CURVE_EPSILON: f64 = 0.01;
+/// Astryx patch R79: a wheel notch's glide outside a snap container lasts 9 frames at 60 Hz
+/// (150 ms), eased out.
+const GLIDE_DURATION: f64 = 9.;
+/// Its curve, `cubic-bezier(0.4, 0.8, 0.6, 1)`: it starts at twice its mean speed and comes to
+/// rest at its target. A retarget keeps the velocity through the first control point's height
+/// (`x1 * slope`), held at most 1 so a glide never runs past its target.
+const GLIDE_CURVE: (f64, f64, f64, f64) = (0.4, 0.8, 0.6, 1.);
 
 /// `ScrollOffsetAnimationCurve::ScrollType`, which picks the curve and its duration.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -166,6 +173,9 @@ pub(crate) enum CurveKind {
     /// `kMouseWheel` with `kInverseDelta` durations: wheel notches and the snap after a
     /// gesture.
     MouseWheel,
+    /// Astryx patch R79: a wheel's notches outside a snap container, eased out over a
+    /// constant 150 ms.
+    Glide,
 }
 
 fn maximum_dimension(delta: Point<f32>) -> f64 {
@@ -214,6 +224,7 @@ impl ScrollCurve {
                 .min(PROGRAMMATIC_MAX_DURATION * DURATION_DIVISOR),
             CurveKind::MouseWheel => (INVERSE_DELTA_OFFSET + delta * INVERSE_DELTA_SLOPE)
                 .clamp(INVERSE_DELTA_MIN_DURATION, INVERSE_DELTA_MAX_DURATION),
+            CurveKind::Glide => GLIDE_DURATION,
         };
         frames / DURATION_DIVISOR
     }
@@ -223,6 +234,11 @@ impl ScrollCurve {
         let (x1, y1, x2, y2) = match kind {
             CurveKind::Programmatic => PROGRAMMATIC_CURVE,
             CurveKind::Keyboard | CurveKind::MouseWheel => EASE_IN_OUT,
+            CurveKind::Glide => {
+                let (x1, y1, x2, y2) = GLIDE_CURVE;
+                let y1 = slope.map_or(y1, |slope| (x1 * slope).clamp(0., 1.));
+                return Bezier::new(x1, y1, x2, y2);
+            }
         };
         match slope {
             // `EaseInOutWithInitialSlope`.
@@ -442,6 +458,8 @@ pub(crate) enum MotionKind {
     Keyboard,
     /// A wheel's notches in a snap container, aimed at their snap position.
     Wheel,
+    /// Astryx patch R79: a wheel's notches elsewhere, gliding to where they would have jumped.
+    Glide,
     /// The snap at the end of a gesture or a scrollbar drag.
     GestureSnap,
     /// A fling aimed at its snap position.
@@ -654,6 +672,7 @@ impl ScrollMotion {
                 MotionKind::Wheel | MotionKind::GestureSnap | MotionKind::Fling => {
                     CurveKind::MouseWheel
                 }
+                MotionKind::Glide => CurveKind::Glide,
             };
             animation.curve = Curve::Offset(ScrollCurve::new(kind, current, target));
             animation.start = Some(now);
@@ -799,7 +818,8 @@ impl ScrollMotion {
     /// A scroll event this scroller takes: `delta` is how far it asks the scroll position to
     /// move, `serial` the window's gesture. A user's scroll stops the animations of scripts
     /// and keys; in a snap container a wheel's notch aims at its snap position, and momentum
-    /// aims at the snap position it predicts (`SnapFlingController`).
+    /// aims at the snap position it predicts (`SnapFlingController`). Elsewhere a `notch`
+    /// glides (Astryx patch R79).
     #[allow(clippy::too_many_arguments)]
     pub fn user_scroll(
         &mut self,
@@ -808,6 +828,7 @@ impl ScrollMotion {
         max: Point<f32>,
         delta: Point<f32>,
         precise: bool,
+        notch: bool,
         phase: crate::TouchPhase,
         serial: Option<u64>,
     ) -> InputOutcome {
@@ -861,8 +882,41 @@ impl ScrollMotion {
             }
             return InputOutcome::Consumed(Some(target));
         }
+        // Astryx patch R79: a wheel's notch glides to where it would have jumped (its delta from
+        // the running glide's target, held in the range), eased out over 150 ms, as browsers
+        // smooth a wheel for their own pages; a notch during the glide extends it. Where motion
+        // is reduced it jumps, as before.
+        if notch && self.animates(true) {
+            let gliding = self.animation_kind() == Some(MotionKind::Glide);
+            let base = match self.animation {
+                Some(animation) if gliding => animation.target(),
+                _ => current,
+            };
+            let target = clamp_position(base + delta, max);
+            if target == base {
+                // At its end: a running glide keeps it (it is latched here); otherwise it
+                // goes on as a jump would, to a scrolling ancestor.
+                return if gliding {
+                    InputOutcome::Consumed(None)
+                } else {
+                    InputOutcome::Apply(None)
+                };
+            }
+            if gliding {
+                self.retarget(MotionKind::Glide, Some(now), target, None);
+            } else {
+                // From the event's time, so the frame after it moves already.
+                self.animation = Some(Animation {
+                    kind: MotionKind::Glide,
+                    curve: Curve::Offset(ScrollCurve::new(CurveKind::Glide, current, target)),
+                    start: Some(now),
+                    targets: None,
+                });
+            }
+            return InputOutcome::Consumed(None);
+        }
         if intended != current {
-            // A user's scroll stops a script's, a key's or a snap's animation.
+            // A user's scroll stops a script's, a key's, a snap's or a glide's animation.
             self.animation = None;
         }
         if snapping && precise {
@@ -1062,9 +1116,14 @@ impl ScrollMotion {
             direction.x * length(self.viewport.width, max.x),
             direction.y * length(self.viewport.height, max.y),
         );
-        // `DesiredTargetOffset`: a key during a key's animation goes on from its target.
+        // `DesiredTargetOffset`: a key during a key's animation, or a wheel's glide (Astryx
+        // patch R79), goes on from its target.
         let base = match self.animation {
-            Some(animation) if animation.kind == MotionKind::Keyboard => animation.target(),
+            Some(animation)
+                if matches!(animation.kind, MotionKind::Keyboard | MotionKind::Glide) =>
+            {
+                animation.target()
+            }
             _ => current,
         };
         let target = clamp_position(base + delta, max);
@@ -1214,5 +1273,222 @@ mod tests {
         let mut gesture = SnapGesture::default();
         predict_fling(&mut gesture, point(0., 30.));
         assert_eq!(predict_fling(&mut gesture, point(0., 40.)), None);
+    }
+
+    /// Astryx patch R79: a wheel driven frame by frame at `hz`: a notch of `step` px at each
+    /// of `notches` (seconds), in a range of `max`; the position each frame draws, from the
+    /// frame after the first notch until the motion stops (and at least `until` seconds).
+    fn glide(hz: f64, notches: &[(f64, f32)], max: f32, until: f64) -> Vec<f32> {
+        let start = Instant::now();
+        let at = |seconds: f64| start + std::time::Duration::from_secs_f64(seconds);
+        let mut motion = ScrollMotion::default();
+        let mut position = 0f32;
+        let mut frames = Vec::new();
+        let mut pending = notches.iter().copied().peekable();
+        let mut frame = 0u32;
+        loop {
+            let t = f64::from(frame) / hz;
+            while let Some(&(when, step)) = pending.peek()
+                && when <= t
+            {
+                pending.next();
+                let outcome = motion.user_scroll(
+                    at(when),
+                    point(0., position),
+                    point(0., max),
+                    point(0., step),
+                    false,
+                    true,
+                    crate::TouchPhase::Moved,
+                    None,
+                );
+                if let InputOutcome::Apply(_) = outcome {
+                    position = (position + step).clamp(0., max);
+                }
+            }
+            if let Some(moved) = motion.tick(at(t), point(0., position)) {
+                position = moved.y;
+            }
+            if frame > 0 || notches.first().is_some_and(|&(when, _)| when < t) {
+                frames.push(position);
+            }
+            frame += 1;
+            if pending.peek().is_none() && !motion.is_animating() && t >= until {
+                return frames;
+            }
+            assert!(frame < 100_000, "the glide never ends");
+        }
+    }
+
+    fn frame_steps(frames: &[f32]) -> Vec<f32> {
+        frames.windows(2).map(|pair| pair[1] - pair[0]).collect()
+    }
+
+    #[test]
+    fn a_notch_glides_to_its_target_in_150_ms_eased_out() {
+        let frames = glide(200., &[(0., 100.)], 1000., 0.);
+        assert_eq!(
+            *frames.last().unwrap(),
+            100.,
+            "it ends where the jump would have"
+        );
+        // 150 ms at 200 Hz: 30 frames, the first already moving.
+        assert!(frames[0] > 0., "{frames:?}");
+        assert!((29..=31).contains(&frames.len()), "{} frames", frames.len());
+        let steps = frame_steps(&frames);
+        assert!(steps.iter().all(|&step| step >= 0.), "{steps:?}");
+        // Eased out: fastest at the start, slowest at the end.
+        assert!(frames[0] > steps[steps.len() - 1] * 4., "{frames:?}");
+        // Never more than a quarter of the notch in one frame, at 60 Hz either.
+        let at_60 = glide(60., &[(0., 100.)], 1000., 0.);
+        let mut all = vec![at_60[0]];
+        all.extend(frame_steps(&at_60));
+        assert!(all.iter().all(|&step| step <= 25.), "{all:?}");
+        assert_eq!(*at_60.last().unwrap(), 100.);
+    }
+
+    #[test]
+    fn notches_at_a_persons_pace_glide_on_every_frame() {
+        for gap in [0.05, 0.065, 0.08] {
+            let notches: Vec<_> = (0..12).map(|i| (f64::from(i) * gap, 100.)).collect();
+            let frames = glide(200., &notches, 100_000., 0.);
+            assert_eq!(*frames.last().unwrap(), 1200., "gap {gap}");
+            let steps = frame_steps(&frames);
+            let moved = steps.iter().filter(|&&step| step > 0.).count();
+            assert!(
+                moved as f64 >= 0.9 * steps.len() as f64,
+                "gap {gap}: {moved} of {} frames moved",
+                steps.len()
+            );
+            assert!(
+                steps.iter().all(|&step| (0. ..=25.).contains(&step)),
+                "gap {gap}: {steps:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_glide_ends_where_the_jumps_end() {
+        // Down to the end, past it, back up and past the start: each notch clamped as a jump.
+        let pattern = [
+            100., 100., 100., 100., -100., 100., -100., -100., -100., -100., -100.,
+        ];
+        let notches: Vec<_> = pattern
+            .iter()
+            .enumerate()
+            .map(|(i, &step)| (i as f64 * 0.06, step))
+            .collect();
+        let mut jumped = 0f32;
+        let mut ends = Vec::new();
+        for &(_, step) in &notches {
+            jumped = (jumped + step).clamp(0., 250.);
+            ends.push(jumped);
+        }
+        let frames = glide(200., &notches, 250., 0.);
+        assert_eq!(*frames.last().unwrap(), jumped);
+        assert!(
+            frames
+                .iter()
+                .all(|&position| (0. ..=250.).contains(&position))
+        );
+        // Slow notches too: each glide finished before the next.
+        let slow: Vec<_> = notches
+            .iter()
+            .map(|&(when, step)| (when * 10., step))
+            .collect();
+        assert_eq!(*glide(200., &slow, 250., 0.).last().unwrap(), jumped);
+    }
+
+    #[test]
+    fn at_its_end_a_notch_chains_unless_a_glide_runs() {
+        let now = Instant::now();
+        let mut motion = ScrollMotion::default();
+        let notch = |motion: &mut ScrollMotion, current: f32, step: f32| {
+            motion.user_scroll(
+                now,
+                point(0., current),
+                point(0., 100.),
+                point(0., step),
+                false,
+                true,
+                crate::TouchPhase::Moved,
+                None,
+            )
+        };
+        assert_eq!(notch(&mut motion, 100., 100.), InputOutcome::Apply(None));
+        assert_eq!(notch(&mut motion, 50., 100.), InputOutcome::Consumed(None));
+        assert_eq!(motion.animation_target(), Some(point(0., 100.)));
+        assert_eq!(
+            notch(&mut motion, 60., 100.),
+            InputOutcome::Consumed(None),
+            "latched to the glide"
+        );
+    }
+
+    #[test]
+    fn precise_input_and_reduced_motion_apply_at_once() {
+        let now = Instant::now();
+        let scroll = |motion: &mut ScrollMotion, precise: bool, notch: bool| {
+            motion.user_scroll(
+                now,
+                point(0., 0.),
+                point(0., 1000.),
+                point(0., 100.),
+                precise,
+                notch,
+                crate::TouchPhase::Moved,
+                None,
+            )
+        };
+        let mut motion = ScrollMotion::default();
+        assert_eq!(scroll(&mut motion, true, false), InputOutcome::Apply(None));
+        assert!(!motion.is_animating());
+        // A line delta that is no notch (a high-resolution wheel's part of one) jumps too.
+        assert_eq!(scroll(&mut motion, false, false), InputOutcome::Apply(None));
+        // A precise scroll takes over from a glide.
+        assert_eq!(
+            scroll(&mut motion, false, true),
+            InputOutcome::Consumed(None)
+        );
+        assert!(motion.is_animating());
+        assert_eq!(scroll(&mut motion, true, false), InputOutcome::Apply(None));
+        assert!(!motion.is_animating());
+
+        let mut reduced = ScrollMotion {
+            reduce_motion: true,
+            ..ScrollMotion::default()
+        };
+        assert_eq!(scroll(&mut reduced, false, true), InputOutcome::Apply(None));
+        assert!(!reduced.is_animating());
+    }
+
+    #[test]
+    fn a_key_during_a_glide_goes_on_from_its_target() {
+        let now = Instant::now();
+        let mut motion = ScrollMotion::default();
+        motion.user_scroll(
+            now,
+            point(0., 0.),
+            point(0., 1000.),
+            point(0., 100.),
+            false,
+            true,
+            crate::TouchPhase::Moved,
+            None,
+        );
+        let jumped = motion.keyboard(
+            point(0., 30.),
+            point(0., 1000.),
+            KeyStep::Line,
+            point(0., 1.),
+            false,
+        );
+        assert_eq!(
+            jumped,
+            Some(Some(point(
+                0.,
+                100. + super::super::scroll_snap::PIXELS_PER_LINE_STEP
+            )))
+        );
     }
 }

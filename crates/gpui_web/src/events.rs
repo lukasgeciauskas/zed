@@ -792,12 +792,30 @@ impl WebWindowInner {
             current_state.modifiers = modifiers;
         }
 
+        // Astryx patch R79: a mouse wheel's notch glides in a scroller; its delta stays as the
+        // browser gave it.
+        let legacy = |name: &str| {
+            js_sys::Reflect::get(event, &JsValue::from_str(name))
+                .ok()
+                .and_then(|value| value.as_f64())
+        };
+        let source = if crate::wheel_notch::is_wheel_notch(
+            delta_mode,
+            (event.delta_x(), event.delta_y()),
+            (legacy("wheelDeltaX"), legacy("wheelDeltaY")),
+            this.is_mac,
+        ) {
+            ScrollSource::Wheel
+        } else {
+            ScrollSource::Pointer
+        };
+
         this.dispatch_input(PlatformInput::Scroll(ScrollEvent {
             position,
             delta,
             modifiers,
             touch_phase: TouchPhase::Moved,
-            source: ScrollSource::Pointer,
+            source,
         }))
     }
 
