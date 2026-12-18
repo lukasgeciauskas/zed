@@ -552,6 +552,10 @@ pub(crate) struct ScrollMotion {
     pub viewport: crate::Size<f32>,
     /// When the last frame ticked: the time a retarget between frames counts from.
     last_tick: Option<Instant>,
+    /// Astryx patch R79: the most a glide moves the scroller in one frame (a quarter of its last
+    /// notch), and where its last frame left the scroller.
+    glide_cap: f32,
+    glide_last: Option<Point<f32>>,
 }
 
 impl std::fmt::Debug for ScrollMotion {
@@ -683,11 +687,37 @@ impl ScrollMotion {
             .start
             .map(|start| now.saturating_duration_since(start).as_secs_f64())
             .unwrap_or(0.);
-        let (position, finished) = match &mut animation.curve {
+        let (mut position, mut finished) = match &mut animation.curve {
             Curve::Offset(curve) => (curve.value(elapsed), elapsed >= curve.duration()),
             Curve::Fling(curve) => curve.advance(elapsed),
             Curve::Pending(target) => (*target, true),
         };
+        if animation.kind == MotionKind::Glide {
+            // Astryx patch R79: a long frame moves the scroller no more than a quarter of a
+            // notch; the rest goes to the frames after, and the glide ends at its target. One
+            // that finds the scroller elsewhere than it left it (its range shrank under it, so
+            // the frame held it) stops there.
+            if self
+                .glide_last
+                .is_some_and(|last| maximum_dimension(current - last).abs() > 0.5)
+            {
+                self.animation = None;
+                self.glide_last = None;
+                return None;
+            }
+            let target = animation.target();
+            let step = position - current;
+            let longest = maximum_dimension(step).abs() as f32;
+            if longest > self.glide_cap && self.glide_cap > 0. {
+                let scale = self.glide_cap / longest;
+                position = point(current.x + step.x * scale, current.y + step.y * scale);
+            }
+            finished = maximum_dimension(target - position).abs() < CURVE_EPSILON;
+            if finished {
+                position = target;
+            }
+            self.glide_last = (!finished).then_some(position);
+        }
         if finished {
             let targets = animation.targets;
             self.animation = None;
@@ -904,10 +934,12 @@ impl ScrollMotion {
                     InputOutcome::Apply(None)
                 };
             }
+            self.glide_cap = maximum_dimension(delta).abs() as f32 / 4.;
             if gliding {
                 self.retarget(MotionKind::Glide, Some(now), target, None);
             } else {
                 // From the event's time, so the frame after it moves already.
+                self.glide_last = None;
                 self.animation = Some(Animation {
                     kind: MotionKind::Glide,
                     curve: Curve::Offset(ScrollCurve::new(CurveKind::Glide, current, target)),
@@ -1517,5 +1549,46 @@ mod tests {
                 100. + super::super::scroll_snap::PIXELS_PER_LINE_STEP
             )))
         );
+    }
+
+    #[test]
+    fn a_long_frame_moves_a_glide_a_quarter_notch_at_most() {
+        // A notch every 60 ms, frames 40 ms apart (25 Hz): the curve asks for more than a
+        // quarter notch a frame; the rest carries over, and it ends where the jumps end.
+        let notches: Vec<_> = (0..6).map(|i| (f64::from(i) * 0.06, 100.)).collect();
+        for hz in [25., 30., 60.] {
+            let frames = glide(hz, &notches, 100_000., 0.);
+            assert_eq!(*frames.last().unwrap(), 600., "{hz} Hz");
+            let mut all = vec![frames[0]];
+            all.extend(frame_steps(&frames));
+            assert!(
+                all.iter().all(|&step| (0. ..=25.0001).contains(&step)),
+                "{hz} Hz: {all:?}"
+            );
+            // It moves on every frame until it arrives.
+            assert!(all.iter().all(|&step| step > 0.), "{hz} Hz: {all:?}");
+        }
+    }
+
+    #[test]
+    fn a_glide_stops_where_its_range_holds_it() {
+        let now = Instant::now();
+        let at = |ms: u64| now + std::time::Duration::from_millis(ms);
+        let mut motion = ScrollMotion::default();
+        motion.user_scroll(
+            now,
+            point(0., 0.),
+            point(0., 1000.),
+            point(0., 100.),
+            false,
+            true,
+            crate::TouchPhase::Moved,
+            None,
+        );
+        let first = motion.tick(at(20), point(0., 0.)).unwrap();
+        assert!(first.y > 0.);
+        // The frame held it short of where the glide left it (its range shrank): it stops.
+        assert_eq!(motion.tick(at(25), point(0., first.y - 10.)), None);
+        assert!(!motion.is_animating());
     }
 }
