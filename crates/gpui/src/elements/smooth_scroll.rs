@@ -160,7 +160,9 @@ const CURVE_EPSILON: f64 = 0.01;
 const GLIDE_DURATION: f64 = 9.;
 /// Its curve, `cubic-bezier(0.4, 0.8, 0.6, 1)`: it starts at twice its mean speed and comes to
 /// rest at its target. A retarget keeps the velocity through the first control point's height
-/// (`x1 * slope`), held at most 1 so a glide never runs past its target.
+/// (`x1 * slope`), held at most 1 so a glide never runs past its target, and at least `x1`: a
+/// segment starts no slower than its mean speed, so a notch that turns the glide around moves
+/// the page the other way in the next frame (as Chromium restarts a reversed wheel animation).
 const GLIDE_CURVE: (f64, f64, f64, f64) = (0.4, 0.8, 0.6, 1.);
 
 /// `ScrollOffsetAnimationCurve::ScrollType`, which picks the curve and its duration.
@@ -236,7 +238,7 @@ impl ScrollCurve {
             CurveKind::Keyboard | CurveKind::MouseWheel => EASE_IN_OUT,
             CurveKind::Glide => {
                 let (x1, y1, x2, y2) = GLIDE_CURVE;
-                let y1 = slope.map_or(y1, |slope| (x1 * slope).clamp(0., 1.));
+                let y1 = slope.map_or(y1, |slope| (x1 * slope).clamp(x1, 1.));
                 return Bezier::new(x1, y1, x2, y2);
             }
         };
@@ -1354,7 +1356,8 @@ mod tests {
             let frames = glide(200., &notches, 100_000., 0.);
             assert_eq!(*frames.last().unwrap(), 1200., "gap {gap}");
             let steps = frame_steps(&frames);
-            let moved = steps.iter().filter(|&&step| step > 0.).count();
+            // Moved: half a pixel or more, as LAM ASM's wheel suite counts it.
+            let moved = steps.iter().filter(|&&step| step >= 0.5).count();
             assert!(
                 moved as f64 >= 0.9 * steps.len() as f64,
                 "gap {gap}: {moved} of {} frames moved",
@@ -1365,6 +1368,30 @@ mod tests {
                 "gap {gap}: {steps:?}"
             );
         }
+    }
+
+    #[test]
+    fn a_notch_that_turns_the_glide_around_moves_back_at_once() {
+        // Three notches down and three up, a notch every 60 ms, again and again (LAM ASM's wheel
+        // suite on a short page): the page moves on 90% of the frames while the wheel turns.
+        let notches: Vec<_> = (0..36)
+            .map(|i| {
+                (
+                    f64::from(i) * 0.06,
+                    if (i / 3) % 2 == 0 { 100. } else { -100. },
+                )
+            })
+            .collect();
+        let frames = glide(200., &notches, 1000., 0.);
+        assert_eq!(*frames.last().unwrap(), 0.);
+        let during = &frame_steps(&frames)[..(35. * 0.06 * 200.) as usize];
+        let moved = during.iter().filter(|step| step.abs() >= 0.5).count();
+        assert!(
+            moved as f64 >= 0.9 * during.len() as f64,
+            "{moved} of {} frames moved",
+            during.len()
+        );
+        assert!(during.iter().all(|step| step.abs() <= 25.), "{during:?}");
     }
 
     #[test]
