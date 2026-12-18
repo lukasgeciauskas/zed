@@ -552,12 +552,6 @@ pub enum ScrollSource {
     /// A pan of a finger on a touchscreen, recognized by GPUI, including the
     /// momentum GPUI synthesizes after the finger lifts.
     Touch,
-    /// Astryx patch R79: a mouse wheel's notch, from a wheel that clicks: Windows'
-    /// `WM_MOUSEWHEEL` in whole notches, or a browser's wheel event in lines or pages, or in
-    /// pixels where Chromium marks it a notch. Its delta is what the platform reports, as for
-    /// [`Self::Pointer`], and an element that counts notches still gets one event each; a
-    /// scroller glides over it instead of jumping (unless motion is reduced).
-    Wheel,
 }
 
 impl Sealed for ScrollEvent {}

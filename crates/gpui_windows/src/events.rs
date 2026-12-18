@@ -591,7 +591,6 @@ impl WindowsWindowInner {
 
         let wheel_distance =
             (wparam.signed_hiword() as f32 / WHEEL_DELTA as f32) * wheel_scroll_amount as f32;
-        let source = wheel_source(wparam.signed_hiword());
         let mut cursor_point = POINT {
             x: lparam.signed_loword().into(),
             y: lparam.signed_hiword().into(),
@@ -611,7 +610,7 @@ impl WindowsWindowInner {
             }),
             modifiers,
             touch_phase: TouchPhase::Moved,
-            source,
+            source: ScrollSource::Pointer,
         });
         let handled = !func(input).propagate;
         self.state.callbacks.input.set(Some(func));
@@ -637,7 +636,6 @@ impl WindowsWindowInner {
 
         let wheel_distance =
             (-wparam.signed_hiword() as f32 / WHEEL_DELTA as f32) * wheel_scroll_chars as f32;
-        let source = wheel_source(wparam.signed_hiword());
         let mut cursor_point = POINT {
             x: lparam.signed_loword().into(),
             y: lparam.signed_hiword().into(),
@@ -651,7 +649,7 @@ impl WindowsWindowInner {
             }),
             modifiers: current_modifiers(),
             touch_phase: TouchPhase::Moved,
-            source,
+            source: ScrollSource::Pointer,
         });
         let handled = !func(event).propagate;
         self.state.callbacks.input.set(Some(func));
@@ -1972,31 +1970,5 @@ impl TouchIds {
 
     fn end(&mut self, pointer_id: u32) -> Option<TouchId> {
         self.active.remove(&pointer_id)
-    }
-}
-
-/// Astryx patch R79: a whole number of notches (`WHEEL_DELTA` each) is a wheel that clicks,
-/// [`ScrollSource::Wheel`], which a scroller glides over; a part of one (a high-resolution or
-/// free-spinning wheel, an older touchpad's driver) is applied at once, as before.
-fn wheel_source(wheel_delta: i16) -> ScrollSource {
-    if wheel_delta != 0 && i32::from(wheel_delta) % WHEEL_DELTA as i32 == 0 {
-        ScrollSource::Wheel
-    } else {
-        ScrollSource::Pointer
-    }
-}
-
-#[cfg(test)]
-mod wheel_source_tests {
-    use super::wheel_source;
-    use gpui::ScrollSource;
-
-    #[test]
-    fn whole_notches_are_a_wheel_and_parts_of_one_a_pointer() {
-        assert_eq!(wheel_source(120), ScrollSource::Wheel);
-        assert_eq!(wheel_source(-240), ScrollSource::Wheel);
-        assert_eq!(wheel_source(30), ScrollSource::Pointer);
-        assert_eq!(wheel_source(-8), ScrollSource::Pointer);
-        assert_eq!(wheel_source(0), ScrollSource::Pointer);
     }
 }
