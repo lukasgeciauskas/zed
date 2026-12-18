@@ -83,11 +83,31 @@ fn probe_readback() -> bool {
     let Ok(canvas) = web_sys::OffscreenCanvas::new(2, 1) else {
         return true;
     };
-    let Some(context) = canvas.get_context("2d").ok().flatten().and_then(|context| {
-        context
-            .dyn_into::<web_sys::OffscreenCanvasRenderingContext2d>()
-            .ok()
-    }) else {
+    // Astryx patch R80: a canvas made to be read back (`willReadFrequently`), as the glyph
+    // canvas is: the default one draws on the GPU, and its first readback (here, before the
+    // first frame) waited for the browser to start GPU drawing for 2D canvases and copy the
+    // pixel back, 50-90 ms on the main thread. A fingerprinting protection randomizes what
+    // `getImageData` gives on either kind, so the answer is the same.
+    let options = js_sys::Object::new();
+    if js_sys::Reflect::set(
+        &options,
+        &"willReadFrequently".into(),
+        &wasm_bindgen::JsValue::TRUE,
+    )
+    .is_err()
+    {
+        return true;
+    }
+    let Some(context) = canvas
+        .get_context_with_context_options("2d", &options)
+        .ok()
+        .flatten()
+        .and_then(|context| {
+            context
+                .dyn_into::<web_sys::OffscreenCanvasRenderingContext2d>()
+                .ok()
+        })
+    else {
         return true;
     };
     context.set_fill_style_str("black");
