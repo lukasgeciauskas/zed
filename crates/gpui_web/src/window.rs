@@ -68,6 +68,9 @@ pub(crate) struct WebWindowInner {
     pub(crate) viewport: RefCell<WebViewport>,
     pub(crate) has_device_pixel_support: bool,
     pub(crate) is_mac: bool,
+    /// Astryx patch R79: whether a wheel event in pixels can be a mouse wheel's notch: in
+    /// Chromium off macOS (`crate::wheel_notch`).
+    pub(crate) pixel_wheel_notches: bool,
     pub(crate) touch_input: bool,
     pub(crate) state: RefCell<WebWindowMutableState>,
     pub(crate) callbacks: RefCell<WebWindowCallbacks>,
@@ -237,6 +240,13 @@ impl WebWindow {
         };
 
         let is_mac = is_mac_platform(&browser_window);
+        // Chromium alone has `navigator.userAgentData`.
+        let pixel_wheel_notches = !is_mac
+            && js_sys::Reflect::has(
+                &browser_window.navigator(),
+                &JsValue::from_str("userAgentData"),
+            )
+            .unwrap_or(false);
 
         let inner = Rc::new(WebWindowInner {
             browser_window,
@@ -249,6 +259,7 @@ impl WebWindow {
             viewport: RefCell::new(viewport),
             has_device_pixel_support,
             is_mac,
+            pixel_wheel_notches,
             touch_input,
             state: RefCell::new(mutable_state),
             callbacks: RefCell::new(WebWindowCallbacks::default()),

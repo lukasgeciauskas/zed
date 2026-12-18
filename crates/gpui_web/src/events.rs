@@ -803,7 +803,7 @@ impl WebWindowInner {
             delta_mode,
             (event.delta_x(), event.delta_y()),
             (legacy("wheelDeltaX"), legacy("wheelDeltaY")),
-            this.is_mac,
+            this.pixel_wheel_notches,
         ) {
             ScrollSource::Wheel
         } else {
