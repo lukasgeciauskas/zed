@@ -4770,6 +4770,28 @@ impl Interactivity {
                                 return;
                             }
                             InputOutcome::Apply(held) => constrain = held,
+                            InputOutcome::Pass => {
+                                // Astryx patch R79: a notch this scroller cannot use goes on to
+                                // its parent at once, its glide running or not: a latch here
+                                // lets go, unless the scroller contains the scroll that way.
+                                if mine && let Some(gesture) = window.scroll_gesture.as_mut() {
+                                    gesture.target = None;
+                                }
+                                let held = max.is_some_and(|max| {
+                                    (contain.y
+                                        && overflow.y == Overflow::Scroll
+                                        && max.y > px(0.)
+                                        && !delta_y.is_zero())
+                                        || (contain.x
+                                            && overflow.x == Overflow::Scroll
+                                            && max.x > px(0.)
+                                            && !delta_x.is_zero())
+                                });
+                                if held {
+                                    cx.stop_propagation();
+                                }
+                                return;
+                            }
                         }
                     }
 
@@ -4815,9 +4837,13 @@ impl Interactivity {
                         }
                         cx.stop_propagation();
                         cx.notify(current_view);
-                    } else if mine {
+                    } else if mine && !notch {
                         cx.stop_propagation();
                     } else if let Some(max) = max {
+                        // Astryx patch R79: a notch a latched scroller cannot use goes on.
+                        if mine && let Some(gesture) = window.scroll_gesture.as_mut() {
+                            gesture.target = None;
+                        }
                         let held_y = contain.y
                             && overflow.y == Overflow::Scroll
                             && max.y > px(0.)
@@ -7784,6 +7810,98 @@ mod tests {
         frames(cx, 40);
         assert_eq!(outer.offset().y, px(-200.));
         assert_eq!(inner.offset().y, px(0.), "the nested scroller never moved");
+    }
+
+    /// Astryx patch R79: a notch over a nested scroller that cannot use it (it has no range, or
+    /// it is at its end) goes on to the parent at once, glide or not, as a jump did.
+    #[gpui::test]
+    fn a_notch_a_nested_scroller_cannot_use_goes_to_the_parent(cx: &mut TestAppContext) {
+        use crate::{
+            Context, IntoElement, Modifiers, ParentElement as _, PlatformInput, Render,
+            ScrollDelta, ScrollEvent, ScrollHandle, ScrollSource, Styled as _, TouchPhase, Window,
+            point, px,
+        };
+        use std::time::Duration;
+
+        struct Nested {
+            outer: ScrollHandle,
+            inner: ScrollHandle,
+            inner_content: f32,
+        }
+
+        impl Render for Nested {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                div()
+                    .id("outer")
+                    .size(px(200.))
+                    .overflow_y_scroll()
+                    .track_scroll(&self.outer)
+                    .child(
+                        div()
+                            .id("inner")
+                            .w_full()
+                            .h(px(150.))
+                            .overflow_y_scroll()
+                            .track_scroll(&self.inner)
+                            .child(div().w_full().h(px(self.inner_content))),
+                    )
+                    .child(div().w_full().h(px(3000.)))
+            }
+        }
+
+        for inner_content in [100., 250.] {
+            let outer = ScrollHandle::new();
+            let inner = ScrollHandle::new();
+            let window: AnyWindowHandle = cx
+                .add_window({
+                    let (outer, inner) = (outer.clone(), inner.clone());
+                    move |_, _| Nested {
+                        outer,
+                        inner,
+                        inner_content,
+                    }
+                })
+                .into();
+            let notch = |cx: &mut TestAppContext| {
+                cx.update_window(window, |_, window, cx| {
+                    window.draw(cx).clear(cx);
+                    window.dispatch_event(
+                        PlatformInput::Scroll(ScrollEvent {
+                            position: point(px(50.), px(10.)),
+                            delta: ScrollDelta::Pixels(point(px(0.), px(-100.))),
+                            modifiers: Modifiers::default(),
+                            touch_phase: TouchPhase::Moved,
+                            source: ScrollSource::Wheel,
+                        }),
+                        cx,
+                    );
+                })
+                .unwrap();
+            };
+            let frames = |cx: &mut TestAppContext, count: usize| {
+                for _ in 0..count {
+                    cx.background_executor
+                        .advance_clock(Duration::from_millis(5));
+                    cx.update_window(window, |_, window, cx| window.draw(cx).clear(cx))
+                        .unwrap();
+                }
+            };
+            // Notches 10 ms apart over the inner scroller (the extent probe of LAM ASM's
+            // wheel suite), the pointer kept at the top: the inner one takes what it can, the
+            // parent the rest, as jumps did.
+            for _ in 0..8 {
+                notch(cx);
+                frames(cx, 2);
+            }
+            frames(cx, 200);
+            let inner_max = (inner_content - 150.).max(0.);
+            assert_eq!(inner.offset().y, px(-inner_max), "inner {inner_content}");
+            assert!(
+                outer.offset().y <= px(-(800. - inner_max) + 1.),
+                "the parent took the rest (inner {inner_content}): {:?}",
+                outer.offset().y
+            );
+        }
     }
 
     /// Astryx patch R55: where Ctrl+wheel is the platform's zoom (a browser), a scroller

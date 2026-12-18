@@ -782,6 +782,9 @@ pub(crate) enum InputOutcome {
     ),
     /// Handled here: the event stops, and the scroller moves to this position if any.
     Consumed(Option<Point<f32>>),
+    /// Astryx patch R79: a wheel's notch this scroller cannot use (it is at its end that way, or
+    /// has no range): it goes on to the parent at once, glide or not.
+    Pass,
 }
 
 fn clamp_position(position: Point<f32>, max: Point<f32>) -> Point<f32> {
@@ -926,13 +929,9 @@ impl ScrollMotion {
             };
             let target = clamp_position(base + delta, max);
             if target == base {
-                // At its end: a running glide keeps it (it is latched here); otherwise it
-                // goes on as a jump would, to a scrolling ancestor.
-                return if gliding {
-                    InputOutcome::Consumed(None)
-                } else {
-                    InputOutcome::Apply(None)
-                };
+                // At its end that way (or no range): the notch goes on to a scrolling ancestor at
+                // once, as a jump's did, even while this scroller's glide still runs.
+                return InputOutcome::Pass;
             }
             self.glide_cap = maximum_dimension(delta).abs() as f32 / 4.;
             if gliding {
@@ -1459,7 +1458,7 @@ mod tests {
     }
 
     #[test]
-    fn at_its_end_a_notch_chains_unless_a_glide_runs() {
+    fn at_its_end_a_notch_goes_to_the_parent_glide_or_not() {
         let now = Instant::now();
         let mut motion = ScrollMotion::default();
         let notch = |motion: &mut ScrollMotion, current: f32, step: f32| {
@@ -1474,13 +1473,18 @@ mod tests {
                 None,
             )
         };
-        assert_eq!(notch(&mut motion, 100., 100.), InputOutcome::Apply(None));
+        assert_eq!(notch(&mut motion, 100., 100.), InputOutcome::Pass);
         assert_eq!(notch(&mut motion, 50., 100.), InputOutcome::Consumed(None));
         assert_eq!(motion.animation_target(), Some(point(0., 100.)));
         assert_eq!(
             notch(&mut motion, 60., 100.),
-            InputOutcome::Consumed(None),
-            "latched to the glide"
+            InputOutcome::Pass,
+            "its glide cannot go further: the parent's"
+        );
+        assert_eq!(
+            motion.animation_target(),
+            Some(point(0., 100.)),
+            "the glide runs on"
         );
     }
 
