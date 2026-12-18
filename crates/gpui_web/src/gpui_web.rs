@@ -10,6 +10,9 @@ pub use canvas_fallback::CanvasFontFallback;
 
 #[cfg(target_family = "wasm")]
 mod a11y;
+/// Astryx patch R81: the canvas's device-pixel size under an emulated ratio.
+#[cfg(any(target_family = "wasm", test))]
+mod canvas_size;
 #[cfg(any(target_family = "wasm", test))]
 mod a11y_map;
 /// Astryx patch R59: text shaped and drawn by the browser (the `browser-text` feature).

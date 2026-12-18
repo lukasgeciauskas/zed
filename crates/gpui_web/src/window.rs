@@ -336,8 +336,14 @@ impl WebWindow {
                         .device_pixel_content_box_size()
                         .get(0)
                         .unchecked_into();
-                    let pw = size.inline_size() as u32;
-                    let ph = size.block_size() as u32;
+                    // Astryx patch R81: Chrome's device emulation reports this box in CSS
+                    // pixels; the content rect times the ratio is the size then.
+                    let rect = entry.content_rect();
+                    let (pw, ph) = crate::canvas_size::device_pixel_size(
+                        (size.inline_size() as u32, size.block_size() as u32),
+                        (rect.width(), rect.height()),
+                        dpr,
+                    );
                     let lw = pw as f64 / dpr;
                     let lh = ph as f64 / dpr;
                     (pw, ph, lw as f32, lh as f32)
