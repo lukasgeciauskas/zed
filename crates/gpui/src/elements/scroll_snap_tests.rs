@@ -390,10 +390,11 @@ fn keys_scroll_lines_and_pages_without_snapping(cx: &mut TestAppContext) {
         ScrollBehavior::Auto
     ));
     strip.frame();
-    // A key's animation: ease-in-out over 9 frames (150 ms).
+    // A key glides as a wheel's notch does (Astryx patch R79): 150 ms eased out, 80% of the
+    // way at half time (it eased in and out over 9 frames before, half way then).
     strip.wait(75);
     strip.frame();
-    assert!(close(strip.at(), 20.), "half way: {}", strip.at());
+    assert!(close(strip.at(), 32.), "80% of the way: {}", strip.at());
     // A second key goes on from the first's target.
     assert!(handle.scroll_by_keyboard(
         ScrollGranularity::Line,
