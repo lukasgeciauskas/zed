@@ -7702,6 +7702,90 @@ mod tests {
         assert_eq!(notches.get(), 1);
     }
 
+    /// Astryx patch R79: notches latch to the scroller their glide started in: one that comes
+    /// while the pointer is over a nested scroller still extends the outer glide.
+    #[gpui::test]
+    fn a_glide_keeps_its_scroller_when_the_pointer_moves_onto_a_nested_one(
+        cx: &mut TestAppContext,
+    ) {
+        use crate::{
+            Context, IntoElement, Modifiers, ParentElement as _, PlatformInput, Render,
+            ScrollDelta, ScrollEvent, ScrollHandle, ScrollSource, Styled as _, TouchPhase, Window,
+            point, px,
+        };
+        use std::time::Duration;
+
+        struct Nested {
+            outer: ScrollHandle,
+            inner: ScrollHandle,
+        }
+
+        impl Render for Nested {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                div()
+                    .id("outer")
+                    .size(px(200.))
+                    .overflow_y_scroll()
+                    .track_scroll(&self.outer)
+                    .child(
+                        div()
+                            .id("inner")
+                            .w_full()
+                            .h(px(100.))
+                            .overflow_y_scroll()
+                            .track_scroll(&self.inner)
+                            .child(div().w_full().h(px(1000.))),
+                    )
+                    .child(div().w_full().h(px(2000.)))
+            }
+        }
+
+        let outer = ScrollHandle::new();
+        let inner = ScrollHandle::new();
+        let window: AnyWindowHandle = cx
+            .add_window({
+                let (outer, inner) = (outer.clone(), inner.clone());
+                move |_, _| Nested { outer, inner }
+            })
+            .into();
+        let notch = |cx: &mut TestAppContext, y: f32| {
+            cx.update_window(window, |_, window, cx| {
+                window.draw(cx).clear(cx);
+                window.dispatch_event(
+                    PlatformInput::Scroll(ScrollEvent {
+                        position: point(px(50.), px(y)),
+                        delta: ScrollDelta::Pixels(point(px(0.), px(-100.))),
+                        modifiers: Modifiers::default(),
+                        touch_phase: TouchPhase::Moved,
+                        source: ScrollSource::Wheel,
+                    }),
+                    cx,
+                );
+            })
+            .unwrap();
+        };
+        let frames = |cx: &mut TestAppContext, count: usize| {
+            for _ in 0..count {
+                cx.background_executor
+                    .advance_clock(Duration::from_millis(5));
+                cx.update_window(window, |_, window, cx| window.draw(cx).clear(cx))
+                    .unwrap();
+            }
+        };
+
+        // Below the inner scroller: the outer one glides.
+        notch(cx, 150.);
+        frames(cx, 12);
+        // The inner scroller (100 px tall, moved up with the outer content) is under y = 20.
+        let moved = outer.offset().y;
+        assert!(moved < px(0.) && moved > px(-80.), "{moved:?}");
+        // The next notch, 60 ms later, over the inner scroller: still the outer glide's.
+        notch(cx, 20.);
+        frames(cx, 40);
+        assert_eq!(outer.offset().y, px(-200.));
+        assert_eq!(inner.offset().y, px(0.), "the nested scroller never moved");
+    }
+
     /// Astryx patch R55: where Ctrl+wheel is the platform's zoom (a browser), a scroller
     /// leaves it alone and lets it through; elsewhere it scrolls as any wheel.
     #[gpui::test]
