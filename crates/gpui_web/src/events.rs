@@ -793,7 +793,9 @@ impl WebWindowInner {
         }
 
         // Astryx patch R79: a mouse wheel's notch glides in a scroller; its delta stays as the
-        // browser gave it.
+        // browser gave it. `deltaMode` is read above before the deltas: Firefox then gives a
+        // notch in lines (`crate::wheel_notch::PixelNotches::Firefox` for a page whose script
+        // read a delta first).
         let legacy = |name: &str| {
             js_sys::Reflect::get(event, &JsValue::from_str(name))
                 .ok()

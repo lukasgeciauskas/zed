@@ -7973,6 +7973,137 @@ mod tests {
         assert_eq!(scroll_handle.offset().y, px(-80.));
     }
 
+    /// Astryx patch R79, Firefox's notches: Firefox's wheel as recorded (the lead's wheel
+    /// driver, Firefox 161 on Windows, 2026-12-19: a notch of 102 px about every 60 ms, ten
+    /// down and five up, at the times Firefox stamped them; then a busy page's coalesced
+    /// events of two, eight, four, one and two notches) moves a scroller on every frame while
+    /// the wheel turns, a quarter of a notch at most a frame, and rests where its jumps rest.
+    /// As a pointer's pixels (what gpui_web made of them when a script had read the deltas
+    /// first) it moved on a frame in ten, a whole notch at a time.
+    #[gpui::test]
+    fn firefoxs_recorded_notches_glide_and_rest_where_they_jump(cx: &mut TestAppContext) {
+        use crate::{
+            Context, IntoElement, Modifiers, ParentElement as _, PlatformInput, Render,
+            ScrollDelta, ScrollEvent, ScrollHandle, ScrollSource, Styled as _, TouchPhase, Window,
+            point, px,
+        };
+        use std::time::Duration;
+
+        struct Tall {
+            scroll_handle: ScrollHandle,
+        }
+
+        impl Render for Tall {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                div()
+                    .id("scroller")
+                    .size(px(100.))
+                    .overflow_y_scroll()
+                    .track_scroll(&self.scroll_handle)
+                    .child(div().w_full().h(px(5000.)))
+            }
+        }
+
+        // Each event's time (ms, Firefox's `timeStamp`) and `deltaY`.
+        let notches: Vec<(u64, f32)> = [
+            4917, 4980, 5041, 5105, 5167, 5214, 5276, 5338, 5401, 5464, 5526, 5589, 5635, 5697,
+            5761,
+        ]
+        .into_iter()
+        .enumerate()
+        .map(|(index, time)| (time - 4917, if index < 10 { 102. } else { -102. }))
+        .collect();
+        let coalesced: Vec<(u64, f32)> = vec![
+            (0, 204.),
+            (94, 816.),
+            (111, -408.),
+            (137, -102.),
+            (293, -204.),
+        ];
+
+        // The scroller's offset after each 5 ms frame (a 200 Hz display), the events
+        // dispatched before the frame that follows them.
+        let run = |cx: &mut TestAppContext, events: &[(u64, f32)], source: ScrollSource| {
+            let scroll_handle = ScrollHandle::new();
+            let window: AnyWindowHandle = cx
+                .add_window({
+                    let scroll_handle = scroll_handle.clone();
+                    move |_, _| Tall { scroll_handle }
+                })
+                .into();
+            let mut offsets = Vec::new();
+            let mut next = 0;
+            let mut now = 0;
+            let end = events.last().map_or(0, |event| event.0) + 400;
+            while now <= end {
+                cx.update_window(window, |_, window, cx| {
+                    window.draw(cx).clear(cx);
+                    while let Some(&(time, delta_y)) = events.get(next)
+                        && time <= now
+                    {
+                        window.dispatch_event(
+                            PlatformInput::Scroll(ScrollEvent {
+                                position: point(px(50.), px(50.)),
+                                delta: ScrollDelta::Pixels(point(px(0.), px(-delta_y))),
+                                modifiers: Modifiers::default(),
+                                touch_phase: TouchPhase::Moved,
+                                source,
+                            }),
+                            cx,
+                        );
+                        next += 1;
+                    }
+                })
+                .unwrap();
+                cx.background_executor
+                    .advance_clock(Duration::from_millis(5));
+                now += 5;
+                cx.update_window(window, |_, window, cx| window.draw(cx).clear(cx))
+                    .unwrap();
+                offsets.push((now, -f32::from(scroll_handle.offset().y)));
+            }
+            offsets
+        };
+        // While the wheel turns: the share of frames that moved, and the largest step.
+        let turning = |offsets: &[(u64, f32)], events: &[(u64, f32)]| {
+            let last = events.last().map_or(0, |event| event.0);
+            let steps: Vec<f32> = offsets
+                .windows(2)
+                .filter(|pair| pair[1].0 <= last + 5)
+                .map(|pair| (pair[1].1 - pair[0].1).abs())
+                .collect();
+            let moved = steps.iter().filter(|step| **step >= 0.5).count();
+            (
+                moved as f32 / steps.len() as f32,
+                steps.iter().copied().fold(0., f32::max),
+            )
+        };
+
+        let glide = run(cx, &notches, ScrollSource::Wheel);
+        let jumps = run(cx, &notches, ScrollSource::Pointer);
+        assert_eq!(jumps.last().unwrap().1, 510.);
+        assert_eq!(
+            glide.last().unwrap().1,
+            510.,
+            "it rests where the jumps rest"
+        );
+        let (moved, largest) = turning(&glide, &notches);
+        assert!(moved >= 0.9, "it moves on {moved} of the frames");
+        assert!(largest <= 25.5 + 1e-3, "{largest} px in one frame");
+        let (moved, largest) = turning(&jumps, &notches);
+        assert!(moved < 0.15, "the jumps moved on {moved} of the frames");
+        assert_eq!(largest, 102.);
+
+        let glide = run(cx, &coalesced, ScrollSource::Wheel);
+        let jumps = run(cx, &coalesced, ScrollSource::Pointer);
+        assert_eq!(jumps.last().unwrap().1, 306.);
+        assert_eq!(
+            glide.last().unwrap().1,
+            306.,
+            "it rests where the jumps rest"
+        );
+    }
+
     #[gpui::test]
     fn test_scrolls_to_an_item_requested_before_the_first_frame(cx: &mut TestAppContext) {
         struct Strip {
