@@ -2,8 +2,9 @@
 //!
 //! [`A11yDebug`] retains the last [`TreeUpdate`] sent to the platform adapter so
 //! it can be serialized on demand (see
-//! [`crate::Window::debug_a11y_tree_json`]). In `cfg(debug_assertions)` builds,
-//! we capture extra info.
+//! [`crate::Window::debug_a11y_tree_json`]), in `cfg(debug_assertions)` builds
+//! only (Astryx patch R81: a release build does not clone the tree every frame),
+//! where we capture extra info too.
 
 use accesskit::{Action, NodeId, TreeUpdate};
 use gpui_util::collections::FxHashMap;
@@ -76,7 +77,14 @@ impl A11yDebug {
         window_title: Option<&SharedString>,
         frame: FrameDebugInfo,
     ) {
-        self.last_tree_update = Some(update.clone());
+        // Astryx patch R81: the tree is kept for the dump in debug builds only. A release
+        // build cloned every node of every frame for a dump only a developer asks for
+        // (about 3% of a browser's scroll frame on LAM ASM's pages, 2026-12-19); its dump
+        // says no tree was kept.
+        #[cfg(debug_assertions)]
+        {
+            self.last_tree_update = Some(update.clone());
+        }
         self.last_gpui_focus = gpui_focus;
         self.last_active_descendant = active_descendant;
         self.frame_number += 1;

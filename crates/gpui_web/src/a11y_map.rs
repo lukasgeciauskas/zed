@@ -687,6 +687,60 @@ pub(crate) fn attribute_changes<'a>(
     (set, remove)
 }
 
+/// Merges an update's nodes into `nodes` with AccessKit's semantics (a node in the update
+/// replaces the one with its id; the rest stay), keeping `claims` the nodes that name an
+/// active descendant, and says whether the tree's shape may have changed: a node is new or
+/// its children changed. While it has not (a scroll's frames move the same nodes), the
+/// root reaches what it reached before (`reachable`), so the mirror need not work it out
+/// again.
+pub(crate) fn merge<S: std::hash::BuildHasher>(
+    nodes: &mut std::collections::HashMap<NodeId, Node, S>,
+    claims: &mut std::collections::HashSet<NodeId, S>,
+    update: impl IntoIterator<Item = (NodeId, Node)>,
+) -> bool {
+    use std::collections::hash_map::Entry;
+    let mut reshaped = false;
+    for (id, node) in update {
+        let claims_now = node.active_descendant().is_some();
+        let claimed = match nodes.entry(id) {
+            Entry::Occupied(mut was) => {
+                reshaped |= was.get().children() != node.children();
+                was.insert(node).active_descendant().is_some()
+            }
+            Entry::Vacant(slot) => {
+                reshaped = true;
+                slot.insert(node);
+                false
+            }
+        };
+        if claims_now && !claimed {
+            claims.insert(id);
+        } else if claimed && !claims_now {
+            claims.remove(&id);
+        }
+    }
+    reshaped
+}
+
+/// The nodes `root` reaches through the children of `nodes`, itself included.
+pub(crate) fn reachable<S: std::hash::BuildHasher + Default>(
+    root: NodeId,
+    nodes: &std::collections::HashMap<NodeId, Node, S>,
+) -> std::collections::HashSet<NodeId, S> {
+    let mut reached =
+        std::collections::HashSet::with_capacity_and_hasher(nodes.len(), S::default());
+    let mut stack = vec![root];
+    while let Some(id) = stack.pop() {
+        if !reached.insert(id) {
+            continue;
+        }
+        if let Some(node) = nodes.get(&id) {
+            stack.extend(node.children().iter().copied());
+        }
+    }
+    reached
+}
+
 /// The element that takes the platform's focus for a tree whose focus is `focus`: the node
 /// whose active descendant it is, when one names it (the container keeps the focus and
 /// points at it with `aria-activedescendant`), else `focus` itself.
@@ -704,6 +758,146 @@ pub(crate) fn focus_owner<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A random tree of up to `size` nodes under node 0, each with bounds, some naming an
+    /// active descendant.
+    fn random_tree(seed: &mut u64, size: u64) -> Vec<(NodeId, Node)> {
+        let mut next = move || {
+            *seed ^= *seed << 13;
+            *seed ^= *seed >> 7;
+            *seed ^= *seed << 17;
+            *seed
+        };
+        let count = 1 + next() % size;
+        let mut children: Vec<Vec<NodeId>> = vec![Vec::new(); count as usize];
+        for id in 1..count {
+            let parent = next() % id;
+            children[parent as usize].push(NodeId(id));
+        }
+        (0..count)
+            .map(|id| {
+                let mut node = Node::new(if id == 0 {
+                    Role::Window
+                } else {
+                    Role::GenericContainer
+                });
+                node.set_children(children[id as usize].clone());
+                let y = (next() % 1000) as f64;
+                node.set_bounds(Rect::new(0., y, 100., y + 20.));
+                if next() % 7 == 0 {
+                    node.set_active_descendant(NodeId(next() % count));
+                }
+                (NodeId(id), node)
+            })
+            .collect()
+    }
+
+    /// The mirror's bookkeeping across updates (Astryx patch R81): `merge` says the shape is
+    /// kept only when the root reaches what it reached and nothing else is held (so the
+    /// mirror's pass over every node can be skipped), and `claims` is always the nodes that
+    /// name an active descendant, so the focus's owner found among them is the one found
+    /// among every node.
+    #[test]
+    fn a_kept_shape_reaches_what_it_reached_and_claims_follow_the_nodes() {
+        use std::collections::{HashMap, HashSet};
+        let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+        let mut kept_shapes = 0;
+        for round in 0..400 {
+            let mut nodes: HashMap<NodeId, Node> = HashMap::new();
+            let mut claims: HashSet<NodeId> = HashSet::new();
+            assert!(
+                merge(&mut nodes, &mut claims, random_tree(&mut seed, 60)),
+                "the first tree is new"
+            );
+            let root = NodeId(0);
+            let before = reachable(root, &nodes);
+            nodes.retain(|id, _| before.contains(id));
+            claims.retain(|id| before.contains(id));
+            // The next frame: the same tree moved (a scroll), or a new one.
+            let next = if round % 2 == 0 {
+                nodes
+                    .iter()
+                    .map(|(id, node)| {
+                        let mut node = node.clone();
+                        if let Some(b) = node.bounds() {
+                            node.set_bounds(Rect::new(b.x0, b.y0 - 48., b.x1, b.y1 - 48.));
+                        }
+                        (*id, node)
+                    })
+                    .collect()
+            } else {
+                random_tree(&mut seed, 60)
+            };
+            let reshaped = merge(&mut nodes, &mut claims, next);
+            let after = reachable(root, &nodes);
+            if !reshaped {
+                kept_shapes += 1;
+                assert_eq!(after, before, "the root reaches what it reached");
+                assert!(
+                    nodes.keys().all(|id| after.contains(id)),
+                    "nothing else is held"
+                );
+            }
+            let named: HashSet<NodeId> = nodes
+                .iter()
+                .filter(|(_, node)| node.active_descendant().is_some())
+                .map(|(id, _)| *id)
+                .collect();
+            assert_eq!(
+                claims, named,
+                "claims are the nodes naming an active descendant"
+            );
+            for focus in nodes.keys() {
+                let among_claims = focus_owner(
+                    *focus,
+                    claims.iter().filter_map(|id| nodes.get_key_value(id)),
+                );
+                let among_all = focus_owner(*focus, nodes.iter());
+                let owners = nodes
+                    .iter()
+                    .filter(|(id, node)| *id != focus && node.active_descendant() == Some(*focus))
+                    .count();
+                if owners <= 1 {
+                    assert_eq!(among_claims, among_all);
+                }
+            }
+        }
+        assert!(
+            kept_shapes >= 150,
+            "the moved trees keep their shape: {kept_shapes}"
+        );
+    }
+
+    #[test]
+    fn a_new_node_or_new_children_change_the_shape() {
+        use std::collections::{HashMap, HashSet};
+        let tree = |kids: &[u64]| {
+            let mut root = Node::new(Role::Window);
+            root.set_children(kids.iter().map(|k| NodeId(*k)).collect::<Vec<_>>());
+            let mut nodes = vec![(NodeId(0), root)];
+            nodes.extend(kids.iter().map(|k| (NodeId(*k), Node::new(Role::Button))));
+            nodes
+        };
+        let mut nodes: HashMap<NodeId, Node> = HashMap::new();
+        let mut claims: HashSet<NodeId> = HashSet::new();
+        assert!(merge(&mut nodes, &mut claims, tree(&[1, 2])));
+        assert!(
+            !merge(&mut nodes, &mut claims, tree(&[1, 2])),
+            "the same tree"
+        );
+        assert!(
+            merge(&mut nodes, &mut claims, tree(&[2, 1])),
+            "children reordered"
+        );
+        assert!(
+            merge(&mut nodes, &mut claims, tree(&[2, 1, 3])),
+            "a new node"
+        );
+        assert!(
+            merge(&mut nodes, &mut claims, tree(&[2, 1])),
+            "a child gone"
+        );
+    }
 
     fn attribute<'a>(mirrored: &'a Mirrored, name: &str) -> Option<&'a str> {
         mirrored
