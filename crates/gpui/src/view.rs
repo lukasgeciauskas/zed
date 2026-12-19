@@ -822,6 +822,11 @@ struct KeptLayout {
     text_style: TextStyle,
     direction: crate::TextDirection,
     rem_size: Pixels,
+    /// The frame it was last drawn or replayed in by itself ([`Window::drawn_frames`]): its
+    /// ranges here and in its [`ViewElementState`] are that frame's. A kept view above it
+    /// replayed whole carries it without moving them, so under a kept view drawn again it is
+    /// replayed only from the frame before (Astryx patch R84).
+    drawn_in: u64,
 }
 
 /// What a kept view's layout request did in this frame (Astryx patch R68).
@@ -854,10 +859,12 @@ fn request_layout_kept(
         // Astryx patch R84: drawn again under a kept view drawn again only when something it
         // reads changed (its notify, its parent's stale, its text style; its bounds at its
         // prepaint), not because that view is drawn.
+        let nested = window.refreshing;
         let reusable = !stale
             && (!window.refreshing || window.refreshing_kept_only)
             && !window.dirty_views.contains(&entity_id)
             && !window.is_inspector_picking(cx);
+        let drawn_frames = window.drawn_frames;
         let text_style = window.text_style();
         let direction = window.layout_direction();
         let rem_size = window.rem_size();
@@ -870,6 +877,7 @@ fn request_layout_kept(
                         && last.text_style == text_style
                         && last.direction == direction
                         && last.rem_size == rem_size
+                        && (!nested || last.drawn_in.wrapping_add(1) == drawn_frames)
                         && window.keep_layout_subtree(last.root)
                 })
                 .map(|last| {
@@ -1101,6 +1109,7 @@ fn prepaint_kept(
                 )
             });
         let (root, states, lines) = kept;
+        let drawn_in = window.drawn_frames;
         window.with_element_state::<Option<KeptLayout>, _>(global_id, |_, _| {
             (
                 (),
@@ -1111,6 +1120,7 @@ fn prepaint_kept(
                     text_style,
                     direction,
                     rem_size,
+                    drawn_in,
                 }),
             )
         });
@@ -2005,10 +2015,18 @@ mod astryx_tests {
             let inherited = window.text_style().color;
             let value = self.value as f32;
             div()
+                .id("section")
+                .on_click(|_, _, _| {})
                 .flex()
                 .w_full()
                 .h(px(if self.value >= 32 { 30. } else { 12. }))
-                .child(div().w(px(20. + value)).h_full().bg(shade(self.value)))
+                .child(
+                    div()
+                        .w(px(20. + value))
+                        .h_full()
+                        .bg(shade(self.value))
+                        .child(format!("{}", self.value)),
+                )
                 .child(div().w(px(10.)).h_full().bg(inherited))
         }
     }
@@ -2061,16 +2079,29 @@ mod astryx_tests {
         Cached,
     }
 
-    /// A window's root: the page as a plain child, kept, or cached.
+    /// A window's root: the page as a plain child, kept, or cached, after `extra` labelled
+    /// boxes placed beside it, which move where the page's records start in a frame.
     struct PageRoot {
         page: Entity<Page>,
         embed: Embed,
+        extra: usize,
     }
 
     impl Render for PageRoot {
         fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
             let page = self.page.clone();
-            div().size_full().child(match self.embed {
+            let extra = (0..self.extra).map(|i| {
+                div()
+                    .id(("extra", i))
+                    .on_click(|_, _, _| {})
+                    .absolute()
+                    .left(px(500. + 12. * i as f32))
+                    .top(px(0.))
+                    .size(px(10.))
+                    .bg(shade(i as u32))
+                    .child("x")
+            });
+            div().size_full().children(extra).child(match self.embed {
                 Embed::Plain => page.into_any_element(),
                 Embed::Kept => page.kept().into_any_element(),
                 Embed::Cached => page
@@ -2111,7 +2142,11 @@ mod astryx_tests {
             });
             let window = cx.add_window({
                 let page = page.clone();
-                move |_, _| PageRoot { page, embed }
+                move |_, _| PageRoot {
+                    page,
+                    embed,
+                    extra: 0,
+                }
             });
             cx.run_until_parked();
             Self {
@@ -2121,23 +2156,30 @@ mod astryx_tests {
             }
         }
 
-        /// What its last frame drew: each quad's bounds, clip and color.
+        /// What its last frame drew: each quad's and glyph's bounds, clip and color, and the
+        /// hitboxes.
         fn quads(&self, cx: &mut TestAppContext) -> Vec<String> {
             let mut quads = self
                 .window
                 .update(cx, |_, window, _| {
-                    window
-                        .rendered_frame
-                        .scene
-                        .quads
+                    let frame = &window.rendered_frame;
+                    let quads = frame.scene.quads.iter().map(|quad| {
+                        format!(
+                            "quad {:?} {:?} {:?}",
+                            quad.bounds, quad.content_mask, quad.background
+                        )
+                    });
+                    let glyphs = frame.scene.monochrome_sprites.iter().map(|glyph| {
+                        format!(
+                            "glyph {:?} {:?} {:?}",
+                            glyph.bounds, glyph.content_mask, glyph.color
+                        )
+                    });
+                    let hitboxes = frame
+                        .hitboxes
                         .iter()
-                        .map(|quad| {
-                            format!(
-                                "{:?} {:?} {:?}",
-                                quad.bounds, quad.content_mask, quad.background
-                            )
-                        })
-                        .collect::<Vec<_>>()
+                        .map(|hitbox| format!("hitbox {:?}", hitbox.bounds));
+                    quads.chain(glyphs).chain(hitboxes).collect::<Vec<_>>()
                 })
                 .unwrap();
             quads.sort();
@@ -2196,6 +2238,21 @@ mod astryx_tests {
             for one in [&self.kept, &self.plain] {
                 one.page.update(cx, |page, _| page.stale[index] = false);
             }
+        }
+
+        /// Draws both windows' roots alone with one more box before the page, as a notify of
+        /// the root does: the kept page is replayed whole, its sections with it, its records
+        /// further on in the frame than in the last.
+        fn root(&self, cx: &mut TestAppContext) {
+            for one in [&self.kept, &self.plain] {
+                one.window
+                    .update(cx, |root, _, cx| {
+                        root.extra += 1;
+                        cx.notify();
+                    })
+                    .unwrap();
+            }
+            cx.run_until_parked();
         }
 
         /// Draws both windows from scratch (`Window::refresh`).
@@ -2320,6 +2377,50 @@ mod astryx_tests {
         pages.page(cx, |_| {});
         pages.assert_same(cx, "a push after a refresh");
         assert_eq!(pages.renders(cx).1, drawn([5, 6, 6]), "and kept again");
+    }
+
+    /// Astryx patch R84: a kept page replayed whole carries its sections without drawing
+    /// them, so what they recorded is of an older frame than the last: the page's next draw
+    /// draws them again (a frame later, replayed again) rather than replay what is no longer
+    /// in the last frame.
+    #[crate::test]
+    fn a_kept_section_draws_again_after_its_page_was_replayed_whole(cx: &mut TestAppContext) {
+        let pages = Pages::open(cx);
+        pages.page(cx, |_| {});
+        let (page, first) = pages.renders(cx);
+        let drawn = |more: usize| -> Vec<usize> { first.iter().map(|n| n + more).collect() };
+
+        pages.root(cx);
+        pages.assert_same(cx, "the page replayed");
+        assert_eq!(
+            pages.renders(cx),
+            (page, drawn(0)),
+            "the page replayed whole"
+        );
+
+        pages.page(cx, |_| {});
+        pages.assert_same(cx, "a push after the page was replayed");
+        assert_eq!(
+            pages.renders(cx),
+            (page + 1, drawn(1)),
+            "its sections drawn again"
+        );
+
+        pages.page(cx, |_| {});
+        pages.assert_same(cx, "the next push");
+        assert_eq!(
+            pages.renders(cx),
+            (page + 2, drawn(1)),
+            "and replayed again"
+        );
+
+        pages.section(cx, 1, 5, false);
+        pages.root(cx);
+        pages.root(cx);
+        pages.section(cx, 2, 6, true);
+        pages.assert_same(cx, "a section changed after replays");
+        pages.page(cx, |_| {});
+        pages.assert_same(cx, "a push after that");
     }
 
     /// Astryx patch R84 leaves a cached view as it was: a kept view under a cached view

@@ -1769,6 +1769,9 @@ pub struct Window {
     /// Whether [`Self::refreshing`] is set only because kept views above are drawn again
     /// (Astryx patch R84): a kept view under them is kept when nothing it reads changed.
     pub(crate) refreshing_kept_only: bool,
+    /// How many frames this window has drawn: a kept view stamps the frame its records are
+    /// in (Astryx patch R84).
+    pub(crate) drawn_frames: u64,
     /// Whether frames record their painted elements, and the element painting now
     /// (Astryx patch R26).
     #[cfg(any(test, feature = "test-support"))]
@@ -3034,6 +3037,7 @@ impl Window {
             long_press_capture: None,
             refreshing: false,
             refreshing_kept_only: false,
+            drawn_frames: 0,
             #[cfg(any(test, feature = "test-support"))]
             painted_recorder: Default::default(),
             activation_observers: SingleSubscriberSet::new(),
@@ -4915,6 +4919,7 @@ impl Window {
         self.reset_cursor_style(cx);
         self.refreshing = false;
         self.refreshing_kept_only = false;
+        self.drawn_frames = self.drawn_frames.wrapping_add(1);
         self.invalidator.set_phase(DrawPhase::None);
         // Focus listeners may move focus (e.g. a dock forwarding focus to its active
         // panel). `Window::focus` suppresses `refresh` while a draw is in progress, so
