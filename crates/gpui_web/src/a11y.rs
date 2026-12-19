@@ -24,6 +24,7 @@ use std::rc::Rc;
 
 use accesskit::{Action, ActionRequest, Node, NodeId, TreeId, TreeUpdate};
 use gpui::A11yCallbacks;
+use gpui_util::collections::{FxHashMap, FxHashSet};
 use wasm_bindgen::{JsCast, JsValue};
 
 use crate::a11y_map::{self, CssRect, Mirrored};
@@ -45,11 +46,19 @@ pub(crate) struct A11yMirror {
 
 #[derive(Default)]
 struct MirrorState {
-    nodes: HashMap<NodeId, Node>,
+    nodes: FxHashMap<NodeId, Node>,
     root: Option<NodeId>,
     focus: Option<NodeId>,
     scale_factor: f64,
-    elements: HashMap<NodeId, Mirror>,
+    elements: FxHashMap<NodeId, Mirror>,
+    /// The tree's shape may have changed since the last rewrite (a node is new, a node's
+    /// children or the root changed), so what the root reaches is worked out again. While
+    /// it has not (a scroll's frames: the same nodes, moved), the root reaches what it
+    /// reached and nothing goes, and the pass over every node is spared.
+    reshaped: bool,
+    /// The nodes that name an active descendant, so that the focus's owner is found among
+    /// them rather than among every node (`focus_target`, after every update).
+    claims: FxHashSet<NodeId>,
     /// The elements outside the mirror that belong under a node (`aria-owns`): platform
     /// elements shown at its bounds (Astryx patches R45 and R46).
     owners: HashMap<NodeId, Vec<String>>,
@@ -163,7 +172,13 @@ impl A11yMirror {
         if Some(focus) == state.root {
             return None;
         }
-        let owner = a11y_map::focus_owner(focus, state.nodes.iter());
+        let owner = a11y_map::focus_owner(
+            focus,
+            state
+                .claims
+                .iter()
+                .filter_map(|id| state.nodes.get_key_value(id)),
+        );
         let element = state.elements.get(&owner)?.element.clone();
         let node = state.nodes.get(&owner)?.clone();
         Some((owner, element, node))
@@ -193,13 +208,13 @@ impl A11yMirror {
     pub(crate) fn update(&self, update: TreeUpdate, scale_factor: f64) {
         {
             let mut state = self.state.borrow_mut();
+            let state = &mut *state;
             if let Some(tree) = &update.tree {
+                state.reshaped |= state.root != Some(tree.root);
                 state.root = Some(tree.root);
             }
             state.scale_factor = scale_factor;
-            for (id, node) in update.nodes {
-                state.nodes.insert(id, node);
-            }
+            state.reshaped |= a11y_map::merge(&mut state.nodes, &mut state.claims, update.nodes);
             state.focus = Some(update.focus);
         }
         self.rewrite();
@@ -216,86 +231,106 @@ impl A11yMirror {
             owners,
             stand_ins,
             scale_factor,
+            reshaped,
+            claims,
             ..
         } = &mut *state;
 
-        // What the root reaches; the rest goes.
-        let mut reachable = HashSet::with_capacity(nodes.len());
-        let mut stack = vec![root];
-        while let Some(id) = stack.pop() {
-            if !reachable.insert(id) {
-                continue;
-            }
-            if let Some(node) = nodes.get(&id) {
-                stack.extend(node.children().iter().copied());
-            }
+        // What the root reaches; the rest goes. Unless the shape changed, that is what it
+        // was after the last rewrite: every node kept, and every element.
+        if std::mem::take(reshaped) {
+            let reachable = a11y_map::reachable(root, nodes);
+            nodes.retain(|id, _| reachable.contains(id));
+            claims.retain(|id| reachable.contains(id));
+            elements.retain(|id, mirror| {
+                let keep = reachable.contains(id) && *id != root;
+                if !keep {
+                    mirror.element.remove();
+                }
+                keep
+            });
         }
-        nodes.retain(|id, _| reachable.contains(id));
-        elements.retain(|id, mirror| {
-            let keep = reachable.contains(id) && *id != root;
-            if !keep {
-                mirror.element.remove();
-            }
-            keep
-        });
 
+        let nodes: &FxHashMap<NodeId, Node> = nodes;
         let mut writer = Writer {
             document: &self.document,
+            root: self.root.as_ref(),
             nodes,
             elements,
             owners,
             stand_ins,
             scale_factor: *scale_factor,
         };
-        let children: Vec<NodeId> = writer
-            .nodes
-            .get(&root)
-            .map(|node| node.children().to_vec())
-            .unwrap_or_default();
-        writer.write_children(&children, self.root.as_ref(), (0., 0.), None, false);
+        let children = nodes.get(&root).map_or(&[][..], |node| node.children());
+        writer.write_children(children, None, (0., 0.), false);
     }
 }
 
 struct Writer<'a> {
     document: &'a web_sys::Document,
-    nodes: &'a HashMap<NodeId, Node>,
-    elements: &'a mut HashMap<NodeId, Mirror>,
+    /// The mirror's root element, where the tree root's children go.
+    root: &'a web_sys::Element,
+    nodes: &'a FxHashMap<NodeId, Node>,
+    elements: &'a mut FxHashMap<NodeId, Mirror>,
     owners: &'a HashMap<NodeId, Vec<String>>,
     stand_ins: &'a HashSet<NodeId>,
     scale_factor: f64,
 }
 
-impl Writer<'_> {
-    /// Writes `children` in order into `parent`, after `leading` (its text). `in_order`:
-    /// they are the children last written there, after the same text, so a child whose
-    /// element was kept is in its place already (Astryx patch R75).
+impl<'a> Writer<'a> {
+    /// Writes `children` in order into `parent`'s element (the mirror's root for none),
+    /// after its text. `in_order`: they are the children last written there, after the same
+    /// text, so a child whose element was kept is in its place already (Astryx patch R75),
+    /// and no element is read: the DOM is asked only where a child may have to move.
     fn write_children(
         &mut self,
-        children: &[NodeId],
-        parent: &web_sys::Element,
+        children: &'a [NodeId],
+        parent: Option<NodeId>,
         origin: (f64, f64),
-        leading: Option<web_sys::Node>,
         mut in_order: bool,
     ) {
-        let mut previous = leading;
-        for child in children {
-            let Some((element, fresh)) = self.write(*child, origin) else {
+        // The child written last (none: the parent's text, if any, comes first).
+        let mut previous: Option<NodeId> = None;
+        for &child in children {
+            let Some(fresh) = self.write(child, origin) else {
                 in_order = false;
                 continue;
             };
-            let element: web_sys::Node = element.into();
             in_order &= !fresh;
-            if !in_order {
-                let expected = match &previous {
+            if !in_order && let Some(element) = self.element_of(child) {
+                let element: web_sys::Node = element.into();
+                let expected = match previous.and_then(|previous| self.element_of(previous)) {
                     Some(previous) => previous.next_sibling(),
-                    None => parent.first_child(),
+                    None => match parent {
+                        None => self.root.first_child(),
+                        Some(parent) => match self.elements.get(&parent) {
+                            Some(Mirror {
+                                text: Some(text), ..
+                            }) => text.next_sibling(),
+                            Some(mirror) => mirror.element.first_child(),
+                            None => None,
+                        },
+                    },
                 };
                 if expected.as_ref() != Some(&element) {
-                    parent.insert_before(&element, expected.as_ref()).ok();
+                    match parent {
+                        None => self.root.insert_before(&element, expected.as_ref()).ok(),
+                        Some(parent) => self.elements.get(&parent).and_then(|mirror| {
+                            mirror
+                                .element
+                                .insert_before(&element, expected.as_ref())
+                                .ok()
+                        }),
+                    };
                 }
             }
-            previous = Some(element);
+            previous = Some(child);
         }
+    }
+
+    /// Node `id`'s element, as written.
+    fn element_of(&self, id: NodeId) -> Option<web_sys::HtmlElement> {
+        self.elements.get(&id).map(|mirror| mirror.element.clone())
     }
 
     /// Whether node `id`'s element shows `node` already but for where it is: the same node
@@ -340,15 +375,13 @@ impl Writer<'_> {
         true
     }
 
-    /// Writes node `id` where its parent is at `parent_origin`, and returns its element and
-    /// whether it is a new one.
-    fn write(
-        &mut self,
-        id: NodeId,
-        parent_origin: (f64, f64),
-    ) -> Option<(web_sys::HtmlElement, bool)> {
-        let node = self.nodes.get(&id)?;
-        let owns = self.owners.get(&id).cloned().unwrap_or_default();
+    /// Writes node `id` where its parent is at `parent_origin`, and returns whether its
+    /// element is a new one.
+    fn write(&mut self, id: NodeId, parent_origin: (f64, f64)) -> Option<bool> {
+        let nodes = self.nodes;
+        let node = nodes.get(&id)?;
+        let owners = self.owners;
+        let owns = owners.get(&id).map_or(&[][..], Vec::as_slice);
         let stand_in = self.stand_ins.contains(&id);
         let absolute = node
             .bounds()
@@ -361,10 +394,10 @@ impl Writer<'_> {
                 && mirror.stand_in == stand_in
         });
         let unchanged =
-            unchanged || self.moved_with_parent(id, node, &owns, stand_in, absolute, parent_origin);
+            unchanged || self.moved_with_parent(id, node, owns, stand_in, absolute, parent_origin);
         let mut fresh = false;
         if !unchanged {
-            let mirrored = a11y_map::mirror(node, &owns, stand_in);
+            let mirrored = a11y_map::mirror(node, owns, stand_in);
             let rect = absolute.map(|rect| rect.relative_to(parent_origin));
             if self
                 .elements
@@ -459,20 +492,20 @@ impl Writer<'_> {
             mirror.node = node.clone();
             mirror.origin = origin;
             mirror.parent_origin = parent_origin;
-            mirror.owns = owns;
+            if mirror.owns != owns {
+                mirror.owns = owns.to_vec();
+            }
             mirror.stand_in = stand_in;
         }
-        let mirror = self.elements.get(&id)?;
-        let element = mirror.element.clone();
-        let leading = mirror.text.clone().map(web_sys::Node::from);
-        let children = node.children().to_vec();
+        let children = node.children();
         // Its text and children as written last (a changed node may have rewritten its text).
-        let in_order = unchanged && mirror.children == children;
-        self.write_children(&children, element.as_ref(), origin, leading, in_order);
-        if let Some(mirror) = self.elements.get_mut(&id) {
-            mirror.children = children;
+        let same_children = self.elements.get(&id)?.children == children;
+        let in_order = unchanged && same_children;
+        self.write_children(children, Some(id), origin, in_order);
+        if !same_children && let Some(mirror) = self.elements.get_mut(&id) {
+            mirror.children = children.to_vec();
         }
-        Some((element, fresh))
+        Some(fresh)
     }
 }
 
