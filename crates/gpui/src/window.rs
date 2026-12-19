@@ -1806,6 +1806,12 @@ pub(crate) struct InputRateTracker {
     inputs_per_second: u32,
     sustain_until: Instant,
     sustain_duration: Duration,
+    /// Astryx patch R79: until when a scroll the window took keeps it out of the inactive
+    /// frame limit. A mouse wheel scrolls the window under the pointer whether it has the
+    /// focus or not (Windows, a browser page whose document lacks it), at a person's pace
+    /// (a notch every 50-80 ms, under the high rate), and its glide must run at the
+    /// display's rate there too.
+    scrolled_until: Instant,
 }
 
 const FRAME_INTERVAL_TOLERANCE: Duration = Duration::from_millis(1);
@@ -1876,6 +1882,7 @@ impl Default for InputRateTracker {
             inputs_per_second: 60,
             sustain_until: Instant::now(),
             sustain_duration: Duration::from_secs(1),
+            scrolled_until: Instant::now(),
         }
     }
 }
@@ -1894,6 +1901,18 @@ impl InputRateTracker {
 
     pub fn is_high_rate(&self) -> bool {
         Instant::now() < self.sustain_until
+    }
+
+    /// Astryx patch R79: the window took a scroll.
+    pub fn record_scroll(&mut self) {
+        self.scrolled_until = Instant::now() + self.sustain_duration;
+    }
+
+    /// Astryx patch R79: whether the window took a scroll in the last second: it is in use,
+    /// focused or not, and draws what that asks at the display's rate. It asks for no frame
+    /// itself.
+    pub fn recently_scrolled(&self) -> bool {
+        Instant::now() < self.scrolled_until
     }
 
     fn prune_old_timestamps(&mut self, now: Instant) {
@@ -2455,8 +2474,11 @@ impl Window {
                     has_demand_besides_animation || scene_animation_interval.get().is_some();
 
                 let should_throttle = !request_frame_options.require_presentation;
+                // Astryx patch R79: a window scrolled in the last second is in use, focused or
+                // not: its glide is not held to the inactive limit.
+                let recently_scrolled = input_rate_tracker.borrow().recently_scrolled();
                 let inactive_without_high_rate_input =
-                    should_throttle && !active.get() && !high_rate_input;
+                    should_throttle && !active.get() && !high_rate_input && !recently_scrolled;
                 let (thermal_state, power_mode) =
                     power_state.unwrap_or((ThermalState::Nominal, crate::PowerMode::Unknown));
                 let min_frame_interval = minimum_frame_interval(
@@ -8163,6 +8185,9 @@ impl Window {
         let caused_invalidation = self.invalidator.update_count() > update_count_before;
         if caused_invalidation {
             self.input_rate_tracker.borrow_mut().record_input();
+            if matches!(event, PlatformInput::Scroll(_)) {
+                self.input_rate_tracker.borrow_mut().record_scroll();
+            }
         }
         #[cfg(feature = "profiler")]
         self.window_profiler.end_input(caused_invalidation);
@@ -11504,6 +11529,105 @@ mod tests {
             test_window.frame_wake_count() > baseline || callback_ran.get(),
             "a frame request with pending next-frame callbacks must either run them or re-arm the frame source"
         );
+    }
+
+    /// Astryx patch R79: a mouse wheel turned over a window without the focus (Windows
+    /// scrolls the window under the pointer; a browser page whose document lacks it) glides at
+    /// the display's rate: a scroll the window took lifts the inactive frame limit for a
+    /// second. Other demand in an inactive window keeps the limit.
+    #[gpui::test]
+    fn test_a_scroll_lifts_the_inactive_frame_limit(cx: &mut TestAppContext) {
+        use crate::{ScrollDelta, ScrollEvent, ScrollHandle, ScrollSource, div, point, px};
+
+        struct Tall {
+            scroll_handle: ScrollHandle,
+            renders: Rc<Cell<usize>>,
+        }
+
+        impl Render for Tall {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                self.renders.set(self.renders.get() + 1);
+                div()
+                    .id("scroller")
+                    .size(px(100.))
+                    .overflow_y_scroll()
+                    .track_scroll(&self.scroll_handle)
+                    .child(div().w_full().h(px(1000.)))
+            }
+        }
+
+        // Test mode draws during effect flushing, bypassing platform frame throttling.
+        cx.app.borrow_mut().mode = crate::app::GpuiMode::Production;
+        let open = |cx: &mut TestAppContext| {
+            let scroll_handle = ScrollHandle::new();
+            let renders = Rc::new(Cell::new(0));
+            let window = cx
+                .app
+                .borrow_mut()
+                .open_window_sync(
+                    WindowOptions {
+                        // Keep the limit closed without depending on short wall-clock deadlines.
+                        inactive_frame_interval: Some(Duration::from_secs(3600)),
+                        ..Default::default()
+                    },
+                    {
+                        let scroll_handle = scroll_handle.clone();
+                        let renders = renders.clone();
+                        move |_, cx| {
+                            cx.new(|_| Tall {
+                                scroll_handle,
+                                renders,
+                            })
+                        }
+                    },
+                )
+                .expect("open an inactive window");
+            let platform_window = cx.test_window(window.into());
+            platform_window.simulate_active_status_change(false);
+            // The first frame lays the scroller out and starts the limit's clock.
+            platform_window.simulate_frame_request(RequestFrameOptions::default());
+            (window, platform_window, scroll_handle, renders)
+        };
+        let frame = |cx: &mut TestAppContext, platform_window: &crate::TestWindow| {
+            cx.background_executor
+                .advance_clock(Duration::from_millis(5));
+            platform_window.simulate_frame_request(RequestFrameOptions::default());
+        };
+
+        // A notch: the glide moves on every 5 ms frame until it rests where the jump would have.
+        let (_window, mut platform_window, scroll_handle, renders) = open(cx);
+        platform_window.simulate_input(PlatformInput::Scroll(ScrollEvent {
+            position: point(px(50.), px(50.)),
+            delta: ScrollDelta::Pixels(point(px(0.), px(-100.))),
+            modifiers: Default::default(),
+            touch_phase: TouchPhase::Moved,
+            source: ScrollSource::Wheel,
+        }));
+        let mut last = scroll_handle.offset().y;
+        let mut frames = 0;
+        while last != px(-100.) {
+            let renders_before = renders.get();
+            frame(cx, &platform_window);
+            let offset = scroll_handle.offset().y;
+            assert!(
+                offset < last,
+                "frame {frames}: the glide moves on every frame ({offset:?} after {last:?})"
+            );
+            assert!(renders.get() > renders_before, "frame {frames} was drawn");
+            last = offset;
+            frames += 1;
+            assert!(frames <= 31, "it rests in 150 ms");
+        }
+
+        // An inactive window nobody scrolled keeps the limit: its demand waits.
+        let (window, platform_window, _, renders) = open(cx);
+        let renders_before = renders.get();
+        window
+            .update(cx, |_, window, _| window.refresh())
+            .expect("ask for a frame");
+        frame(cx, &platform_window);
+        assert_eq!(renders.get(), renders_before, "the limit held the frame");
+        assert!(platform_window.frame_scheduled());
     }
 
     #[gpui::test]
