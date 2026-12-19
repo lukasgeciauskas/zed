@@ -6,6 +6,7 @@ use std::{
     borrow::Borrow,
     cell::RefCell,
     cmp,
+    collections::VecDeque,
     hash::{Hash, Hasher},
     ops::Range,
     sync::{
@@ -258,6 +259,19 @@ pub struct ShapedGlyph {
 }
 
 impl LineLayout {
+    /// An estimate of the bytes this layout holds (Astryx patch R87's budget).
+    fn approx_bytes(&self) -> usize {
+        std::mem::size_of::<Self>()
+            + self
+                .runs
+                .iter()
+                .map(|run| {
+                    std::mem::size_of::<ShapedRun>()
+                        + run.glyphs.glyphs.capacity() * std::mem::size_of::<ShapedGlyph>()
+                })
+                .sum::<usize>()
+    }
+
     /// The index for the character at the given x coordinate
     pub fn index_for_x(&self, x: Pixels) -> Option<usize> {
         if x >= self.width {
@@ -506,6 +520,17 @@ pub struct WrapBoundary {
 }
 
 impl WrappedLineLayout {
+    /// An estimate of the bytes this layout holds (Astryx patch R87's budget), its unwrapped
+    /// line's counted as its own, though another entry may hold it too.
+    fn approx_bytes(&self) -> usize {
+        let boundaries = if self.wrap_boundaries.spilled() {
+            self.wrap_boundaries.capacity() * std::mem::size_of::<WrapBoundary>()
+        } else {
+            0
+        };
+        std::mem::size_of::<Self>() + boundaries + self.unwrapped_layout.approx_bytes()
+    }
+
     /// The length of the underlying text, in utf8 bytes.
     pub fn len(&self) -> usize {
         self.unwrapped_layout.len
@@ -665,17 +690,151 @@ impl WrappedLineLayout {
     }
 }
 
-/// Moves the layouts in `unused` that are held outside the cache into `cache`, and drops
-/// the rest. The two never share a key, so only the smaller map's entries are moved.
+/// Moves the layouts in `unused` that are held outside the cache into `cache`, and hands the
+/// rest to `retire`. `holders` counts a layout's holders outside the frame caches (one or more
+/// means held). The two maps never share a key, so only the smaller map's entries are moved.
 fn keep_held_layouts<V>(
     cache: &mut FxHashMap<Arc<CacheKey>, Arc<V>>,
     unused: &mut FxHashMap<Arc<CacheKey>, Arc<V>>,
+    holders: impl Fn(&Arc<V>) -> usize,
+    mut retire: impl FnMut(&Arc<CacheKey>, &Arc<V>),
 ) {
-    unused.retain(|_, layout| Arc::strong_count(layout) > 1);
+    unused.retain(|key, layout| {
+        let held = holders(layout) > 0;
+        if !held {
+            retire(key, layout);
+        }
+        held
+    });
     if unused.len() > cache.len() {
         std::mem::swap(cache, unused);
     }
     cache.extend(unused.drain());
+}
+
+/// Astryx patch R87: the most bytes of layouts [`RecentLayouts`] keeps (the estimate of
+/// [`LineLayout::approx_bytes`]; a page of LAM ASM's lays out about 0.1-0.6 MB of text).
+const RECENT_LAYOUT_BYTES: usize = 4 << 20;
+
+/// Astryx patch R87: the layouts no frame used lately, kept so a page shown again (a route
+/// switch back, a tab, a drawer) finds its text laid out rather than shaping it all again.
+/// The two frame caches keep only what the last two frames used. Bounded by
+/// [`RECENT_LAYOUT_BYTES`]: the layouts retired longest ago go first. A layout found here moves
+/// back into the current frame's cache. Cleared with the frame caches when the fonts change or
+/// glyphs are forgotten, so it never serves a layout made with other fonts.
+#[derive(Default)]
+struct RecentLayouts {
+    lines: FxHashMap<Arc<CacheKey>, Recent<LineLayout>>,
+    wrapped_lines: FxHashMap<Arc<CacheKey>, Recent<WrappedLineLayout>>,
+    /// The keys in the order they were retired, each with its retirement and kind (`true`:
+    /// wrapped); a key taken back or retired again later leaves a stale record, skipped.
+    order: VecDeque<(u64, bool, Arc<CacheKey>)>,
+    bytes: usize,
+    budget: usize,
+    retirement: u64,
+}
+
+struct Recent<V> {
+    layout: Arc<V>,
+    retirement: u64,
+    bytes: usize,
+}
+
+impl RecentLayouts {
+    fn new(budget: usize) -> Self {
+        Self {
+            budget,
+            ..Self::default()
+        }
+    }
+
+    fn retire_line(&mut self, key: &Arc<CacheKey>, layout: &Arc<LineLayout>) {
+        let bytes = key.approx_bytes() + layout.approx_bytes();
+        let entry = Recent {
+            layout: layout.clone(),
+            retirement: self.retirement,
+            bytes,
+        };
+        if let Some(old) = self.lines.insert(key.clone(), entry) {
+            self.bytes -= old.bytes;
+        }
+        self.bytes += bytes;
+        self.order.push_back((self.retirement, false, key.clone()));
+    }
+
+    fn retire_wrapped_line(&mut self, key: &Arc<CacheKey>, layout: &Arc<WrappedLineLayout>) {
+        let bytes = key.approx_bytes() + layout.approx_bytes();
+        let entry = Recent {
+            layout: layout.clone(),
+            retirement: self.retirement,
+            bytes,
+        };
+        if let Some(old) = self.wrapped_lines.insert(key.clone(), entry) {
+            self.bytes -= old.bytes;
+        }
+        self.bytes += bytes;
+        self.order.push_back((self.retirement, true, key.clone()));
+    }
+
+    fn take_line(&mut self, key: &dyn AsCacheKeyRef) -> Option<(Arc<CacheKey>, Arc<LineLayout>)> {
+        if self.lines.is_empty() {
+            return None;
+        }
+        let (key, entry) = self.lines.remove_entry(key)?;
+        self.bytes -= entry.bytes;
+        Some((key, entry.layout))
+    }
+
+    fn take_wrapped_line(
+        &mut self,
+        key: &dyn AsCacheKeyRef,
+    ) -> Option<(Arc<CacheKey>, Arc<WrappedLineLayout>)> {
+        if self.wrapped_lines.is_empty() {
+            return None;
+        }
+        let (key, entry) = self.wrapped_lines.remove_entry(key)?;
+        self.bytes -= entry.bytes;
+        Some((key, entry.layout))
+    }
+
+    /// Ends a retirement: forgets the layouts retired longest ago while over the budget, and
+    /// drops the stale records once they outnumber the live ones.
+    fn finish_retirement(&mut self) {
+        self.retirement += 1;
+        while self.bytes > self.budget {
+            let Some((retirement, wrapped, key)) = self.order.pop_front() else {
+                break;
+            };
+            let bytes = if wrapped {
+                match self.wrapped_lines.get(&key) {
+                    Some(entry) if entry.retirement == retirement => {
+                        self.wrapped_lines.remove(&key).map(|entry| entry.bytes)
+                    }
+                    _ => None,
+                }
+            } else {
+                match self.lines.get(&key) {
+                    Some(entry) if entry.retirement == retirement => {
+                        self.lines.remove(&key).map(|entry| entry.bytes)
+                    }
+                    _ => None,
+                }
+            };
+            self.bytes -= bytes.unwrap_or(0);
+        }
+        let live = self.lines.len() + self.wrapped_lines.len();
+        if self.order.len() > 2 * live + 64 {
+            let (lines, wrapped_lines) = (&self.lines, &self.wrapped_lines);
+            self.order.retain(|(retirement, wrapped, key)| {
+                let live = if *wrapped {
+                    wrapped_lines.get(key).map(|entry| entry.retirement)
+                } else {
+                    lines.get(key).map(|entry| entry.retirement)
+                };
+                live == Some(*retirement)
+            });
+        }
+    }
 }
 
 pub(crate) struct LineLayoutCache {
@@ -694,10 +853,20 @@ struct WrapScratch {
     break_indices: Vec<usize>,
 }
 
-#[derive(Default)]
 struct LineLayoutCacheState {
     previous_frame: FrameCache,
     current_frame: FrameCache,
+    recent: RecentLayouts,
+}
+
+impl Default for LineLayoutCacheState {
+    fn default() -> Self {
+        Self {
+            previous_frame: FrameCache::default(),
+            current_frame: FrameCache::default(),
+            recent: RecentLayouts::new(RECENT_LAYOUT_BYTES),
+        }
+    }
 }
 
 #[derive(Default)]
@@ -752,6 +921,7 @@ impl LineLayoutCache {
         let LineLayoutCacheState {
             previous_frame,
             current_frame,
+            ..
         } = &mut *state;
 
         for key in &previous_frame.used_lines[range.start.lines_index..range.end.lines_index] {
@@ -789,17 +959,52 @@ impl LineLayoutCache {
         let LineLayoutCacheState {
             previous_frame,
             current_frame,
+            recent,
         } = &mut *self.state.borrow_mut();
         std::mem::swap(previous_frame, current_frame);
         // Text that kept its measurement isn't shaped again, so the layouts it holds must
-        // stay cached. Wrapped lines go first, since they hold their unwrapped lines.
+        // stay cached. Wrapped lines go first, since they hold their unwrapped lines. The
+        // rest retire to the recent layouts (R87), where a page shown again finds them.
+        let mut retired_unwrapped: FxHashMap<*const LineLayout, usize> = FxHashMap::default();
         keep_held_layouts(
             &mut previous_frame.wrapped_lines,
             &mut current_frame.wrapped_lines,
+            |layout| Arc::strong_count(layout) - 1,
+            |key, layout| {
+                recent.retire_wrapped_line(key, layout);
+                *retired_unwrapped
+                    .entry(Arc::as_ptr(&layout.unwrapped_layout))
+                    .or_default() += 1;
+            },
         );
-        keep_held_layouts(&mut previous_frame.lines, &mut current_frame.lines);
+        // An unwrapped line held only by the wrapped lines that just retired retires with
+        // them; the recent wrapped lines' own references don't count as held.
+        keep_held_layouts(
+            &mut previous_frame.lines,
+            &mut current_frame.lines,
+            |layout| {
+                let retired_holders = retired_unwrapped
+                    .get(&Arc::as_ptr(layout))
+                    .copied()
+                    .unwrap_or(0);
+                Arc::strong_count(layout) - 1 - retired_holders
+            },
+            |key, layout| recent.retire_line(key, layout),
+        );
+        recent.finish_retirement();
         current_frame.used_lines.clear();
         current_frame.used_wrapped_lines.clear();
+    }
+
+    /// The bytes the recent layouts hold (R87), by [`LineLayout::approx_bytes`]'s estimate.
+    #[cfg(test)]
+    fn recent_layout_bytes(&self) -> usize {
+        self.state.borrow().recent.bytes
+    }
+
+    #[cfg(test)]
+    fn set_recent_layout_budget(&self, budget: usize) {
+        self.state.borrow_mut().recent.budget = budget;
     }
 
     #[cfg(test)]
@@ -838,7 +1043,10 @@ impl LineLayoutCache {
         drop(state);
 
         let mut state = self.state.borrow_mut();
-        let previous_frame_entry = state.previous_frame.wrapped_lines.remove_entry(key);
+        let previous_frame_entry = match state.previous_frame.wrapped_lines.remove_entry(key) {
+            Some(entry) => Some(entry),
+            None => state.recent.take_wrapped_line(key),
+        };
         if let Some((key, layout)) = previous_frame_entry {
             state
                 .current_frame
@@ -920,8 +1128,13 @@ impl LineLayoutCache {
         let LineLayoutCacheState {
             previous_frame,
             current_frame,
+            recent,
         } = &mut *state;
-        if let Some((key, layout)) = previous_frame.lines.remove_entry(key) {
+        if let Some((key, layout)) = previous_frame
+            .lines
+            .remove_entry(key)
+            .or_else(|| recent.take_line(key))
+        {
             current_frame.lines.insert(key.clone(), layout.clone());
             current_frame.used_lines.push(key);
             layout
@@ -965,7 +1178,9 @@ impl LineLayoutCache {
             return font_generation;
         }
 
+        let budget = state.recent.budget;
         *state = LineLayoutCacheState::default();
+        state.recent.budget = budget;
         self.cached_font_generation
             .store(font_generation, Ordering::Release);
         font_generation
@@ -1147,6 +1362,24 @@ struct CacheKey {
     wrap_width: Option<Pixels>,
     max_lines: Option<usize>,
     force_width: Option<Pixels>,
+}
+
+impl CacheKey {
+    /// An estimate of the bytes this key holds (R87's budget): its text counted as its own,
+    /// though it is often shared with the element that shows it.
+    fn approx_bytes(&self) -> usize {
+        let spilled = |inline: bool, bytes: usize| if inline { 0 } else { bytes };
+        std::mem::size_of::<Self>()
+            + self.text.len()
+            + spilled(
+                !self.runs.spilled(),
+                self.runs.capacity() * std::mem::size_of::<FontRun>(),
+            )
+            + spilled(
+                !self.letter_spacing.spilled(),
+                self.letter_spacing.capacity() * std::mem::size_of::<LetterSpacingRun>(),
+            )
+    }
 }
 
 #[derive(Copy, Clone, PartialEq, Eq, Hash)]
@@ -1369,6 +1602,9 @@ mod tests {
                 .layout
         };
 
+        // R87's recent layouts would keep the unheld one a while: with no room for them, it
+        // goes as soon as no frame uses it.
+        text_system.line_layout_cache.set_recent_layout_budget(0);
         let held = shape("held");
         let dropped = Arc::downgrade(&shape("dropped").unwrapped_layout);
         for _ in 0..3 {
@@ -1377,6 +1613,444 @@ mod tests {
 
         assert!(Arc::ptr_eq(&shape("held"), &held));
         assert!(dropped.upgrade().is_none());
+    }
+
+    /// Astryx patch R87's tests: a shaper whose glyphs and advances depend on the text, the font
+    /// and the size, counting the lines it lays out.
+    #[derive(Default)]
+    struct Shaper {
+        fonts: parking_lot::Mutex<Vec<crate::Font>>,
+        layouts: AtomicUsize,
+    }
+
+    impl crate::PlatformTextSystem for Shaper {
+        fn add_fonts(&self, _fonts: Vec<std::borrow::Cow<'static, [u8]>>) -> anyhow::Result<()> {
+            Ok(())
+        }
+        fn all_font_names(&self) -> Vec<String> {
+            Vec::new()
+        }
+        fn font_id(&self, descriptor: &crate::Font) -> anyhow::Result<FontId> {
+            let mut fonts = self.fonts.lock();
+            let id = match fonts.iter().position(|font| font == descriptor) {
+                Some(id) => id,
+                None => {
+                    fonts.push(descriptor.clone());
+                    fonts.len() - 1
+                }
+            };
+            Ok(FontId(id))
+        }
+        fn font_metrics(&self, font_id: FontId) -> crate::FontMetrics {
+            NoopTextSystem::new().font_metrics(font_id)
+        }
+        fn typographic_bounds(
+            &self,
+            font_id: FontId,
+            glyph_id: GlyphId,
+        ) -> anyhow::Result<crate::Bounds<f32>> {
+            NoopTextSystem::new().typographic_bounds(font_id, glyph_id)
+        }
+        fn advance(&self, font_id: FontId, glyph_id: GlyphId) -> anyhow::Result<Size<f32>> {
+            NoopTextSystem::new().advance(font_id, glyph_id)
+        }
+        fn glyph_for_char(&self, font_id: FontId, ch: char) -> Option<GlyphId> {
+            NoopTextSystem::new().glyph_for_char(font_id, ch)
+        }
+        fn glyph_raster_bounds(
+            &self,
+            params: &crate::RenderGlyphParams,
+        ) -> anyhow::Result<crate::Bounds<crate::DevicePixels>> {
+            NoopTextSystem::new().glyph_raster_bounds(params)
+        }
+        fn rasterize_glyph(
+            &self,
+            params: &crate::RenderGlyphParams,
+            raster_bounds: crate::Bounds<crate::DevicePixels>,
+        ) -> anyhow::Result<(Size<crate::DevicePixels>, Vec<u8>)> {
+            NoopTextSystem::new().rasterize_glyph(params, raster_bounds)
+        }
+        fn layout_line(&self, text: &str, font_size: Pixels, runs: &[FontRun]) -> LineLayout {
+            self.layouts.fetch_add(1, Ordering::Relaxed);
+            let mut x = px(0.);
+            let mut start = 0;
+            let mut shaped_runs = Vec::new();
+            for run in runs {
+                let mut glyphs = ShapedGlyphs::default();
+                for (offset, ch) in text[start..start + run.len].char_indices() {
+                    glyphs.push(ShapedGlyph {
+                        id: GlyphId(ch as u32 * 31 + run.font_id.0 as u32),
+                        position: point(x, px(0.)),
+                        index: start + offset,
+                        is_emoji: ch as u32 >= 0x1F300,
+                    });
+                    let advance = 0.4 + (ch as u32 % 7) as f32 * 0.05 + run.font_id.0 as f32 * 0.03;
+                    x += font_size * advance;
+                }
+                shaped_runs.push(ShapedRun {
+                    font_id: run.font_id,
+                    glyphs,
+                });
+                start += run.len;
+            }
+            LineLayout {
+                font_size,
+                width: x,
+                ascent: font_size * 0.8,
+                descent: font_size * 0.2,
+                runs: shaped_runs,
+                len: text.len(),
+            }
+        }
+        fn recommended_rendering_mode(
+            &self,
+            font_id: FontId,
+            font_size: Pixels,
+        ) -> crate::TextRenderingMode {
+            NoopTextSystem::new().recommended_rendering_mode(font_id, font_size)
+        }
+    }
+
+    /// One piece of text a page shows: how it is shaped.
+    #[derive(Clone)]
+    struct Shown {
+        text: SharedString,
+        runs: Vec<TextRun>,
+        font_size: Pixels,
+        wrap_width: Option<Pixels>,
+        line_clamp: Option<usize>,
+        /// Shaped as one line (`shape_line`, the unwrapped cache), with this forced width.
+        line: Option<Option<Pixels>>,
+    }
+
+    /// The fonts the recorded texts use: LAM ASM's sans, its bold, its mono, a fallback.
+    fn recorded_font(ix: usize) -> crate::Font {
+        match ix % 4 {
+            0 => font("IBM Plex Sans"),
+            1 => crate::Font {
+                weight: crate::FontWeight::BOLD,
+                ..font("IBM Plex Sans")
+            },
+            2 => font("IBM Plex Mono"),
+            _ => font(".ZedMono"),
+        }
+    }
+
+    /// Texts recorded from LAM ASM's pages (Portfolio setup, Analytics, the shell's chrome)
+    /// with others in other scripts, each shaped at the sizes, fonts and widths the pages use.
+    fn recorded_texts() -> Vec<Shown> {
+        const TEXTS: &[&str] = &[
+            "Home",
+            "Portfolio setup",
+            "Analytics",
+            "Historical",
+            "Risk Management",
+            "Trade Copying",
+            "Portfolio Tester 1",
+            "F1 Live Test",
+            "Balance",
+            "Equity",
+            "Floating P/L",
+            "-1,204.55",
+            "+12,880.10 USD",
+            "0.00%",
+            "Max drawdown 4.21% (2026-11-30 14:05)",
+            "EURUSD",
+            "XAUUSD.r",
+            "Magic 1042 · Lots 0.25 · Spread 1.2",
+            "Profit factor",
+            "1.87",
+            "Win rate 61.4% over 1,212 trades",
+            "Open the account's Risk Management to change its daily limit",
+            "A long note that wraps across the card: the schedule fires at 22:00 broker time and closes every position the strategy opened today",
+            "Ελληνικά κείμενα",
+            "日本語のテキスト",
+            "שלום עולם",
+            "مرحبا بالعالم",
+            "Emoji 🚀 and ✓ marks",
+            "Café — naïve façade",
+            "",
+            " ",
+            "Tab\tseparated",
+        ];
+        let mut shown = Vec::new();
+        for (ix, text) in TEXTS.iter().enumerate() {
+            let text = SharedString::new_static(text);
+            let font_size = px([12., 14., 20.][ix % 3]);
+            let letter_spacing = if ix % 5 == 3 { px(0.5) } else { px(0.) };
+            let runs = if ix % 6 == 4 && text.len() > 4 {
+                let split = text.char_indices().nth(4).map_or(text.len(), |(at, _)| at);
+                vec![
+                    TextRun {
+                        len: split,
+                        font: recorded_font(ix + 1),
+                        letter_spacing,
+                        ..Default::default()
+                    },
+                    TextRun {
+                        len: text.len() - split,
+                        font: recorded_font(ix),
+                        ..Default::default()
+                    },
+                ]
+            } else {
+                vec![TextRun {
+                    len: text.len(),
+                    font: recorded_font(ix),
+                    letter_spacing,
+                    ..Default::default()
+                }]
+            };
+            for (variant, wrap_width) in [None, Some(px(60.)), Some(px(140.))]
+                .into_iter()
+                .enumerate()
+            {
+                shown.push(Shown {
+                    text: text.clone(),
+                    runs: runs.clone(),
+                    font_size,
+                    wrap_width,
+                    line_clamp: (variant == 2 && ix % 2 == 0).then_some(2),
+                    line: None,
+                });
+            }
+            if !text.contains('\t') {
+                shown.push(Shown {
+                    text,
+                    runs,
+                    font_size,
+                    wrap_width: None,
+                    line_clamp: None,
+                    line: Some((ix % 4 == 2).then_some(px(7.))),
+                });
+            }
+        }
+        shown
+    }
+
+    /// The pages: the shell's chrome on every page, the rest split among them.
+    fn recorded_pages(shown: &[Shown], pages: usize) -> Vec<Vec<Shown>> {
+        (0..pages)
+            .map(|page| {
+                shown
+                    .iter()
+                    .enumerate()
+                    .filter(|(ix, _)| *ix < 8 || (ix / 3) % pages == page)
+                    .map(|(_, shown)| shown.clone())
+                    .collect()
+            })
+            .collect()
+    }
+
+    /// What a page's text came out as: every glyph, position, index, width, metric and wrap.
+    fn shape_page(text_system: &WindowTextSystem, page: &[Shown]) -> Vec<String> {
+        page.iter()
+            .map(|shown| match shown.line {
+                Some(force_width) => format!(
+                    "{:?}",
+                    text_system
+                        .shape_line(
+                            shown.text.clone(),
+                            shown.font_size,
+                            &shown.runs,
+                            force_width
+                        )
+                        .layout
+                ),
+                None => format!(
+                    "{:?}",
+                    text_system
+                        .shape_text(
+                            shown.text.clone(),
+                            shown.font_size,
+                            &shown.runs,
+                            shown.wrap_width,
+                            shown.line_clamp,
+                        )
+                        .unwrap()
+                        .iter()
+                        .map(|line| line.layout.clone())
+                        .collect::<Vec<_>>()
+                ),
+            })
+            .collect()
+    }
+
+    /// Draws `frames` frames of `page` through the cached text system, each compared with a
+    /// fresh shape (a text system with nothing cached): the lines the platform laid out for the
+    /// cached one, and the texts that came out otherwise.
+    fn visit(
+        platform: &Arc<Shaper>,
+        cached: &WindowTextSystem,
+        page: &[Shown],
+        frames: usize,
+    ) -> (usize, Vec<String>) {
+        let mut laid_out = 0;
+        let mut diverged = Vec::new();
+        for _ in 0..frames {
+            let before = platform.layouts.load(Ordering::Relaxed);
+            let got = shape_page(cached, page);
+            laid_out += platform.layouts.load(Ordering::Relaxed) - before;
+            cached.finish_frame();
+            let fresh = WindowTextSystem::new(Arc::new(TextSystem::new(platform.clone())));
+            let want = shape_page(&fresh, page);
+            for (ix, (got, want)) in got.iter().zip(&want).enumerate() {
+                if got != want {
+                    diverged.push(format!("{:?}: {got} != {want}", page[ix].text));
+                }
+            }
+        }
+        (laid_out, diverged)
+    }
+
+    fn new_cached(platform: &Arc<Shaper>) -> WindowTextSystem {
+        WindowTextSystem::new(Arc::new(TextSystem::new(platform.clone())))
+    }
+
+    /// R87's equivalence test: over the recorded texts, every frame of every visit (first
+    /// visits, second visits from the recent layouts, pages evicted and shaped again) gives the
+    /// same glyphs, positions, widths and wraps as a fresh shape; a second visit lays out
+    /// nothing.
+    #[test]
+    fn recent_layouts_give_what_a_fresh_shape_gives() {
+        let platform = Arc::new(Shaper::default());
+        let cached = new_cached(&platform);
+        let pages = recorded_pages(&recorded_texts(), 4);
+        let mut visited = [false; 4];
+        for page in [0, 1, 0, 2, 1, 3, 0, 3, 2, 2, 1, 0] {
+            let (laid_out, diverged) = visit(&platform, &cached, &pages[page], 3);
+            assert!(diverged.is_empty(), "page {page}: {diverged:#?}");
+            if visited[page] {
+                assert_eq!(
+                    laid_out, 0,
+                    "page {page} shown again laid out its text again"
+                );
+            } else {
+                // A first visit may find its unwrapped lines from another page's wraps.
+                assert!(laid_out > 0 || page != 0);
+            }
+            visited[page] = true;
+        }
+
+        // Evicted to make room: shaped again, and the same.
+        cached.line_layout_cache.set_recent_layout_budget(0);
+        visit(&platform, &cached, &pages[1], 3);
+        let (laid_out, diverged) = visit(&platform, &cached, &pages[0], 3);
+        assert!(diverged.is_empty(), "{diverged:#?}");
+        assert!(laid_out > 0);
+    }
+
+    /// The equivalence test catches a stale layout: one planted among the recent layouts (a
+    /// key's layout swapped for another text's) comes out of the second visit, and differs.
+    #[test]
+    fn a_planted_stale_recent_layout_fails_the_equivalence_test() {
+        let platform = Arc::new(Shaper::default());
+        let cached = new_cached(&platform);
+        let pages = recorded_pages(&recorded_texts(), 4);
+        visit(&platform, &cached, &pages[0], 2);
+        visit(&platform, &cached, &pages[1], 2);
+        {
+            let mut state = cached.line_layout_cache.state.borrow_mut();
+            let recent = &mut state.recent;
+            let mut entries = recent.wrapped_lines.values_mut();
+            let first = entries.next().unwrap();
+            let other = entries
+                .find(|entry| {
+                    format!("{:?}", entry.layout.unwrapped_layout.runs)
+                        != format!("{:?}", first.layout.unwrapped_layout.runs)
+                })
+                .unwrap()
+                .layout
+                .clone();
+            first.layout = other;
+        }
+        let (_, diverged) = visit(&platform, &cached, &pages[0], 1);
+        assert_eq!(diverged.len(), 1, "{diverged:#?}");
+    }
+
+    /// Bounded: the recent layouts stay within their budget, and the ones retired longest ago
+    /// go first; nothing is held in the frame caches for them.
+    #[test]
+    fn recent_layouts_keep_the_latest_pages_within_their_budget() {
+        let platform = Arc::new(Shaper::default());
+        let cached = new_cached(&platform);
+        let page = |n: usize| -> Vec<Shown> {
+            (0..20)
+                .map(|ix| Shown {
+                    text: SharedString::from(format!("page {n} line {ix:02}: a label")),
+                    runs: vec![TextRun {
+                        len: format!("page {n} line {ix:02}: a label").len(),
+                        font: recorded_font(ix),
+                        ..Default::default()
+                    }],
+                    font_size: px(14.),
+                    wrap_width: Some(px(120.)),
+                    line_clamp: None,
+                    line: None,
+                })
+                .collect()
+        };
+        let cache = &cached.line_layout_cache;
+        visit(&platform, &cached, &page(0), 1);
+        visit(&platform, &cached, &[], 2);
+        let one_page = cache.recent_layout_bytes();
+        assert!(one_page > 0);
+        {
+            let state = cache.state.borrow();
+            // The unwrapped lines retired with their wrapped lines: no frame cache keeps them.
+            assert!(state.previous_frame.lines.is_empty() && state.current_frame.lines.is_empty());
+            assert_eq!(state.recent.lines.len(), 20);
+            assert_eq!(state.recent.wrapped_lines.len(), 20);
+        }
+        cache.set_recent_layout_budget(one_page * 2 + one_page / 2);
+        for n in 1..=3 {
+            visit(&platform, &cached, &page(n), 2);
+            assert!(cache.recent_layout_bytes() <= one_page * 2 + one_page / 2);
+        }
+        visit(&platform, &cached, &[], 2);
+        // Pages 2 and 3 fit; 0 and 1 went first.
+        for (n, kept) in [(3, true), (2, true), (0, false)] {
+            let (laid_out, diverged) = visit(&platform, &cached, &page(n), 1);
+            assert!(diverged.is_empty());
+            assert_eq!(laid_out == 0, kept, "page {n}");
+            visit(&platform, &cached, &[], 2);
+        }
+    }
+
+    /// Pages shown in turn for a long time: the retirement records stay bounded by the layouts.
+    #[test]
+    fn recent_layouts_drop_their_stale_records() {
+        let platform = Arc::new(Shaper::default());
+        let cached = new_cached(&platform);
+        let pages = recorded_pages(&recorded_texts(), 3);
+        for round in 0..60 {
+            visit(&platform, &cached, &pages[round % 3], 2);
+        }
+        let state = cached.line_layout_cache.state.borrow();
+        let live = state.recent.lines.len() + state.recent.wrapped_lines.len();
+        assert!(state.recent.order.len() <= 2 * live + 64);
+    }
+
+    /// New fonts clear the recent layouts with the frame caches, but not their budget.
+    #[test]
+    fn recent_layouts_go_when_the_fonts_change() {
+        let platform = Arc::new(Shaper::default());
+        let cached = new_cached(&platform);
+        let pages = recorded_pages(&recorded_texts(), 2);
+        cached.line_layout_cache.set_recent_layout_budget(1 << 20);
+        visit(&platform, &cached, &pages[0], 1);
+        visit(&platform, &cached, &pages[1], 2);
+        assert!(cached.line_layout_cache.recent_layout_bytes() > 0);
+        cached
+            .line_layout_cache
+            .font_generation
+            .fetch_add(1, Ordering::Release);
+        let (laid_out, diverged) = visit(&platform, &cached, &pages[0], 1);
+        assert!(laid_out > 0 && diverged.is_empty());
+        assert_eq!(
+            cached.line_layout_cache.state.borrow().recent.budget,
+            1 << 20
+        );
     }
 
     fn glyph_at(x: f32, index: usize) -> ShapedGlyph {
