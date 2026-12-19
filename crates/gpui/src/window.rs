@@ -4570,7 +4570,9 @@ impl Window {
     /// `kDefaultMouseWheelLatchingTransaction`).
     fn track_scroll_gesture(&mut self, event: &crate::ScrollEvent, cx: &App) {
         let now = cx.background_executor().now();
-        let gap = if event.delta.precise() {
+        // Astryx patch R79: a wheel's notch is a wheel without phases, however the platform
+        // measured it.
+        let gap = if event.delta.precise() && event.source != crate::ScrollSource::Wheel {
             Duration::from_millis(100)
         } else {
             Duration::from_millis(500)

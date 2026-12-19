@@ -25,8 +25,8 @@ use crate::{
     KeyboardButton, KeyboardClickEvent, LayoutId, LongPressEvent, ModifiersChangedEvent,
     MouseButton, MouseClickEvent, MouseDownEvent, MouseExitEvent, MouseMoveEvent,
     MousePressureEvent, MouseUpEvent, OngoingScroll, Overflow, ParentElement, PinchEvent, Pixels,
-    Point, Render, ScrollEvent, SharedString, Size, Style, StyleRefinement, Styled, Task,
-    TooltipId, TouchPhase, Visibility, Window, WindowControlArea, point, px, size,
+    Point, Render, ScrollEvent, ScrollSource, SharedString, Size, Style, StyleRefinement, Styled,
+    Task, TooltipId, TouchPhase, Visibility, Window, WindowControlArea, point, px, size,
 };
 use gpui_util::{ResultExt, collections::FxHashMap};
 use refineable::Refineable;
@@ -4718,7 +4718,10 @@ impl Interactivity {
                         }
                     }
                     let max = scroll_max.as_ref().map(|max| max.get());
-                    let precise = event.delta.precise();
+                    // Astryx patch R79: a wheel's notch glides, and is no precise scroll however
+                    // the platform measured it.
+                    let notch = event.source == ScrollSource::Wheel;
+                    let precise = event.delta.precise() && !notch;
 
                     // Astryx patches R42 and R43: the user takes over from a smooth scroll; in
                     // a snap container a wheel's notch heads for its snap position and
@@ -4737,6 +4740,7 @@ impl Interactivity {
                             max_position,
                             point(-f32::from(delta_x), -f32::from(delta_y)),
                             precise,
+                            notch,
                             event.touch_phase,
                             serial,
                         );
@@ -4766,6 +4770,28 @@ impl Interactivity {
                                 return;
                             }
                             InputOutcome::Apply(held) => constrain = held,
+                            InputOutcome::Pass => {
+                                // Astryx patch R79: a notch this scroller cannot use goes on to
+                                // its parent at once, its glide running or not: a latch here
+                                // lets go, unless the scroller contains the scroll that way.
+                                if mine && let Some(gesture) = window.scroll_gesture.as_mut() {
+                                    gesture.target = None;
+                                }
+                                let held = max.is_some_and(|max| {
+                                    (contain.y
+                                        && overflow.y == Overflow::Scroll
+                                        && max.y > px(0.)
+                                        && !delta_y.is_zero())
+                                        || (contain.x
+                                            && overflow.x == Overflow::Scroll
+                                            && max.x > px(0.)
+                                            && !delta_x.is_zero())
+                                });
+                                if held {
+                                    cx.stop_propagation();
+                                }
+                                return;
+                            }
                         }
                     }
 
@@ -4811,9 +4837,13 @@ impl Interactivity {
                         }
                         cx.stop_propagation();
                         cx.notify(current_view);
-                    } else if mine {
+                    } else if mine && !notch {
                         cx.stop_propagation();
                     } else if let Some(max) = max {
+                        // Astryx patch R79: a notch a latched scroller cannot use goes on.
+                        if mine && let Some(gesture) = window.scroll_gesture.as_mut() {
+                            gesture.target = None;
+                        }
                         let held_y = contain.y
                             && overflow.y == Overflow::Scroll
                             && max.y > px(0.)
@@ -7593,6 +7623,285 @@ mod tests {
             .unwrap();
 
         assert_eq!(scroll_handle.max_offset().y, px(0.));
+    }
+
+    /// Astryx patch R79: a wheel's notch glides on the clock to where it would have jumped,
+    /// moving on every frame; an element that counts notches still sees it once; a pointer's
+    /// pixels move the scroller in the same event, as before.
+    #[gpui::test]
+    fn a_wheel_notch_glides_to_where_it_would_have_jumped(cx: &mut TestAppContext) {
+        use crate::{
+            Context, IntoElement, Modifiers, ParentElement as _, PlatformInput, Render,
+            ScrollDelta, ScrollEvent, ScrollHandle, ScrollSource, Styled as _, TouchPhase, Window,
+            point, px,
+        };
+        use std::{cell::Cell, rc::Rc, time::Duration};
+
+        struct Tall {
+            scroll_handle: ScrollHandle,
+            notches: Rc<Cell<usize>>,
+        }
+
+        impl Render for Tall {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                let notches = self.notches.clone();
+                div()
+                    .id("scroller")
+                    .size(px(100.))
+                    .overflow_y_scroll()
+                    .track_scroll(&self.scroll_handle)
+                    .child(div().id("content").w_full().h(px(1000.)).on_scroll(
+                        move |event, _, _| {
+                            if event.source == ScrollSource::Wheel {
+                                notches.set(notches.get() + 1);
+                            }
+                        },
+                    ))
+            }
+        }
+
+        let scroll_handle = ScrollHandle::new();
+        let notches = Rc::new(Cell::new(0));
+        let window: AnyWindowHandle = cx
+            .add_window({
+                let scroll_handle = scroll_handle.clone();
+                let notches = notches.clone();
+                move |_, _| Tall {
+                    scroll_handle,
+                    notches,
+                }
+            })
+            .into();
+        let scroll = |cx: &mut TestAppContext, dy: f32, source: ScrollSource| {
+            cx.update_window(window, |_, window, cx| {
+                window.draw(cx).clear(cx);
+                window.dispatch_event(
+                    PlatformInput::Scroll(ScrollEvent {
+                        position: point(px(50.), px(50.)),
+                        delta: ScrollDelta::Pixels(point(px(0.), px(dy))),
+                        modifiers: Modifiers::default(),
+                        touch_phase: TouchPhase::Moved,
+                        source,
+                    }),
+                    cx,
+                );
+            })
+            .unwrap();
+        };
+        let frame = |cx: &mut TestAppContext| {
+            cx.background_executor
+                .advance_clock(Duration::from_millis(5));
+            cx.update_window(window, |_, window, cx| window.draw(cx).clear(cx))
+                .unwrap();
+            scroll_handle.offset().y
+        };
+
+        scroll(cx, -100., ScrollSource::Wheel);
+        assert_eq!(
+            scroll_handle.offset().y,
+            px(0.),
+            "a notch glides, from the next frame"
+        );
+        assert_eq!(notches.get(), 1);
+        let mut last = px(0.);
+        let mut frames = 0;
+        while last != px(-100.) {
+            let offset = frame(cx);
+            assert!(
+                offset < last,
+                "it moves on every frame: {offset:?} after {last:?}"
+            );
+            assert!(
+                last - offset <= px(25.),
+                "a quarter of a notch at most a frame"
+            );
+            last = offset;
+            frames += 1;
+            assert!(frames <= 31, "it reaches its target in 150 ms");
+        }
+        assert!(frames >= 29, "{frames} frames");
+        assert_eq!(frame(cx), px(-100.), "it rests where the jump would have");
+
+        // A pointer's pixels (a trackpad) move it at once.
+        scroll(cx, -40., ScrollSource::Pointer);
+        assert_eq!(scroll_handle.offset().y, px(-140.));
+        assert_eq!(notches.get(), 1);
+    }
+
+    /// Astryx patch R79: notches latch to the scroller their glide started in: one that comes
+    /// while the pointer is over a nested scroller still extends the outer glide.
+    #[gpui::test]
+    fn a_glide_keeps_its_scroller_when_the_pointer_moves_onto_a_nested_one(
+        cx: &mut TestAppContext,
+    ) {
+        use crate::{
+            Context, IntoElement, Modifiers, ParentElement as _, PlatformInput, Render,
+            ScrollDelta, ScrollEvent, ScrollHandle, ScrollSource, Styled as _, TouchPhase, Window,
+            point, px,
+        };
+        use std::time::Duration;
+
+        struct Nested {
+            outer: ScrollHandle,
+            inner: ScrollHandle,
+        }
+
+        impl Render for Nested {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                div()
+                    .id("outer")
+                    .size(px(200.))
+                    .overflow_y_scroll()
+                    .track_scroll(&self.outer)
+                    .child(
+                        div()
+                            .id("inner")
+                            .w_full()
+                            .h(px(100.))
+                            .overflow_y_scroll()
+                            .track_scroll(&self.inner)
+                            .child(div().w_full().h(px(1000.))),
+                    )
+                    .child(div().w_full().h(px(2000.)))
+            }
+        }
+
+        let outer = ScrollHandle::new();
+        let inner = ScrollHandle::new();
+        let window: AnyWindowHandle = cx
+            .add_window({
+                let (outer, inner) = (outer.clone(), inner.clone());
+                move |_, _| Nested { outer, inner }
+            })
+            .into();
+        let notch = |cx: &mut TestAppContext, y: f32| {
+            cx.update_window(window, |_, window, cx| {
+                window.draw(cx).clear(cx);
+                window.dispatch_event(
+                    PlatformInput::Scroll(ScrollEvent {
+                        position: point(px(50.), px(y)),
+                        delta: ScrollDelta::Pixels(point(px(0.), px(-100.))),
+                        modifiers: Modifiers::default(),
+                        touch_phase: TouchPhase::Moved,
+                        source: ScrollSource::Wheel,
+                    }),
+                    cx,
+                );
+            })
+            .unwrap();
+        };
+        let frames = |cx: &mut TestAppContext, count: usize| {
+            for _ in 0..count {
+                cx.background_executor
+                    .advance_clock(Duration::from_millis(5));
+                cx.update_window(window, |_, window, cx| window.draw(cx).clear(cx))
+                    .unwrap();
+            }
+        };
+
+        // Below the inner scroller: the outer one glides.
+        notch(cx, 150.);
+        frames(cx, 12);
+        // The inner scroller (100 px tall, moved up with the outer content) is under y = 20.
+        let moved = outer.offset().y;
+        assert!(moved < px(0.) && moved > px(-80.), "{moved:?}");
+        // The next notch, 60 ms later, over the inner scroller: still the outer glide's.
+        notch(cx, 20.);
+        frames(cx, 40);
+        assert_eq!(outer.offset().y, px(-200.));
+        assert_eq!(inner.offset().y, px(0.), "the nested scroller never moved");
+    }
+
+    /// Astryx patch R79: a notch over a nested scroller that cannot use it (it has no range, or
+    /// it is at its end) goes on to the parent at once, glide or not, as a jump did.
+    #[gpui::test]
+    fn a_notch_a_nested_scroller_cannot_use_goes_to_the_parent(cx: &mut TestAppContext) {
+        use crate::{
+            Context, IntoElement, Modifiers, ParentElement as _, PlatformInput, Render,
+            ScrollDelta, ScrollEvent, ScrollHandle, ScrollSource, Styled as _, TouchPhase, Window,
+            point, px,
+        };
+        use std::time::Duration;
+
+        struct Nested {
+            outer: ScrollHandle,
+            inner: ScrollHandle,
+            inner_content: f32,
+        }
+
+        impl Render for Nested {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                div()
+                    .id("outer")
+                    .size(px(200.))
+                    .overflow_y_scroll()
+                    .track_scroll(&self.outer)
+                    .child(
+                        div()
+                            .id("inner")
+                            .w_full()
+                            .h(px(150.))
+                            .overflow_y_scroll()
+                            .track_scroll(&self.inner)
+                            .child(div().w_full().h(px(self.inner_content))),
+                    )
+                    .child(div().w_full().h(px(3000.)))
+            }
+        }
+
+        for inner_content in [100., 250.] {
+            let outer = ScrollHandle::new();
+            let inner = ScrollHandle::new();
+            let window: AnyWindowHandle = cx
+                .add_window({
+                    let (outer, inner) = (outer.clone(), inner.clone());
+                    move |_, _| Nested {
+                        outer,
+                        inner,
+                        inner_content,
+                    }
+                })
+                .into();
+            let notch = |cx: &mut TestAppContext| {
+                cx.update_window(window, |_, window, cx| {
+                    window.draw(cx).clear(cx);
+                    window.dispatch_event(
+                        PlatformInput::Scroll(ScrollEvent {
+                            position: point(px(50.), px(10.)),
+                            delta: ScrollDelta::Pixels(point(px(0.), px(-100.))),
+                            modifiers: Modifiers::default(),
+                            touch_phase: TouchPhase::Moved,
+                            source: ScrollSource::Wheel,
+                        }),
+                        cx,
+                    );
+                })
+                .unwrap();
+            };
+            let frames = |cx: &mut TestAppContext, count: usize| {
+                for _ in 0..count {
+                    cx.background_executor
+                        .advance_clock(Duration::from_millis(5));
+                    cx.update_window(window, |_, window, cx| window.draw(cx).clear(cx))
+                        .unwrap();
+                }
+            };
+            // Notches 10 ms apart over the inner scroller (the extent probe of LAM ASM's
+            // wheel suite), the pointer kept at the top: the inner one takes what it can, the
+            // parent the rest, as jumps did.
+            for _ in 0..8 {
+                notch(cx);
+                frames(cx, 2);
+            }
+            frames(cx, 200);
+            let inner_max = (inner_content - 150.).max(0.);
+            assert_eq!(inner.offset().y, px(-inner_max), "inner {inner_content}");
+            assert!(
+                outer.offset().y <= px(-(800. - inner_max) + 1.),
+                "the parent took the rest (inner {inner_content}): {:?}",
+                outer.offset().y
+            );
+        }
     }
 
     /// Astryx patch R55: where Ctrl+wheel is the platform's zoom (a browser), a scroller
