@@ -1766,6 +1766,9 @@ pub struct Window {
     long_press_timer: Option<Task<()>>,
     long_press_capture: Option<EntityId>,
     pub(crate) refreshing: bool,
+    /// Whether [`Self::refreshing`] is set only because kept views above are drawn again
+    /// (Astryx patch R84): a kept view under them is kept when nothing it reads changed.
+    pub(crate) refreshing_kept_only: bool,
     /// Whether frames record their painted elements, and the element painting now
     /// (Astryx patch R26).
     #[cfg(any(test, feature = "test-support"))]
@@ -3030,6 +3033,7 @@ impl Window {
             long_press_timer: None,
             long_press_capture: None,
             refreshing: false,
+            refreshing_kept_only: false,
             #[cfg(any(test, feature = "test-support"))]
             painted_recorder: Default::default(),
             activation_observers: SingleSubscriberSet::new(),
@@ -4910,6 +4914,7 @@ impl Window {
         self.record_entities_accessed(cx);
         self.reset_cursor_style(cx);
         self.refreshing = false;
+        self.refreshing_kept_only = false;
         self.invalidator.set_phase(DrawPhase::None);
         // Focus listeners may move focus (e.g. a dock forwarding focus to its active
         // panel). `Window::focus` suppresses `refresh` while a draw is in progress, so
@@ -5573,6 +5578,17 @@ impl Window {
         self.text_system.reuse_layouts(lines);
         let (states_end, lines_end) = self.layout_record_index();
         (states_start..states_end, lines_start..lines_end)
+    }
+
+    /// Marks what a kept view drawn again draws under it as refreshing (Astryx patch R84):
+    /// a cached view is drawn again, and a kept view only when something it reads changed,
+    /// unless the frame or a view above was refreshing for another reason. Returns what to
+    /// restore once it is drawn.
+    pub(crate) fn refresh_under_kept(&mut self) -> (bool, bool) {
+        let refreshing = mem::replace(&mut self.refreshing, true);
+        let kept_only = self.refreshing_kept_only;
+        self.refreshing_kept_only = !refreshing || kept_only;
+        (refreshing, kept_only)
     }
 
     /// Keeps a kept view's layout subtree for this frame without requesting it again

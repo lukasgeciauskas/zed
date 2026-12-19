@@ -282,6 +282,12 @@ impl<T: Render> Entity<T> {
     /// parent narrowed) it is drawn again on the layout its parent just computed for it. What
     /// it reads from its ancestors while rendering (a context, a theme) is its parent's to
     /// report: call [`ViewElement::stale`] when that changes.
+    ///
+    /// Inside a kept view that is drawn again it is kept too when nothing it reads changed
+    /// (Astryx patch R84): not notified, not called stale, under the same text style, and
+    /// given the same bounds; a page can so be split into kept sections that draw again on
+    /// their own. Under a [`Self::cached`] view drawn again, or in a frame after
+    /// [`Window::refresh`], it is drawn again, as before.
     #[track_caller]
     pub fn kept(self) -> ViewElement<Entity<T>> {
         ViewElement::with_type_name(self, type_name::<T>()).kept()
@@ -771,6 +777,9 @@ fn prepaint_view(
                 }
 
                 let refreshing = mem::replace(&mut window.refreshing, true);
+                // Astryx patch R84: everything under a cached view drawn again is drawn again,
+                // kept views too.
+                let kept_only = mem::replace(&mut window.refreshing_kept_only, false);
                 let prepaint_start = window.prepaint_index();
                 let (element, accessed_entities) = cx.detect_accessed_entities(|cx| {
                     let mut element = render(window, cx);
@@ -781,6 +790,7 @@ fn prepaint_view(
 
                 let prepaint_end = window.prepaint_index();
                 window.refreshing = refreshing;
+                window.refreshing_kept_only = kept_only;
 
                 (
                     Some(element),
@@ -841,8 +851,11 @@ fn request_layout_kept(
     render: &mut dyn FnMut(&mut Window, &mut App) -> AnyElement,
 ) -> (LayoutId, Option<AnyElement>, KeptRequest) {
     window.with_rendered_view(entity_id, |window| {
+        // Astryx patch R84: drawn again under a kept view drawn again only when something it
+        // reads changed (its notify, its parent's stale, its text style; its bounds at its
+        // prepaint), not because that view is drawn.
         let reusable = !stale
-            && !window.refreshing
+            && (!window.refreshing || window.refreshing_kept_only)
             && !window.dirty_views.contains(&entity_id)
             && !window.is_inspector_picking(cx);
         let text_style = window.text_style();
@@ -882,9 +895,9 @@ fn request_layout_kept(
                 },
             );
         }
-        // Drawn again: everything kept under it is drawn again too, as under a cached view
-        // drawn again.
-        let refreshing = mem::replace(&mut window.refreshing, true);
+        // Drawn again: a cached view under it is drawn again too, and a kept view under it
+        // only when something it reads changed (Astryx patch R84).
+        let (refreshing, kept_only) = window.refresh_under_kept();
         let (states_start, lines_start) = window.layout_record_index();
         let ((element, root), accessed) = cx.detect_accessed_entities(|cx| {
             let mut element = render(window, cx);
@@ -893,6 +906,7 @@ fn request_layout_kept(
         });
         let (states_end, lines_end) = window.layout_record_index();
         window.refreshing = refreshing;
+        window.refreshing_kept_only = kept_only;
         (
             root,
             Some(element),
@@ -1026,7 +1040,7 @@ fn prepaint_kept(
                     window.reuse_clip.replace(moved.clip)
                 });
 
-                let refreshing = mem::replace(&mut window.refreshing, true);
+                let (refreshing, kept_only) = window.refresh_under_kept();
                 let prepaint_start = window.prepaint_index();
                 let ((element, kept), mut accessed_entities) =
                     cx.detect_accessed_entities(|cx| match element.take() {
@@ -1065,6 +1079,7 @@ fn prepaint_kept(
                 accessed_entities.extend(accessed);
                 let prepaint_end = window.prepaint_index();
                 window.refreshing = refreshing;
+                window.refreshing_kept_only = kept_only;
                 if let Some(outer) = outer_clip {
                     window.reuse_clip = outer;
                     window.content_mask_stack.pop();
@@ -1974,6 +1989,351 @@ mod astryx_tests {
         s.scroll_to(40.);
         assert_eq!(s.renders(), first + 1);
         assert_eq!(s.press(75.), (Some(3), Some(3)));
+    }
+
+    /// A section of a kept page (Astryx patch R84): a bar whose width and color show its value
+    /// (and a value from 32 on makes it taller), beside a bar the color of the text style it
+    /// inherits, counting its draws.
+    struct Section {
+        value: u32,
+        renders: usize,
+    }
+
+    impl Render for Section {
+        fn render(&mut self, window: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            self.renders += 1;
+            let inherited = window.text_style().color;
+            let value = self.value as f32;
+            div()
+                .flex()
+                .w_full()
+                .h(px(if self.value >= 32 { 30. } else { 12. }))
+                .child(div().w(px(20. + value)).h_full().bg(shade(self.value)))
+                .child(div().w(px(10.)).h_full().bg(inherited))
+        }
+    }
+
+    fn shade(value: u32) -> crate::Hsla {
+        crate::hsla(value as f32 / 16., 0.5, 0.5, 1.)
+    }
+
+    /// A page of sections, each kept (R84) or a plain child drawn with the page: the
+    /// reference a page of kept sections must draw the same as.
+    struct Page {
+        sections: Vec<Entity<Section>>,
+        stale: Vec<bool>,
+        kept: bool,
+        gap: f32,
+        width: f32,
+        text: crate::Hsla,
+        renders: usize,
+    }
+
+    impl Render for Page {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            self.renders += 1;
+            let kept = self.kept;
+            div()
+                .flex()
+                .flex_col()
+                .w(px(self.width))
+                .text_color(self.text)
+                .child(div().h(px(self.gap)).w(px(5.)))
+                .children(
+                    self.sections
+                        .iter()
+                        .zip(&self.stale)
+                        .map(|(section, &stale)| {
+                            if kept {
+                                section.clone().kept().stale(stale).into_any_element()
+                            } else {
+                                section.clone().into_any_element()
+                            }
+                        }),
+                )
+        }
+    }
+
+    #[derive(Clone, Copy, PartialEq)]
+    enum Embed {
+        Plain,
+        Kept,
+        Cached,
+    }
+
+    /// A window's root: the page as a plain child, kept, or cached.
+    struct PageRoot {
+        page: Entity<Page>,
+        embed: Embed,
+    }
+
+    impl Render for PageRoot {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            let page = self.page.clone();
+            div().size_full().child(match self.embed {
+                Embed::Plain => page.into_any_element(),
+                Embed::Kept => page.kept().into_any_element(),
+                Embed::Cached => page
+                    .cached(crate::StyleRefinement::default().w(px(400.)).h(px(300.)))
+                    .into_any_element(),
+            })
+        }
+    }
+
+    /// One page in a window, its sections and its root.
+    struct OnePage {
+        window: WindowHandle<PageRoot>,
+        page: Entity<Page>,
+        sections: Vec<Entity<Section>>,
+    }
+
+    impl OnePage {
+        fn open(cx: &mut TestAppContext, embed: Embed, kept: bool) -> Self {
+            let sections: Vec<_> = (0..3)
+                .map(|i| {
+                    cx.new(|_| Section {
+                        value: i,
+                        renders: 0,
+                    })
+                })
+                .collect();
+            let page = cx.new({
+                let sections = sections.clone();
+                move |_| Page {
+                    stale: vec![false; sections.len()],
+                    sections,
+                    kept,
+                    gap: 0.,
+                    width: 300.,
+                    text: shade(3),
+                    renders: 0,
+                }
+            });
+            let window = cx.add_window({
+                let page = page.clone();
+                move |_, _| PageRoot { page, embed }
+            });
+            cx.run_until_parked();
+            Self {
+                window,
+                page,
+                sections,
+            }
+        }
+
+        /// What its last frame drew: each quad's bounds, clip and color.
+        fn quads(&self, cx: &mut TestAppContext) -> Vec<String> {
+            let mut quads = self
+                .window
+                .update(cx, |_, window, _| {
+                    window
+                        .rendered_frame
+                        .scene
+                        .quads
+                        .iter()
+                        .map(|quad| {
+                            format!(
+                                "{:?} {:?} {:?}",
+                                quad.bounds, quad.content_mask, quad.background
+                            )
+                        })
+                        .collect::<Vec<_>>()
+                })
+                .unwrap();
+            quads.sort();
+            quads
+        }
+    }
+
+    /// A page of kept sections in a kept page, and the same page drawn whole in another
+    /// window, changed alike, step by step (Astryx patch R84).
+    struct Pages {
+        kept: OnePage,
+        plain: OnePage,
+    }
+
+    impl Pages {
+        fn open(cx: &mut TestAppContext) -> Self {
+            Self::open_with(cx, Embed::Kept)
+        }
+
+        fn open_with(cx: &mut TestAppContext, embed: Embed) -> Self {
+            Self {
+                kept: OnePage::open(cx, embed, true),
+                plain: OnePage::open(cx, Embed::Plain, false),
+            }
+        }
+
+        /// Changes both pages and draws them, as a push that notifies the page does.
+        fn page(&self, cx: &mut TestAppContext, f: impl Fn(&mut Page)) {
+            for one in [&self.kept, &self.plain] {
+                one.page.update(cx, |page, cx| {
+                    f(page);
+                    cx.notify();
+                });
+            }
+            cx.run_until_parked();
+        }
+
+        /// Gives a section a new value, notifying it, or (`notify` false) through its page,
+        /// which calls it stale for the frame that draws it (`ViewElement::stale`).
+        fn section(&self, cx: &mut TestAppContext, index: usize, value: u32, notify: bool) {
+            for one in [&self.kept, &self.plain] {
+                one.sections[index].update(cx, |section, cx| {
+                    section.value = value;
+                    if notify {
+                        cx.notify();
+                    }
+                });
+                if !notify {
+                    one.page.update(cx, |page, cx| {
+                        page.stale[index] = true;
+                        cx.notify();
+                    });
+                }
+            }
+            cx.run_until_parked();
+            for one in [&self.kept, &self.plain] {
+                one.page.update(cx, |page, _| page.stale[index] = false);
+            }
+        }
+
+        /// Draws both windows from scratch (`Window::refresh`).
+        fn refresh(&self, cx: &mut TestAppContext) {
+            for one in [&self.kept, &self.plain] {
+                one.window
+                    .update(cx, |_, window, _| window.refresh())
+                    .unwrap();
+            }
+            cx.run_until_parked();
+        }
+
+        /// The kept page's draws and each of its sections'.
+        fn renders(&self, cx: &mut TestAppContext) -> (usize, Vec<usize>) {
+            let page = self.kept.page.read_with(cx, |page, _| page.renders);
+            let sections = self
+                .kept
+                .sections
+                .iter()
+                .map(|section| section.read_with(cx, |section, _| section.renders))
+                .collect();
+            (page, sections)
+        }
+
+        /// The kept page drew what the page drawn whole drew.
+        fn assert_same(&self, cx: &mut TestAppContext, step: &str) {
+            let kept = self.kept.quads(cx);
+            assert!(!kept.is_empty(), "{step}: nothing drawn");
+            assert_eq!(
+                kept,
+                self.plain.quads(cx),
+                "{step}: the kept page drew otherwise"
+            );
+        }
+    }
+
+    /// Astryx patch R84: kept sections of a kept page that is drawn again replay their last
+    /// frame when nothing they read changed, and draw what the page drawn whole draws.
+    #[crate::test]
+    fn kept_sections_of_a_page_drawn_again_replay_when_nothing_they_read_changed(
+        cx: &mut TestAppContext,
+    ) {
+        let pages = Pages::open(cx);
+        pages.assert_same(cx, "opened");
+        let (page, sections) = pages.renders(cx);
+        let nodes = pages
+            .kept
+            .window
+            .update(cx, |_, window, _| window.layout_node_count())
+            .unwrap();
+        for push in 1..=3 {
+            pages.page(cx, |_| {});
+            pages.assert_same(cx, "a push");
+            assert_eq!(
+                pages.renders(cx),
+                (page + push, sections.clone()),
+                "push {push}"
+            );
+        }
+        assert_eq!(
+            pages
+                .kept
+                .window
+                .update(cx, |_, window, _| window.layout_node_count())
+                .unwrap(),
+            nodes,
+            "the kept sections' layout nodes are kept, not lost or duplicated"
+        );
+    }
+
+    /// Astryx patch R84: a kept section inside a kept page drawn again is drawn again when
+    /// something it reads changed: notified, called stale by its page, moved or resized, or
+    /// under another text style; and all of them after a refresh. The equivalence test: each
+    /// step's frame is the frame of the same page drawn whole, checked before the draws are
+    /// counted, so a section that should draw again and replays its stale frame fails it
+    /// (planted: the stale call, the notify or the bounds ignored under a kept view drawn
+    /// again; the text style ignored at the layout is caught at the prepaint, by its key).
+    #[crate::test]
+    fn a_kept_section_draws_again_when_what_it_reads_changed(cx: &mut TestAppContext) {
+        let pages = Pages::open(cx);
+        let (_, first) = pages.renders(cx);
+        let drawn = |more: [usize; 3]| -> Vec<usize> {
+            first.iter().zip(more).map(|(a, b)| a + b).collect()
+        };
+
+        pages.section(cx, 1, 7, true);
+        pages.assert_same(cx, "a section notified");
+        assert_eq!(pages.renders(cx).1, drawn([0, 1, 0]), "notified");
+
+        pages.section(cx, 2, 9, false);
+        pages.assert_same(cx, "a section called stale");
+        assert_eq!(pages.renders(cx).1, drawn([0, 1, 1]), "called stale");
+
+        pages.page(cx, |_| {});
+        pages.assert_same(cx, "a push after");
+        assert_eq!(pages.renders(cx).1, drawn([0, 1, 1]), "then kept again");
+
+        pages.section(cx, 0, 40, true);
+        pages.assert_same(cx, "a section grew");
+        assert_eq!(
+            pages.renders(cx).1,
+            drawn([1, 2, 2]),
+            "a taller section moves those after it"
+        );
+
+        pages.page(cx, |page| page.gap = 13.);
+        pages.assert_same(cx, "the sections moved");
+        assert_eq!(pages.renders(cx).1, drawn([2, 3, 3]), "moved");
+
+        pages.page(cx, |page| page.width = 240.);
+        pages.assert_same(cx, "the sections resized");
+        assert_eq!(pages.renders(cx).1, drawn([3, 4, 4]), "resized");
+
+        pages.page(cx, |page| page.text = shade(11));
+        pages.assert_same(cx, "another text style");
+        assert_eq!(pages.renders(cx).1, drawn([4, 5, 5]), "another text style");
+
+        pages.refresh(cx);
+        pages.assert_same(cx, "refreshed");
+        assert_eq!(pages.renders(cx).1, drawn([5, 6, 6]), "refreshed");
+
+        pages.page(cx, |_| {});
+        pages.assert_same(cx, "a push after a refresh");
+        assert_eq!(pages.renders(cx).1, drawn([5, 6, 6]), "and kept again");
+    }
+
+    /// Astryx patch R84 leaves a cached view as it was: a kept view under a cached view
+    /// that is drawn again is drawn again.
+    #[crate::test]
+    fn kept_sections_of_a_cached_page_drawn_again_draw_again(cx: &mut TestAppContext) {
+        let pages = Pages::open_with(cx, Embed::Cached);
+        let (page, sections) = pages.renders(cx);
+        pages.page(cx, |_| {});
+        assert_eq!(
+            pages.renders(cx),
+            (page + 1, sections.iter().map(|n| n + 1).collect())
+        );
+        pages.assert_same(cx, "a cached page drawn again");
     }
 
     struct Label(&'static str);
