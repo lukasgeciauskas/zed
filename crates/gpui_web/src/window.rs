@@ -68,9 +68,9 @@ pub(crate) struct WebWindowInner {
     pub(crate) viewport: RefCell<WebViewport>,
     pub(crate) has_device_pixel_support: bool,
     pub(crate) is_mac: bool,
-    /// Astryx patch R79: whether a wheel event in pixels can be a mouse wheel's notch: in
-    /// Chromium off macOS (`crate::wheel_notch`).
-    pub(crate) pixel_wheel_notches: bool,
+    /// Astryx patch R79: how a wheel event in pixels can be a mouse wheel's notch: in
+    /// Chromium and Firefox off macOS, each its own way (`crate::wheel_notch`).
+    pub(crate) pixel_wheel_notches: crate::wheel_notch::PixelNotches,
     pub(crate) touch_input: bool,
     pub(crate) state: RefCell<WebWindowMutableState>,
     pub(crate) callbacks: RefCell<WebWindowCallbacks>,
@@ -240,13 +240,15 @@ impl WebWindow {
         };
 
         let is_mac = is_mac_platform(&browser_window);
-        // Chromium alone has `navigator.userAgentData`.
-        let pixel_wheel_notches = !is_mac
-            && js_sys::Reflect::has(
-                &browser_window.navigator(),
-                &JsValue::from_str("userAgentData"),
-            )
-            .unwrap_or(false);
+        // Chromium alone has `navigator.userAgentData`, Firefox alone `window.mozInnerScreenX`.
+        let has = |target: &JsValue, name: &str| {
+            js_sys::Reflect::has(target, &JsValue::from_str(name)).unwrap_or(false)
+        };
+        let pixel_wheel_notches = crate::wheel_notch::PixelNotches::of_browser(
+            is_mac,
+            has(&browser_window.navigator(), "userAgentData"),
+            has(&browser_window, "mozInnerScreenX"),
+        );
 
         let inner = Rc::new(WebWindowInner {
             browser_window,
