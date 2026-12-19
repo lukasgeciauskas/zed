@@ -14,7 +14,9 @@
 //!   `ease-in-out` for 12 frames at 60 Hz below 120 px, down to 6 frames from 480 px:
 //!   `kMouseWheel`'s `kInverseDelta` duration. A new notch retargets it, keeping its
 //!   velocity, as `UpdateTarget` does.
-//! - A keyboard scroll that snaps nothing eases along `ease-in-out` for 9 frames (`kConstant`).
+//! - A wheel's notch or a key that snaps nothing glides (Astryx patch R79):
+//!   `cubic-bezier(0.4, 0.8, 0.6, 1)` for 9 frames at 60 Hz (150 ms), from the event; the next
+//!   notch or key goes on from its target, keeping the velocity (`UpdateTarget`).
 //! - A fling in a snap container is replaced by `SnapFlingCurve`: a geometric decay of 0.92 a
 //!   16 ms frame toward the snap position its momentum predicts.
 
@@ -135,8 +137,6 @@ impl Bezier {
     }
 }
 
-/// `kConstantDuration`, in frames at 60 Hz.
-const CONSTANT_DURATION: f64 = 9.;
 /// `kDurationDivisor`: frames to seconds.
 const DURATION_DIVISOR: f64 = 60.;
 /// `kEaseInOutControlPoints`: CSS `ease-in-out`.
@@ -170,8 +170,6 @@ const GLIDE_CURVE: (f64, f64, f64, f64) = (0.4, 0.8, 0.6, 1.);
 pub(crate) enum CurveKind {
     /// `kProgrammatic` with `kDeltaBased` durations.
     Programmatic,
-    /// `kKeyboard` with a `kConstant` duration.
-    Keyboard,
     /// `kMouseWheel` with `kInverseDelta` durations: wheel notches and the snap after a
     /// gesture.
     MouseWheel,
@@ -220,7 +218,6 @@ impl ScrollCurve {
     pub fn segment_duration(kind: CurveKind, delta: Point<f32>) -> f64 {
         let delta = maximum_dimension(delta).abs();
         let frames = match kind {
-            CurveKind::Keyboard => CONSTANT_DURATION,
             CurveKind::Programmatic => delta
                 .sqrt()
                 .min(PROGRAMMATIC_MAX_DURATION * DURATION_DIVISOR),
@@ -235,7 +232,7 @@ impl ScrollCurve {
     fn easing(kind: CurveKind, slope: Option<f64>) -> Bezier {
         let (x1, y1, x2, y2) = match kind {
             CurveKind::Programmatic => PROGRAMMATIC_CURVE,
-            CurveKind::Keyboard | CurveKind::MouseWheel => EASE_IN_OUT,
+            CurveKind::MouseWheel => EASE_IN_OUT,
             CurveKind::Glide => {
                 let (x1, y1, x2, y2) = GLIDE_CURVE;
                 let y1 = slope.map_or(y1, |slope| (x1 * slope).clamp(x1, 1.));
@@ -456,11 +453,10 @@ impl SnapFlingCurve {
 pub(crate) enum MotionKind {
     /// A smooth programmatic scroll, or the snap a key or script asked for.
     Programmatic,
-    /// A keyboard scroll that snapped nothing.
-    Keyboard,
     /// A wheel's notches in a snap container, aimed at their snap position.
     Wheel,
-    /// Astryx patch R79: a wheel's notches elsewhere, gliding to where they would have jumped.
+    /// Astryx patch R79: a wheel's notches elsewhere, or keys that snap nothing, gliding to
+    /// where they would have jumped.
     Glide,
     /// The snap at the end of a gesture or a scrollbar drag.
     GestureSnap,
@@ -674,7 +670,6 @@ impl ScrollMotion {
         if let Curve::Pending(target) = animation.curve {
             let kind = match animation.kind {
                 MotionKind::Programmatic => CurveKind::Programmatic,
-                MotionKind::Keyboard => CurveKind::Keyboard,
                 MotionKind::Wheel | MotionKind::GestureSnap | MotionKind::Fling => {
                     CurveKind::MouseWheel
                 }
@@ -1149,14 +1144,10 @@ impl ScrollMotion {
             direction.x * length(self.viewport.width, max.x),
             direction.y * length(self.viewport.height, max.y),
         );
-        // `DesiredTargetOffset`: a key during a key's animation, or a wheel's glide (Astryx
-        // patch R79), goes on from its target.
+        // `DesiredTargetOffset`: a key during a glide (a key's or a wheel's, Astryx patch R79)
+        // goes on from its target.
         let base = match self.animation {
-            Some(animation)
-                if matches!(animation.kind, MotionKind::Keyboard | MotionKind::Glide) =>
-            {
-                animation.target()
-            }
+            Some(animation) if animation.kind == MotionKind::Glide => animation.target(),
             _ => current,
         };
         let target = clamp_position(base + delta, max);
@@ -1167,8 +1158,9 @@ impl ScrollMotion {
             self.animation = None;
             return Some(Some(target));
         }
+        // Astryx patch R79: a key glides as a wheel's notch does, one motion with it.
         let now = self.last_tick;
-        self.retarget(MotionKind::Keyboard, now, target, None);
+        self.retarget(MotionKind::Glide, now, target, None);
         Some(None)
     }
 }
@@ -1232,8 +1224,9 @@ mod tests {
         assert!(close(d(CurveKind::Programmatic, 400.), 20. / 60., 1e-9));
         assert!(close(d(CurveKind::Programmatic, -900.), 0.5, 1e-9));
         assert!(close(d(CurveKind::Programmatic, 100_000.), 1.5, 1e-9));
-        // kConstant: 9 frames.
-        assert!(close(d(CurveKind::Keyboard, 40.), 0.15, 1e-9));
+        // Astryx patch R79: a glide (a notch or a key), 9 frames whatever the distance.
+        assert!(close(d(CurveKind::Glide, 40.), 0.15, 1e-9));
+        assert!(close(d(CurveKind::Glide, 4000.), 0.15, 1e-9));
         // kInverseDelta: 12 frames up to 120 px, 6 from 480 px, linear between.
         assert!(close(d(CurveKind::MouseWheel, 100.), 0.2, 1e-9));
         assert!(close(d(CurveKind::MouseWheel, 300.), 9. / 60., 1e-9));
@@ -1594,5 +1587,57 @@ mod tests {
         // The frame held it short of where the glide left it (its range shrank): it stops.
         assert_eq!(motion.tick(at(25), point(0., first.y - 10.)), None);
         assert!(!motion.is_animating());
+    }
+
+    #[test]
+    fn keys_and_notches_share_one_glide() {
+        let start = Instant::now();
+        let at = |ms: u64| start + std::time::Duration::from_millis(ms);
+        let max = point(0., 10_000.);
+        let mut motion = ScrollMotion::default();
+        let notch = |motion: &mut ScrollMotion, ms: u64, current: f32| {
+            motion.user_scroll(
+                at(ms),
+                point(0., current),
+                max,
+                point(0., 100.),
+                false,
+                true,
+                crate::TouchPhase::Moved,
+                None,
+            )
+        };
+        assert_eq!(notch(&mut motion, 0, 0.), InputOutcome::Consumed(None));
+        let mut position = motion.tick(at(30), point(0., 0.)).unwrap().y;
+        // An arrow 30 ms in: one glide, aimed 40 px past the notch's target.
+        assert_eq!(
+            motion.keyboard(point(0., position), max, KeyStep::Line, point(0., 1.), true),
+            Some(None)
+        );
+        assert_eq!(motion.animation_kind(), Some(MotionKind::Glide));
+        assert_eq!(motion.animation_target(), Some(point(0., 140.)));
+        let mut last = position;
+        for ms in (35..=90).step_by(5) {
+            position = motion.tick(at(ms), point(0., position)).unwrap().y;
+            assert!(
+                position > last,
+                "it never stops: {position} after {last} at {ms} ms"
+            );
+            last = position;
+        }
+        // A notch 90 ms in goes on from there too.
+        assert_eq!(
+            notch(&mut motion, 90, position),
+            InputOutcome::Consumed(None)
+        );
+        let mut ms = 90;
+        while motion.is_animating() {
+            ms += 5;
+            if let Some(moved) = motion.tick(at(ms), point(0., position)) {
+                position = moved.y;
+            }
+            assert!(ms < 1000);
+        }
+        assert_eq!(position, 240., "where the jumps end: 100 + 40 + 100");
     }
 }

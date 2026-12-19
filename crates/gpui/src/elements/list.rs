@@ -10,8 +10,8 @@
 use crate::{
     Along as _, AnyElement, App, AvailableSpace, Axis, Bounds, ContentMask, DispatchPhase, Edges,
     Element, EntityId, FocusHandle, GlobalElementId, Hitbox, HitboxBehavior, InspectorElementId,
-    Overflow, Pixels, Point, ScrollDelta, ScrollEvent, Size, Style, StyleRefinement, Styled,
-    Window, point, px, size,
+    Overflow, Pixels, Point, ScrollDelta, ScrollEvent, ScrollSource, Size, Style, StyleRefinement,
+    Styled, Window, point, px, size,
 };
 use refineable::Refineable as _;
 use std::{cell::RefCell, collections::VecDeque, ops::Range, rc::Rc};
@@ -71,6 +71,15 @@ struct StateInner {
     measuring_behavior: ListMeasuringBehavior,
     item_measurement_ready: Option<Box<dyn Fn(usize, &App) -> bool>>,
     follow_state: FollowState,
+    /// Astryx patch R79: a wheel's notches gliding the list, in its scroll top's pixels.
+    glide: Option<ListGlide>,
+}
+
+/// Astryx patch R79: a glide of the list's scroll top, from `start` (the first notch's time).
+#[derive(Clone, Copy)]
+struct ListGlide {
+    curve: super::smooth_scroll::ScrollCurve,
+    start: scheduler::Instant,
 }
 
 #[derive(Clone, Copy)]
@@ -321,6 +330,7 @@ impl ListState {
             measuring_behavior: ListMeasuringBehavior::default(),
             item_measurement_ready: None,
             follow_state: FollowState::default(),
+            glide: None,
         })))
     }
 
@@ -908,6 +918,48 @@ impl StateInner {
         cx.notify(current_view);
     }
 
+    /// Astryx patch R79: a wheel's notch of `delta` glides the list to where it would have
+    /// jumped (from the running glide's target, held in the range), eased out over 150 ms.
+    /// False when it is at its end and no glide runs: the notch goes on as before.
+    fn glide_notch(&mut self, delta: Point<Pixels>, now: scheduler::Instant) -> bool {
+        use super::smooth_scroll::{CurveKind, ScrollCurve};
+        let Some(bounds) = self.last_layout_bounds else {
+            return false;
+        };
+        if self.reset || delta.y == px(0.) {
+            return false;
+        }
+        let padding = self.last_padding.unwrap_or_default();
+        let max = (self.items.summary().height + padding.top + padding.bottom - bounds.size.height)
+            .max(px(0.));
+        let current = f32::from(self.scroll_top(&self.logical_scroll_top()));
+        let base = self.glide.map_or(current, |glide| glide.curve.target().y);
+        let target = (base - f32::from(delta.y)).clamp(0., f32::from(max));
+        if target == base {
+            return self.glide.is_some();
+        }
+        if delta.y > px(0.) {
+            self.follow_state.stop_following();
+        }
+        match self.glide.as_mut() {
+            Some(glide) => glide.curve.update_target(
+                now.saturating_duration_since(glide.start).as_secs_f64(),
+                point(0., target),
+            ),
+            None => {
+                self.glide = Some(ListGlide {
+                    curve: ScrollCurve::new(
+                        CurveKind::Glide,
+                        point(0., current),
+                        point(0., target),
+                    ),
+                    start: now,
+                })
+            }
+        }
+        true
+    }
+
     fn logical_scroll_top(&self) -> ListOffset {
         self.scroll_anchor
             .map(|anchor| anchor.position)
@@ -953,6 +1005,9 @@ impl StateInner {
     }
 
     fn set_scroll_anchor(&mut self, position: Option<ListOffset>) {
+        // Astryx patch R79: anything that sets the scroll top (a script, the scrollbar, a
+        // precise scroll, a reset) stops a wheel's glide; the glide's own steps take it out first.
+        self.glide = None;
         let Some(position) = position else {
             self.scroll_anchor = None;
             return;
@@ -1532,6 +1587,33 @@ impl Element for List {
         let state = &mut *self.state.0.borrow_mut();
         state.reset = false;
 
+        // Astryx patch R79: a wheel's glide moves the list a step each frame, as a scroll.
+        if let Some(glide) = state.glide.take() {
+            let elapsed = cx
+                .background_executor()
+                .now()
+                .saturating_duration_since(glide.start)
+                .as_secs_f64();
+            let to = px(glide.curve.value(elapsed).y);
+            let logical = state.logical_scroll_top();
+            let step = state.scroll_top(&logical) - to;
+            if step != px(0.) {
+                let current_view = window.current_view();
+                state.scroll(
+                    &logical,
+                    bounds.size.height,
+                    point(px(0.), step),
+                    current_view,
+                    window,
+                    cx,
+                );
+            }
+            if elapsed < glide.curve.duration() {
+                state.glide = Some(glide);
+                window.request_animation_frame();
+            }
+        }
+
         let mut style = Style::default();
         style.refine(&self.style);
 
@@ -1614,6 +1696,15 @@ impl Element for List {
                 return;
             }
             if phase == DispatchPhase::Bubble && hitbox_id.should_handle_scroll(window) {
+                // Astryx patch R79: a wheel's notch glides (unless motion is reduced).
+                if event.source == ScrollSource::Wheel && !cx.reduce_motion() {
+                    let now = cx.background_executor().now();
+                    let delta = event.delta.pixel_delta(px(20.));
+                    if list_state.0.borrow_mut().glide_notch(delta, now) {
+                        cx.notify(current_view);
+                        return;
+                    }
+                }
                 accumulated_scroll_delta = accumulated_scroll_delta.coalesce(event.delta);
                 let pixel_delta = accumulated_scroll_delta.pixel_delta(px(20.));
                 list_state.0.borrow_mut().scroll(
@@ -3848,5 +3939,68 @@ mod test {
             .w_full()
             .h_full()
         }
+    }
+
+    /// Astryx patch R79: a wheel's notch glides the list on the clock to where it would have
+    /// jumped, moving on every frame; a pointer's pixels move it in the same event.
+    #[gpui::test]
+    fn a_wheel_notch_glides_the_list(cx: &mut TestAppContext) {
+        let cx = cx.add_empty_window();
+        // 100 items × 50px, a 200px viewport.
+        let state = ListState::new(100, crate::ListAlignment::Top, px(0.)).measure_all();
+
+        struct TestView(ListState);
+        impl Render for TestView {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                list(self.0.clone(), |_, _, _| {
+                    div().h(px(50.)).w_full().into_any()
+                })
+                .w_full()
+                .h_full()
+            }
+        }
+
+        let view = cx.update(|_, cx| cx.new(|_| TestView(state.clone())));
+        let draw = |cx: &mut crate::VisualTestContext| {
+            cx.draw(point(px(0.), px(0.)), size(px(100.), px(200.)), |_, _| {
+                view.clone().into_any_element()
+            });
+        };
+        let top = |state: &ListState| {
+            let offset = state.logical_scroll_top();
+            px(50.) * offset.item_ix as f32 + offset.offset_in_item
+        };
+        draw(cx);
+        cx.simulate_event(ScrollEvent {
+            position: point(px(50.), px(100.)),
+            delta: ScrollDelta::Pixels(point(px(0.), px(-100.))),
+            source: crate::ScrollSource::Wheel,
+            ..Default::default()
+        });
+        assert_eq!(top(&state), px(0.), "a notch glides, from the next frame");
+        let mut last = px(0.);
+        let mut frames = 0;
+        while last != px(100.) {
+            cx.executor()
+                .advance_clock(std::time::Duration::from_millis(5));
+            draw(cx);
+            let now = top(&state);
+            assert!(
+                now > last,
+                "it moves on every frame: {now:?} after {last:?}"
+            );
+            assert!(now - last <= px(25.), "a quarter of a notch at most");
+            last = now;
+            frames += 1;
+            assert!(frames <= 31, "it reaches its target in 150 ms");
+        }
+
+        // A pointer's pixels (a trackpad) move it at once.
+        cx.simulate_event(ScrollEvent {
+            position: point(px(50.), px(100.)),
+            delta: ScrollDelta::Pixels(point(px(0.), px(-40.))),
+            ..Default::default()
+        });
+        assert_eq!(top(&state), px(140.));
     }
 }
