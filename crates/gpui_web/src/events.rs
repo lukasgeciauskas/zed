@@ -778,8 +778,11 @@ impl WebWindowInner {
         let modifiers = modifiers_from_wheel_event(mouse_event, this.is_mac);
 
         let delta_mode = event.delta_mode();
-        let delta = if delta_mode == 1 {
-            ScrollDelta::Lines(point(-event.delta_x() as f32, -event.delta_y() as f32))
+        // Astryx patch R79: a notch in lines reaches the app in pixels, as Chromium's does.
+        let delta = if let Some((x, y)) =
+            crate::wheel_notch::line_pixels(delta_mode, (event.delta_x(), event.delta_y()))
+        {
+            ScrollDelta::Pixels(point(px(-x as f32), px(-y as f32)))
         } else {
             ScrollDelta::Pixels(point(
                 px(-event.delta_x() as f32),
@@ -793,7 +796,7 @@ impl WebWindowInner {
         }
 
         // Astryx patch R79: a mouse wheel's notch glides in a scroller; its delta stays as the
-        // browser gave it. `deltaMode` is read above before the deltas: Firefox then gives a
+        // browser gave it (lines in Firefox's pixels). `deltaMode` is read above before the deltas: Firefox then gives a
         // notch in lines (`crate::wheel_notch::PixelNotches::Firefox` for a page whose script
         // read a delta first).
         let legacy = |name: &str| {

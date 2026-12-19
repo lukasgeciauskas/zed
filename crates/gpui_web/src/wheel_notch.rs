@@ -11,6 +11,20 @@ const NOTCH_PIXELS: f64 = 16.;
 /// Firefox's legacy `wheelDelta` for an event that counted no ticks: three units a CSS pixel
 /// (`WheelEvent::kTrustedDeltaToWheelDelta`).
 const FIREFOX_UNITS_A_PIXEL: f64 = 3.;
+/// `WheelEvent.DOM_DELTA_LINE`.
+const DOM_DELTA_LINE: u32 = 1;
+/// A line of a wheel event in lines, in CSS pixels: Firefox's own (its default font's line).
+/// Its notch, the system's 3 lines at its 200% override, moves its pages 102 px (LAM ASM's wheel
+/// driver, 2026-12-19), as Chromium's 100.
+const LINE_PIXELS: f64 = 17.;
+
+/// Astryx patch R79: a wheel event's movement in CSS pixels where it came in lines (Firefox's
+/// mouse wheel, read `deltaMode` first), so a notch moves a page as far as in the browser's
+/// own pages and reaches the app as Chromium's does, in pixels; else `None` (pixels, and
+/// pages as before).
+pub(crate) fn line_pixels(delta_mode: u32, delta: (f64, f64)) -> Option<(f64, f64)> {
+    (delta_mode == DOM_DELTA_LINE).then(|| (delta.0 * LINE_PIXELS, delta.1 * LINE_PIXELS))
+}
 
 /// How a browser's wheel events in pixels carry a mouse wheel's notches.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -95,7 +109,7 @@ fn pixel_axis_is_notch(delta: f64, wheel_delta: Option<f64>, pixel_notches: Pixe
 
 #[cfg(test)]
 mod tests {
-    use super::{PixelNotches, is_wheel_notch};
+    use super::{PixelNotches, is_wheel_notch, line_pixels};
 
     const PIXELS: u32 = 0;
     const LINES: u32 = 1;
@@ -472,6 +486,23 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn a_notch_in_lines_moves_as_far_as_in_firefoxs_own_pages() {
+        // Firefox's notch, read deltaMode first: 6 lines, 102 px as its own pages move.
+        for read in firefox_notches_mode_read_first() {
+            let (mode, delta, _) = read;
+            let pixels = line_pixels(mode, delta).expect("in lines");
+            assert_eq!(pixels, (0., delta.1 * 17.));
+        }
+        assert_eq!(line_pixels(LINES, (0., 6.)), Some((0., 102.)));
+        assert_eq!(line_pixels(LINES, (-3., 0.)), Some((-51., 0.)));
+        // Pixels (Chromium's notch, a trackpad) and pages are left as they came.
+        for read in chrome_notches().into_iter().chain(firefox_trackpad()) {
+            assert_eq!(line_pixels(read.0, read.1), None);
+        }
+        assert_eq!(line_pixels(PAGES, (0., 1.)), None);
     }
 
     #[test]
