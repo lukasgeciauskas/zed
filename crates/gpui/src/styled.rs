@@ -1,9 +1,10 @@
 use crate::{
-    self as gpui, AbsoluteLength, AlignContent, AlignItems, AlignSelf, BorderStyle, CursorStyle,
-    DefiniteLength, Display, Fill, FlexDirection, FlexWrap, Font, FontFeatures, FontStyle,
-    FontWeight, GridAutoFlow, GridPlacement, GridTemplate, GridTemplateMinSize, GridTrack, Hsla,
-    JustifyContent, Length, SharedString, StrikethroughStyle, StyleRefinement, TextAlign,
-    TextOverflow, TextStyleRefinement, UnderlineStyle, WhiteSpace, point, px, relative, rems,
+    self as gpui, AbsoluteLength, AlignContent, AlignItems, AlignSelf, Background, BorderStyle,
+    CursorStyle, DefiniteLength, Display, Fill, FlexDirection, FlexWrap, Font, FontFeatures,
+    FontStyle, FontWeight, GridAutoFlow, GridPlacement, GridTemplate, GridTemplateMinSize,
+    GridTrack, Hsla, JustifyContent, Length, SharedString, StrikethroughStyle, StyleRefinement,
+    TextAlign, TextOverflow, TextStyleRefinement, UnderlineStyle, WhiteSpace, point, px, relative,
+    rems,
 };
 pub use gpui_macros::{
     border_style_methods, box_shadow_style_methods, cursor_style_methods, margin_style_methods,
@@ -844,6 +845,39 @@ pub trait Styled: Sized {
     /// Sets the border style of the element.
     fn border_dashed(mut self) -> Self {
         self.style().border_style = Some(BorderStyle::Dashed);
+        self
+    }
+
+    /// Paints this element's border with a gradient over its whole box instead of
+    /// `border_color` (Astryx patch R88): `div().border_1().border_gradient(...)`. Up to five
+    /// stops ([`crate::linear_gradient_stops`]); forced colors keep the border and drop the
+    /// gradient.
+    fn border_gradient(mut self, gradient: impl Into<Background>) -> Self {
+        self.style().border_gradient = Some(Box::new(gradient.into()));
+        self
+    }
+
+    /// Gives this element, usually a thin line, a still glow that reaches `radius` past its
+    /// edges (Astryx patch R88). `gradient` is a color or a gradient along the element. It
+    /// is painted below the element's background and costs one rectangle.
+    fn glow(mut self, radius: impl Into<crate::Pixels>, gradient: impl Into<Background>) -> Self {
+        self.style().glow = Some(Box::new(crate::Glow {
+            gradient: gradient.into(),
+            radius: radius.into(),
+        }));
+        self
+    }
+
+    /// Lights this element's inner top edge and darkens its inner bottom edge, a line of one
+    /// pixel each, as a sheet of glass or metal catches light (Astryx patch R88); CSS
+    /// `box-shadow: inset 0 1px light, inset 0 -1px dark`. Added to the element's shadows.
+    fn bevel(mut self, light: impl Into<Hsla>, dark: impl Into<Hsla>) -> Self {
+        let one = crate::px(1.);
+        let zero = crate::px(0.);
+        self.style().box_shadow.get_or_insert_default().extend([
+            crate::BoxShadow::new(zero, one, light.into()).inset(),
+            crate::BoxShadow::new(zero, -one, dark.into()).inset(),
+        ]);
         self
     }
 

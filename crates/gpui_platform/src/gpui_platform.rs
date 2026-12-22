@@ -1023,3 +1023,263 @@ mod backdrop_filter_headless_tests {
         near(112, 24, [186.3, 114.3, 78.3]);
     }
 }
+
+/// Multi-stop gradients, gradient borders, a line's glow and the bevel (Astryx patch R88),
+/// drawn by each platform's headless renderer: Direct3D, Metal and wgpu.
+#[cfg(all(
+    test,
+    feature = "test-support",
+    any(target_os = "windows", target_os = "macos", target_os = "linux")
+))]
+mod gradient_headless_tests {
+    use super::*;
+    use gpui::{
+        AnyElement, AppContext as _, Background, Context, HeadlessAppContext, Hsla, IntoElement,
+        LinearColorStop, ParentElement as _, Render, Styled as _, Window, div, hsla,
+        linear_color_stop, linear_gradient_stops, px, rgb, size,
+    };
+    use std::sync::Arc;
+
+    struct Page(fn() -> AnyElement);
+
+    impl Render for Page {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div()
+                .size_full()
+                .relative()
+                .bg(rgb(0x000000))
+                .child((self.0)())
+        }
+    }
+
+    /// A picture's pixels, RGBA by row.
+    #[derive(PartialEq)]
+    struct Picture(Vec<u8>);
+
+    impl Picture {
+        fn pixel(&self, x: u32, y: u32) -> [u8; 4] {
+            let at = ((y * 100 + x) * 4) as usize;
+            [0, 1, 2, 3].map(|channel| self.0[at + channel])
+        }
+    }
+
+    /// `page` on black, 100 by 60 at a scale of 1.
+    fn draw(page: fn() -> AnyElement) -> Picture {
+        #[cfg(target_os = "windows")]
+        let _turn = super::windows_headless_tests::TURN
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut cx = HeadlessAppContext::with_platform(
+            headless_text_system(),
+            Arc::new(()),
+            current_headless_renderer,
+        );
+        let window = cx
+            .open_window(size(px(100.), px(60.)), |_, cx| cx.new(|_| Page(page)))
+            .unwrap();
+        cx.simulate_window_scale_factor_change(window.into(), 1.0);
+        cx.run_until_parked();
+        let image = cx.capture_screenshot(window.into()).unwrap();
+        assert_eq!((image.width(), image.height()), (100, 60));
+        Picture(image.into_raw())
+    }
+
+    #[track_caller]
+    fn assert_gray(image: &Picture, x: u32, y: u32, expected: i32, tolerance: i32) {
+        let [red, green, blue, _] = image.pixel(x, y);
+        assert!(
+            [red, green, blue]
+                .iter()
+                .all(|channel| (*channel as i32 - expected).abs() <= tolerance),
+            "pixel ({x}, {y}) was {red} {green} {blue}, expected {expected}"
+        );
+    }
+
+    fn white(alpha: f32) -> Hsla {
+        hsla(0., 0., 1., alpha)
+    }
+
+    fn stops<const COUNT: usize>(stops: [(f32, f32); COUNT]) -> [LinearColorStop; COUNT] {
+        stops.map(|(alpha, place)| linear_color_stop(white(alpha), place))
+    }
+
+    fn staircase(angle: f32) -> Background {
+        linear_gradient_stops(
+            angle,
+            stops([(0.2, 0.), (0.8, 0.25), (0.4, 0.5), (1.0, 0.75), (0.0, 1.0)]),
+        )
+    }
+
+    #[test]
+    fn a_background_draws_five_stops() {
+        let image = draw(|| {
+            div()
+                .absolute()
+                .left_0()
+                .top(px(10.))
+                .w(px(100.))
+                .h(px(20.))
+                .bg(staircase(90.))
+                .into_any_element()
+        });
+        // Pixel x is at (x + 0.5) %.
+        for (x, alpha) in [
+            (0, 0.212),
+            (12, 0.5),
+            (25, 0.792),
+            (37, 0.6),
+            (50, 0.412),
+            (62, 0.7),
+            (75, 0.98),
+            (87, 0.5),
+            (99, 0.02),
+        ] {
+            assert_gray(&image, x, 20, (alpha * 255.0_f32).round() as i32, 2);
+        }
+        assert_gray(&image, 50, 5, 0, 0);
+        assert_gray(&image, 50, 35, 0, 0);
+    }
+
+    #[test]
+    fn a_gradient_line_has_css_length_at_an_angle() {
+        // At 45 degrees over 60 x 40 the line runs from corner to corner; its middle is the
+        // box's middle and a corner off the line is also half way along it only in a square.
+        let image = draw(|| {
+            div()
+                .absolute()
+                .left_0()
+                .top_0()
+                .w(px(60.))
+                .h(px(40.))
+                .bg(linear_gradient_stops(45., stops([(0., 0.), (1., 1.)])))
+                .into_any_element()
+        });
+        // t = 0.5 + ((x - 30) * sin 45 - (y - 20) * cos 45) / ((60 + 40) * sin 45)
+        for (x, y) in [(1_u32, 38_u32), (30, 20), (58, 1), (10, 10), (50, 30)] {
+            let t = 0.5 + ((x as f32 + 0.5 - 30.) - (y as f32 + 0.5 - 20.)) / 100.;
+            assert_gray(&image, x, y, (t * 255.).round() as i32, 2);
+        }
+    }
+
+    #[test]
+    fn a_square_border_draws_the_gradient_and_nothing_inside() {
+        let image = draw(|| {
+            div()
+                .absolute()
+                .left(px(10.))
+                .top(px(10.))
+                .w(px(80.))
+                .h(px(40.))
+                .border_2()
+                .border_gradient(staircase(90.))
+                .into_any_element()
+        });
+        // The top edge, then the bottom one: one gradient across the whole box.
+        for (x, alpha) in [(20, 0.515), (30, 0.79), (50, 0.415), (70, 0.985)] {
+            for y in [10, 11, 48, 49] {
+                assert_gray(&image, x, y, (alpha * 255.0_f32).round() as i32, 3);
+            }
+        }
+        // The left edge is the first stop.
+        assert_gray(&image, 10, 30, 54, 3);
+        assert_gray(&image, 12, 30, 0, 0);
+        assert_gray(&image, 50, 12, 0, 0);
+        assert_gray(&image, 50, 30, 0, 0);
+        assert_gray(&image, 9, 30, 0, 0);
+    }
+
+    #[test]
+    fn a_rounded_border_draws_the_gradient_over_its_background() {
+        let image = draw(|| {
+            div()
+                .absolute()
+                .left(px(10.))
+                .top(px(10.))
+                .w(px(80.))
+                .h(px(40.))
+                .rounded(px(8.))
+                .bg(rgb(0x202020))
+                .border_2()
+                .border_gradient(staircase(90.))
+                .into_any_element()
+        });
+        // Over the background, as a flat border is.
+        let over = |alpha: f32| (alpha * 255. + (1. - alpha) * 32.).round() as i32;
+        for (x, alpha) in [(30, 0.79), (50, 0.415), (70, 0.985)] {
+            assert_gray(&image, x, 10, over(alpha), 3);
+            assert_gray(&image, x, 49, over(alpha), 3);
+        }
+        assert_gray(&image, 50, 30, 32, 0);
+        // Outside the corner.
+        assert_gray(&image, 10, 10, 0, 0);
+        assert_gray(&image, 89, 49, 0, 0);
+    }
+
+    #[test]
+    fn a_line_glows_along_its_gradient_and_fades_around_it() {
+        let image = draw(|| {
+            div()
+                .absolute()
+                .left(px(20.))
+                .top(px(30.))
+                .w(px(60.))
+                .h(px(1.))
+                .glow(
+                    px(10.),
+                    linear_gradient_stops(90., stops([(0.8, 0.), (0.2, 1.)])),
+                )
+                .into_any_element()
+        });
+        let gray = |x: u32, y: u32| image.pixel(x, y)[0] as i32;
+        // Along the line it follows the gradient.
+        assert_gray(&image, 21, 30, 200, 4);
+        assert_gray(&image, 50, 30, 128, 4);
+        assert_gray(&image, 78, 30, 56, 4);
+        // Around it, it fades to nothing at its radius, alike above and below.
+        for (near, far) in [(30, 32), (32, 35), (35, 39)] {
+            assert!(gray(30, near) > gray(30, far), "{near} {far}");
+        }
+        assert!((gray(30, 26) - gray(30, 34)).abs() <= 1);
+        assert_gray(&image, 30, 42, 0, 0);
+        assert_gray(&image, 30, 18, 0, 0);
+        assert_gray(&image, 8, 30, 0, 0);
+    }
+
+    #[test]
+    fn grain_is_fine_still_and_within_its_strength() {
+        fn page() -> AnyElement {
+            div()
+                .size_full()
+                .bg(Background::from(rgb(0x808080)).grain(0.04))
+                .into_any_element()
+        }
+        let image = draw(page);
+        let grays: Vec<i32> = image.0.chunks(4).map(|pixel| pixel[0] as i32).collect();
+        let mean = grays.iter().sum::<i32>() as f32 / grays.len() as f32;
+        assert!((mean - 128.).abs() < 1., "mean {mean}");
+        assert!(grays.iter().all(|gray| (gray - 128).abs() <= 11));
+        assert!(grays.iter().any(|gray| (gray - 128).abs() >= 8));
+        assert!(draw(page) == image, "the grain moved");
+    }
+
+    #[test]
+    fn a_bevel_lights_the_top_and_darkens_the_bottom() {
+        let image = draw(|| {
+            div()
+                .absolute()
+                .left(px(10.))
+                .top(px(10.))
+                .w(px(80.))
+                .h(px(40.))
+                .bg(rgb(0x404040))
+                .bevel(white(0.2), hsla(0., 0., 0., 0.5))
+                .into_any_element()
+        });
+        assert_gray(&image, 50, 10, 102, 1);
+        assert_gray(&image, 50, 11, 64, 0);
+        assert_gray(&image, 50, 48, 64, 0);
+        assert_gray(&image, 50, 49, 32, 1);
+        assert_gray(&image, 10, 30, 64, 0);
+        assert_gray(&image, 50, 9, 0, 0);
+    }
+}

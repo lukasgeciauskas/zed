@@ -148,6 +148,8 @@ struct Background {
     // 1u is LinearGradient
     // 2u is PatternSlash
     // 3u is Checkerboard
+    // 4u is MultiStopGradient (Astryx patch R88): `colors` holds five packed stops,
+    // `solid.h` the glow's radius, `solid.s` the grain, `pad` 1u for a border.
     tag: u32,
     // 0u is sRGB color
     // 1u is Oklab color
@@ -446,6 +448,88 @@ fn dither_offset(position: vec2<f32>) -> f32 {
     return (f32(threshold) + 0.5) * (1.0 / 8.0) - 1.0;
 }
 
+// A color stop of a multi-stop gradient (Astryx patch R88, `PackedStop` in color.rs): the
+// color as one whole number, 8 bits a channel, then the alpha and the place, 12 bits each.
+fn packed_stop_place(stop: vec2<f32>) -> f32 {
+    return (stop.y - floor(stop.y / 4096.0) * 4096.0) / 4095.0;
+}
+
+// The stop's color in the gradient's color space, premultiplied, as CSS mixes them.
+fn packed_stop_color(stop: vec2<f32>, color_space: u32) -> vec4<f32> {
+    let red = floor(stop.x / 65536.0);
+    let green_blue = stop.x - red * 65536.0;
+    let green = floor(green_blue / 256.0);
+    let alpha = floor(stop.y / 4096.0) / 4095.0;
+    var color = vec4<f32>(vec3<f32>(red, green, green_blue - green * 256.0) / 255.0, alpha);
+    if (color_space == 1u) {
+        color = linear_srgb_to_oklab(srgba_to_linear(color));
+    }
+    return vec4<f32>(color.rgb * alpha, alpha);
+}
+
+// A still value in [-1, +1) for a device pixel (Dave Hoskins' hash without sine, MIT).
+fn grain_offset(cell: vec2<f32>) -> f32 {
+    var p = fract(vec3<f32>(cell.x, cell.y, cell.x) * 0.1031);
+    p += dot(p, p.yzx + 33.33);
+    return fract((p.x + p.y) * p.z) * 2.0 - 1.0;
+}
+
+fn multi_stop_color(background: Background, bounds: Bounds, position: vec2<f32>) -> vec4<f32> {
+    // A glow's quad reaches its radius past the line it is for; the gradient is the line's.
+    let glow_radius = background.solid.h;
+    let half_size = max(bounds.size * 0.5 - glow_radius, vec2<f32>(0.0));
+    let from_center = position - (bounds.origin + bounds.size * 0.5);
+
+    let radians = background.gradient_angle_or_pattern_height * M_PI_F / 180.0;
+    let direction = vec2<f32>(sin(radians), -cos(radians));
+    let half_length = dot(abs(direction), half_size);
+    let t = 0.5 + 0.5 * dot(from_center, direction) / max(half_length, 1e-6);
+
+    let stop0 = vec2<f32>(background.colors[0].color.h, background.colors[0].color.s);
+    let stop1 = vec2<f32>(background.colors[0].color.l, background.colors[0].color.a);
+    let stop2 = vec2<f32>(background.colors[0].percentage, background.colors[1].color.h);
+    let stop3 = vec2<f32>(background.colors[1].color.s, background.colors[1].color.l);
+    let stop4 = vec2<f32>(background.colors[1].color.a, background.colors[1].percentage);
+    var before = stop0;
+    var after = stop0;
+    if (t >= packed_stop_place(stop0)) { after = stop1; }
+    if (t >= packed_stop_place(stop1)) { before = stop1; after = stop2; }
+    if (t >= packed_stop_place(stop2)) { before = stop2; after = stop3; }
+    if (t >= packed_stop_place(stop3)) { before = stop3; after = stop4; }
+    if (t >= packed_stop_place(stop4)) { before = stop4; after = stop4; }
+    let start = packed_stop_place(before);
+    let span = max(packed_stop_place(after) - start, 1e-6);
+    var color = mix(packed_stop_color(before, background.color_space),
+        packed_stop_color(after, background.color_space), saturate((t - start) / span));
+    color = vec4<f32>(color.rgb / max(color.a, 1e-6), color.a);
+    if (background.color_space == 1u) {
+        color = linear_to_srgba(max(oklab_to_linear_srgb(color), vec4<f32>(0.0)));
+    }
+
+    if (glow_radius > 0.0) {
+        let distance = length(max(abs(from_center) - half_size, vec2<f32>(0.0)));
+        let falloff = saturate(1.0 - distance / glow_radius);
+        color.a *= falloff * falloff;
+    }
+    if (color.a <= 0.0) {
+        return vec4<f32>(0.0);
+    }
+
+    let grain = background.solid.s;
+    if (grain > 0.0) {
+        let offset = grain_offset(floor(position - bounds.origin)) * grain;
+        // An opaque fill stays opaque.
+        let opaque_part = step(1.0, color.a);
+        color = vec4<f32>(color.rgb + offset, color.a * (1.0 + offset * (1.0 - opaque_part)));
+    }
+    // Half a level either way: enough against banding, too little to see on black.
+    let dither = dither_offset(position) * 0.5 / 255.0;
+    if (color.a >= 1.0) {
+        return saturate(vec4<f32>(color.rgb + dither, 1.0));
+    }
+    return saturate(vec4<f32>(color.rgb, color.a + dither));
+}
+
 fn background_color(prepared: PreparedBackground, background: Background, bounds: Bounds,
     position: vec2<f32>) -> vec4<f32> {
     var color = prepared.color0;
@@ -520,6 +604,9 @@ fn background_color(prepared: PreparedBackground, background: Background, bounds
             let x_index = floor(relative_position.x / cell_size);
             let y_index = floor(relative_position.y / cell_size);
             color.a *= saturate((x_index + y_index) % 2.0);
+        }
+        case 4u: {
+            color = multi_stop_color(background, bounds, position);
         }
         default: {}
     }
@@ -617,7 +704,13 @@ fn fs_quad(input: QuadVarying) -> @location(0) vec4<f32> {
     let quad = load_quad(input.quad_id);
     let prepared = PreparedBackground(input.background_color0, input.background_color1,
         input.background_tag);
-    let background = background_color(prepared, quad.background, quad.bounds, frag_position(input.position));
+    var background = background_color(prepared, quad.background, quad.bounds, frag_position(input.position));
+    var border_color = input.border_color;
+    if (input.background_tag == 4u && quad.background.pad == 1u) {
+        // The gradient paints the border, and nothing the inside (Astryx patch R88).
+        border_color = background;
+        background.a = 0.0;
+    }
     let unrounded = !has_rounded_corners(quad.corner_radii);
 
     let size = quad.bounds.size;
@@ -719,8 +812,6 @@ fn fs_quad(input: QuadVarying) -> @location(0) vec4<f32> {
 
     var color = background;
     if (border_sdf < antialias_threshold) {
-        var border_color = input.border_color;
-
         // Dashed border logic when border_style == 1
         if (quad.border_style == 1) {
             // Position along the perimeter in "dash space", where each dash

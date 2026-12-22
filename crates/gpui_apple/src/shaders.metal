@@ -124,6 +124,12 @@ fragment float4 quad_fragment(QuadFragmentInput input [[stage_in]],
   Quad quad = quads[input.quad_id];
   float4 background = background_color(input.background, quad.background,
                                        quad.bounds, frag_position(input.position, target_origin));
+  float4 border_color = input.border_color;
+  if (input.background.tag == 4u && quad.background.pad == 1u) {
+    // The gradient paints the border, and nothing the inside (Astryx patch R88).
+    border_color = background;
+    background.a = 0.0;
+  }
   bool unrounded = !has_rounded_corners(quad.corner_radii);
 
   float2 size = float2(quad.bounds.size.width, quad.bounds.size.height);
@@ -218,8 +224,6 @@ fragment float4 quad_fragment(QuadFragmentInput input [[stage_in]],
 
   float4 color = background;
   if (border_sdf < antialias_threshold) {
-    float4 border_color = input.border_color;
-
     // Dashed border logic when border_style == 1
     if (quad.border_style == 1) {
       // Position along the perimeter in "dash space", where each dash
@@ -1287,6 +1291,90 @@ float dither_offset(float2 position) {
   return (float(threshold) + 0.5) * (1.0 / 8.0) - 1.0;
 }
 
+// A color stop of a multi-stop gradient (Astryx patch R88, `PackedStop` in color.rs): the
+// color as one whole number, 8 bits a channel, then the alpha and the place, 12 bits each.
+float packed_stop_place(float2 stop) {
+  return (stop.y - floor(stop.y / 4096.0) * 4096.0) / 4095.0;
+}
+
+// The stop's color in the gradient's color space, premultiplied, as CSS mixes them.
+float4 packed_stop_color(float2 stop, uint color_space) {
+  float red = floor(stop.x / 65536.0);
+  float green_blue = stop.x - red * 65536.0;
+  float green = floor(green_blue / 256.0);
+  float alpha = floor(stop.y / 4096.0) / 4095.0;
+  float4 color = float4(float3(red, green, green_blue - green * 256.0) / 255.0, alpha);
+  if (color_space == 1u) {
+    color = srgb_to_oklab(color);
+  }
+  return float4(color.rgb * alpha, alpha);
+}
+
+// A still value in [-1, +1) for a device pixel (Dave Hoskins' hash without sine, MIT).
+float grain_offset(float2 cell) {
+  float3 p = fract(float3(cell.x, cell.y, cell.x) * 0.1031);
+  p += dot(p, p.yzx + 33.33);
+  return fract((p.x + p.y) * p.z) * 2.0 - 1.0;
+}
+
+// `colors` holds five packed stops, `solid.h` the glow's radius and `solid.s` the grain.
+float4 multi_stop_color(Background background, float2 origin, float2 size, float2 position) {
+  // A glow's quad reaches its radius past the line it is for; the gradient is the line's.
+  float glow_radius = background.solid.h;
+  float2 half_size = max(size * 0.5 - glow_radius, float2(0.0));
+  float2 from_center = position - (origin + size * 0.5);
+
+  float angle = background.gradient_angle_or_pattern_height * (M_PI_F / 180.0);
+  float2 direction = float2(sin(angle), -cos(angle));
+  float half_length = dot(abs(direction), half_size);
+  float t = 0.5 + 0.5 * dot(from_center, direction) / max(half_length, 1e-6);
+
+  float2 stop0 = float2(background.colors[0].color.h, background.colors[0].color.s);
+  float2 stop1 = float2(background.colors[0].color.l, background.colors[0].color.a);
+  float2 stop2 = float2(background.colors[0].percentage, background.colors[1].color.h);
+  float2 stop3 = float2(background.colors[1].color.s, background.colors[1].color.l);
+  float2 stop4 = float2(background.colors[1].color.a, background.colors[1].percentage);
+  float2 before = stop0;
+  float2 after = stop0;
+  if (t >= packed_stop_place(stop0)) { after = stop1; }
+  if (t >= packed_stop_place(stop1)) { before = stop1; after = stop2; }
+  if (t >= packed_stop_place(stop2)) { before = stop2; after = stop3; }
+  if (t >= packed_stop_place(stop3)) { before = stop3; after = stop4; }
+  if (t >= packed_stop_place(stop4)) { before = stop4; after = stop4; }
+  float start = packed_stop_place(before);
+  float span = max(packed_stop_place(after) - start, 1e-6);
+  float4 color = mix(packed_stop_color(before, background.color_space),
+                     packed_stop_color(after, background.color_space),
+                     saturate((t - start) / span));
+  color.rgb /= max(color.a, 1e-6);
+  if (background.color_space == 1u) {
+    color = oklab_to_srgb(color);
+  }
+
+  if (glow_radius > 0.0) {
+    float distance_to_line = length(max(abs(from_center) - half_size, float2(0.0)));
+    float falloff = saturate(1.0 - distance_to_line / glow_radius);
+    color.a *= falloff * falloff;
+  }
+  if (color.a <= 0.0) {
+    return float4(0.0);
+  }
+
+  float grain = background.solid.s;
+  if (grain > 0.0) {
+    float offset = grain_offset(floor(position - origin)) * grain;
+    // An opaque fill stays opaque.
+    float opaque_part = step(1.0, color.a);
+    color = float4(color.rgb + offset, color.a * (1.0 + offset * (1.0 - opaque_part)));
+  }
+  // Half a level either way: enough against banding, too little to see on black.
+  float dither = dither_offset(position) * 0.5 / 255.0;
+  if (color.a >= 1.0) {
+    return saturate(float4(color.rgb + dither, 1.0));
+  }
+  return saturate(float4(color.rgb, color.a + dither));
+}
+
 float4 background_color(PreparedBackground prepared, Background background,
                         Bounds_ScaledPixels bounds, float2 position) {
   float4 color = prepared.color0;
@@ -1364,6 +1452,10 @@ float4 background_color(PreparedBackground prepared, Background background,
       float x_index = floor(relative_position.x / cell_size);
       float y_index = floor(relative_position.y / cell_size);
       color.a *= saturate(fmod(x_index + y_index, 2.0));
+      break;
+    }
+    case 4: {
+      color = multi_stop_color(background, origin, size, position);
       break;
     }
   }

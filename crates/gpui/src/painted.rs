@@ -181,9 +181,13 @@ impl Window {
         element.background = painted.and_then(|background| background.as_solid());
         element.gradient = painted.is_some_and(|background| background.as_solid().is_none());
         element.border_widths = style.border_widths.to_pixels(rem_size);
+        // A gradient border counts as its first color (Astryx patch R88).
+        let border_color = style
+            .border_color
+            .or_else(|| style.border_gradient.as_ref().map(|it| it.first_color()));
         element.border_color = match &forced {
-            Some(forced) => forced.own_border(style.border_color),
-            None => style.border_color,
+            Some(forced) => forced.own_border(border_color),
+            None => border_color,
         };
         element.corner_radii = style
             .corner_radii
