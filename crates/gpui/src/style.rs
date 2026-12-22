@@ -358,6 +358,13 @@ pub struct Style {
     /// The border color of this element
     pub border_color: Option<Hsla>,
 
+    /// The gradient this element's border is painted with, over `border_color` (Astryx
+    /// patch R88).
+    pub border_gradient: Option<Box<Background>>,
+
+    /// A still glow around this element, usually a line (Astryx patch R88).
+    pub glow: Option<Box<Glow>>,
+
     /// The border style of this element
     pub border_style: BorderStyle,
 
@@ -519,6 +526,17 @@ pub enum Visibility {
     Visible,
     /// The element should not be drawn, but should still take up space in the layout.
     Hidden,
+}
+
+/// A still glow around a line (Astryx patch R88): a gradient that runs along the element and
+/// fades out over a radius around it. One rectangle, no blur pass, and nothing to draw again
+/// at rest.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct Glow {
+    /// The glow's color, or its colors along the element.
+    pub gradient: Background,
+    /// How far past the element's edges it reaches.
+    pub radius: Pixels,
 }
 
 /// The possible values of the box-shadow property
@@ -946,6 +964,10 @@ impl Style {
                 if self
                     .border_color
                     .is_some_and(|color| !color.is_transparent())
+                    || self
+                        .border_gradient
+                        .as_ref()
+                        .is_some_and(|gradient| !gradient.is_transparent())
                 {
                     min.x += self.border_widths.left.to_pixels(rem_size);
                     max.x -= self.border_widths.right.to_pixels(rem_size);
@@ -1003,6 +1025,9 @@ impl Style {
             .clamp_radii_for_quad_size(bounds.size);
 
         window.paint_drop_shadows(bounds, corner_radii, &self.box_shadow);
+        if let Some(glow) = &self.glow {
+            window.paint_glow(bounds, glow.gradient, glow.radius);
+        }
 
         // Astryx patches R2 and R35: what is behind is blurred and recolored before the
         // background draws over it.
@@ -1037,11 +1062,9 @@ impl Style {
                     | BackgroundTag::PatternSlash
                     | BackgroundTag::Checkerboard => color.solid,
 
-                    BackgroundTag::LinearGradient => color
-                        .colors
-                        .first()
-                        .map(|stop| stop.color)
-                        .unwrap_or_default(),
+                    BackgroundTag::LinearGradient | BackgroundTag::MultiStopGradient => {
+                        color.first_color()
+                    }
                 },
                 None => Hsla::default(),
             };
@@ -1062,12 +1085,31 @@ impl Style {
 
         let border_color = match forced {
             Some(scope) if self.border_widths.any(|length| !length.is_zero()) => {
-                own(self.forced_border_color)
-                    .or_else(|| self.border_color.map(|color| scope.border(color)))
+                own(self.forced_border_color).or_else(|| {
+                    // Forced colors keep a border and drop its gradient.
+                    self.border_color
+                        .or_else(|| self.border_gradient.as_ref().map(|it| it.first_color()))
+                        .map(|color| scope.border(color))
+                })
             }
             _ => self.border_color,
         };
-        if border_color.is_some_and(|color| !color.is_transparent())
+        let border_gradient = self
+            .border_gradient
+            .as_deref()
+            .filter(|_| forced.is_none_or(|scope| !scope.drops_shadows()))
+            .filter(|gradient| !gradient.is_transparent());
+        if let Some(gradient) = border_gradient {
+            if self.border_widths.any(|length| !length.is_zero()) {
+                window.paint_border_gradient(
+                    bounds,
+                    corner_radii,
+                    self.border_widths.to_pixels(rem_size),
+                    self.border_style,
+                    *gradient,
+                );
+            }
+        } else if border_color.is_some_and(|color| !color.is_transparent())
             && self.border_widths.any(|length| !length.is_zero())
         {
             let border_color = border_color.unwrap_or_default();
@@ -1148,6 +1190,8 @@ impl Default for Style {
             flex_basis: Length::Auto,
             background: None,
             border_color: None,
+            border_gradient: None,
+            glow: None,
             border_style: BorderStyle::default(),
             corner_radii: Corners::default(),
             box_shadow: Default::default(),

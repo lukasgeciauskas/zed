@@ -747,6 +747,7 @@ pub(crate) enum BackgroundTag {
     LinearGradient = 1,
     PatternSlash = 2,
     Checkerboard = 3,
+    MultiStopGradient = 4,
 }
 
 /// A color space for color interpolation.
@@ -773,7 +774,64 @@ impl Display for ColorSpace {
     }
 }
 
+/// The most color stops [`linear_gradient_stops`] takes (Astryx patch R88).
+pub const MAX_GRADIENT_STOPS: usize = 5;
+
+/// A multi-stop gradient's color stop as the shaders read it (Astryx patch R88): the color
+/// in 8 bits a channel in the first number, its alpha and its place along the gradient in 12
+/// bits each in the second. Whole numbers below 2^24, which an `f32` holds exactly, so no
+/// shader reinterprets bits (a NaN pattern need not survive a load).
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct PackedStop {
+    rgb: f32,
+    alpha_and_place: f32,
+}
+
+const PACKED_STOP_LEVELS: f32 = 4095.0;
+
+impl PackedStop {
+    fn new(stop: LinearColorStop) -> Self {
+        let color = Rgba::from(stop.color);
+        let channel = |value: f32| (value.clamp(0.0, 1.0) * 255.0).round();
+        let mut packed = Self {
+            rgb: channel(color.r) * 65536.0 + channel(color.g) * 256.0 + channel(color.b),
+            alpha_and_place: (stop.percentage.clamp(0.0, 1.0) * PACKED_STOP_LEVELS).round(),
+        };
+        packed.set_alpha(color.a);
+        packed
+    }
+
+    fn alpha(self) -> f32 {
+        (self.alpha_and_place / 4096.0).floor() / PACKED_STOP_LEVELS
+    }
+
+    fn set_alpha(&mut self, alpha: f32) {
+        let place = self.alpha_and_place % 4096.0;
+        self.alpha_and_place =
+            (alpha.clamp(0.0, 1.0) * PACKED_STOP_LEVELS).round() * 4096.0 + place;
+    }
+
+    fn unpack(self) -> LinearColorStop {
+        let rgb = self.rgb as u32;
+        let channel = |shift: u32| ((rgb >> shift) & 0xff) as f32 / 255.0;
+        LinearColorStop {
+            color: Hsla::from(Rgba {
+                r: channel(16),
+                g: channel(8),
+                b: channel(0),
+                a: self.alpha(),
+            }),
+            percentage: self.alpha_and_place % 4096.0 / PACKED_STOP_LEVELS,
+        }
+    }
+}
+
 /// A background color, which can be either a solid color or a linear gradient.
+///
+/// A gradient of more than two stops (Astryx patch R88) keeps this size, so that a quad
+/// without one costs what it did: its stops are packed into `colors` ([`PackedStop`]), and
+/// `solid` holds its glow's radius (`h`) and its grain (`s`). `pad` is 1 where it paints a
+/// quad's border instead of its inside.
 #[derive(Clone, Copy, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[repr(C)]
 pub struct Background {
@@ -782,7 +840,7 @@ pub struct Background {
     pub(crate) solid: Hsla,
     pub(crate) gradient_angle_or_pattern_height: f32,
     pub(crate) colors: [LinearColorStop; 2],
-    /// Padding for alignment for repr(C) layout.
+    /// Padding for alignment for repr(C) layout; a multi-stop gradient's border flag.
     pad: u32,
 }
 
@@ -804,6 +862,12 @@ impl std::fmt::Debug for Background {
                 f,
                 "Checkerboard({:?}, {})",
                 self.solid, self.gradient_angle_or_pattern_height
+            ),
+            BackgroundTag::MultiStopGradient => write!(
+                f,
+                "MultiStopGradient({}, {:?})",
+                self.gradient_angle_or_pattern_height,
+                self.packed_stops().map(PackedStop::unpack)
             ),
         }
     }
@@ -875,6 +939,39 @@ pub fn linear_gradient(
     }
 }
 
+/// Creates a linear gradient of up to [`MAX_GRADIENT_STOPS`] color stops, CSS
+/// `linear-gradient()` (Astryx patch R88); stops past the fifth are left out.
+///
+/// `angle` is in degrees, 0 to the top and 90 to the right. The gradient line has the length
+/// CSS gives it and colors mix premultiplied, as in CSS; a stop placed before the one ahead
+/// of it moves up to it, and two stops at one place make a hard edge.
+///
+/// As a border: [`Styled::border_gradient`](crate::Styled::border_gradient). As a line's
+/// glow: [`Styled::glow`](crate::Styled::glow).
+pub fn linear_gradient_stops(
+    angle: f32,
+    stops: impl IntoIterator<Item = LinearColorStop>,
+) -> Background {
+    let mut background = Background {
+        tag: BackgroundTag::MultiStopGradient,
+        gradient_angle_or_pattern_height: angle,
+        ..Default::default()
+    };
+    let mut stops = stops.into_iter();
+    let mut last = LinearColorStop::default();
+    // The places left over repeat the last stop, so a shader needs no count.
+    background.set_packed_stops([(); MAX_GRADIENT_STOPS].map(|()| {
+        if let Some(stop) = stops.next() {
+            last = LinearColorStop {
+                color: stop.color,
+                percentage: stop.percentage.max(last.percentage),
+            };
+        }
+        PackedStop::new(last)
+    }));
+    background
+}
+
 /// A color stop in a linear gradient.
 ///
 /// <https://developer.mozilla.org/en-US/docs/Web/CSS/gradient/linear-gradient#linear-color-stop>
@@ -928,6 +1025,16 @@ impl Background {
     /// Returns a new background color with the same hue, saturation, and lightness, but with a modified alpha value.
     pub fn opacity(&self, factor: f32) -> Self {
         let mut background = *self;
+        if self.tag == BackgroundTag::MultiStopGradient {
+            let factor = factor.clamp(0.0, 1.0);
+            if factor < 1.0 {
+                background.set_packed_stops(self.packed_stops().map(|mut stop| {
+                    stop.set_alpha(stop.alpha() * factor);
+                    stop
+                }));
+            }
+            return background;
+        }
         background.solid = background.solid.opacity(factor);
         background.colors = [
             self.colors[0].opacity(factor),
@@ -943,7 +1050,123 @@ impl Background {
             BackgroundTag::LinearGradient => self.colors.iter().all(|c| c.color.is_transparent()),
             BackgroundTag::PatternSlash => self.solid.is_transparent(),
             BackgroundTag::Checkerboard => self.solid.is_transparent(),
+            BackgroundTag::MultiStopGradient => {
+                self.packed_stops().iter().all(|stop| stop.alpha() == 0.0)
+            }
         }
+    }
+
+    /// Adds a fine still grain to a gradient, as brushed metal and smoked glass have
+    /// (Astryx patch R88): each device pixel's color and alpha move by up to `strength` of
+    /// their range, by a pattern that belongs to the element, so it moves with it and never
+    /// changes at rest. 0.02 to 0.05 is felt more than seen. A solid color and a gradient of
+    /// two stops become a multi-stop one; a pattern stays as it is.
+    pub fn grain(self, strength: f32) -> Self {
+        let mut background = self.into_multi_stop();
+        if background.tag == BackgroundTag::MultiStopGradient {
+            background.solid.s = strength.clamp(0.0, 1.0);
+        }
+        background
+    }
+
+    /// The color at the start of a gradient, or the solid or pattern color (Astryx patch
+    /// R88).
+    pub fn first_color(&self) -> Hsla {
+        match self.tag {
+            BackgroundTag::Solid | BackgroundTag::PatternSlash | BackgroundTag::Checkerboard => {
+                self.solid
+            }
+            BackgroundTag::LinearGradient => self.colors[0].color,
+            BackgroundTag::MultiStopGradient => self.packed_stops()[0].unpack().color,
+        }
+    }
+
+    /// The same colors as a multi-stop gradient, which a border and a glow are painted
+    /// with; a pattern stays as it is.
+    fn into_multi_stop(self) -> Self {
+        match self.tag {
+            BackgroundTag::Solid => {
+                linear_gradient_stops(0.0, [linear_color_stop(self.solid, 0.0)])
+            }
+            BackgroundTag::LinearGradient => {
+                linear_gradient_stops(self.gradient_angle_or_pattern_height, self.colors)
+                    .color_space(self.color_space)
+            }
+            BackgroundTag::MultiStopGradient
+            | BackgroundTag::PatternSlash
+            | BackgroundTag::Checkerboard => self,
+        }
+    }
+
+    /// This background painting a quad's border instead of its inside. A pattern paints the
+    /// border in its color.
+    pub(crate) fn painting_border(self) -> Self {
+        let mut background = self.into_multi_stop();
+        if background.tag != BackgroundTag::MultiStopGradient {
+            background = Background::from(self.solid).into_multi_stop();
+        }
+        background.pad = 1;
+        background
+    }
+
+    /// Whether this background paints a quad's border instead of its inside.
+    pub(crate) fn paints_border(&self) -> bool {
+        self.tag == BackgroundTag::MultiStopGradient && self.pad == 1
+    }
+
+    /// This background painting a quad's inside again.
+    pub(crate) fn painting_inside(mut self) -> Self {
+        if self.paints_border() {
+            self.pad = 0;
+        }
+        self
+    }
+
+    /// This background fading out over `radius` device pixels at each side of the quad it
+    /// fills. A pattern glows in its color.
+    pub(crate) fn glowing(self, radius: f32) -> Self {
+        let mut background = self.painting_border().painting_inside();
+        background.solid.h = radius;
+        background
+    }
+
+    fn packed_stops(&self) -> [PackedStop; MAX_GRADIENT_STOPS] {
+        let [first, second] = &self.colors;
+        [
+            (first.color.h, first.color.s),
+            (first.color.l, first.color.a),
+            (first.percentage, second.color.h),
+            (second.color.s, second.color.l),
+            (second.color.a, second.percentage),
+        ]
+        .map(|(rgb, alpha_and_place)| PackedStop {
+            rgb,
+            alpha_and_place,
+        })
+    }
+
+    fn set_packed_stops(&mut self, stops: [PackedStop; MAX_GRADIENT_STOPS]) {
+        let [a, b, c, d, e] = stops;
+        self.colors = [
+            LinearColorStop {
+                color: Hsla {
+                    h: a.rgb,
+                    s: a.alpha_and_place,
+                    l: b.rgb,
+                    a: b.alpha_and_place,
+                },
+                percentage: c.rgb,
+            },
+            LinearColorStop {
+                color: Hsla {
+                    h: c.alpha_and_place,
+                    s: d.rgb,
+                    l: d.alpha_and_place,
+                    a: e.rgb,
+                },
+                percentage: e.alpha_and_place,
+            },
+        ];
     }
 }
 
@@ -1041,6 +1264,105 @@ mod tests {
         assert_eq!(background.opacity(0.5).colors[1], to.opacity(0.5));
         assert!(!background.is_transparent());
         assert!(background.opacity(0.0).is_transparent());
+    }
+
+    #[test]
+    fn test_multi_stop_gradient_keeps_its_stops() {
+        let white = |alpha: f32| hsla(0.0, 0.0, 1.0, alpha);
+        let metal = linear_gradient_stops(
+            180.0,
+            [
+                (0.14, 0.0),
+                (0.28, 0.16),
+                (0.17, 0.36),
+                (0.12, 0.64),
+                (0.15, 1.0),
+            ]
+            .map(|(alpha, place)| linear_color_stop(white(alpha), place)),
+        );
+        assert_eq!(metal.tag, BackgroundTag::MultiStopGradient);
+        assert!(!metal.is_transparent());
+        for (stop, (alpha, place)) in metal
+            .packed_stops()
+            .map(PackedStop::unpack)
+            .into_iter()
+            .zip([
+                (0.14, 0.0),
+                (0.28, 0.16),
+                (0.17, 0.36),
+                (0.12, 0.64),
+                (0.15, 1.0),
+            ])
+        {
+            assert_eq!(stop.color.l, 1.0);
+            assert!((stop.color.a - alpha).abs() < 0.0002, "{stop:?}");
+            assert!((stop.percentage - place).abs() < 0.0002, "{stop:?}");
+        }
+        // An `f32` holds each packed number exactly.
+        for stop in metal.packed_stops() {
+            assert_eq!(stop.rgb, 16777215.0);
+            assert!(stop.alpha_and_place < 16777216.0 && stop.alpha_and_place.fract() == 0.0);
+        }
+
+        let faded = metal.opacity(0.5);
+        assert!((faded.packed_stops()[1].alpha() - 0.14).abs() < 0.0003);
+        assert_eq!(
+            faded.packed_stops()[1].unpack().percentage,
+            metal.packed_stops()[1].unpack().percentage
+        );
+        assert!(metal.opacity(0.0).is_transparent());
+        assert_eq!(metal.opacity(1.0), metal);
+    }
+
+    #[test]
+    fn test_multi_stop_gradient_fixes_up_its_stops_as_css_does() {
+        let red = Hsla::from(rgba(0xff0000ff));
+        let blue = Hsla::from(rgba(0x0000ffff));
+        let gradient = linear_gradient_stops(
+            90.0,
+            [linear_color_stop(red, 0.6), linear_color_stop(blue, 0.2)],
+        );
+        let stops = gradient.packed_stops();
+        // A stop before the one ahead of it moves up to it, and the last one fills the rest.
+        assert_eq!(stops[1].alpha_and_place, stops[0].alpha_and_place);
+        assert!(stops[2..].iter().all(|stop| *stop == stops[1]));
+        assert_eq!(gradient.first_color(), red);
+        assert!(linear_gradient_stops(0.0, []).is_transparent());
+        // Stops past the fifth are left out.
+        let many = linear_gradient_stops(
+            0.0,
+            (0..7).map(|index| linear_color_stop(red, index as f32 / 10.0)),
+        );
+        assert!((many.packed_stops()[4].unpack().percentage - 0.4).abs() < 0.0002);
+    }
+
+    #[test]
+    fn test_a_gradient_paints_a_border_or_a_glow() {
+        let red = Hsla::from(rgba(0xff0000ff));
+        let border = Background::from(red).painting_border();
+        assert!(border.paints_border());
+        assert!(!border.painting_inside().paints_border());
+        assert!(!Background::from(red).paints_border());
+        // A pattern's border takes the pattern's color.
+        assert_eq!(
+            pattern_slash(red, 1.0, 2.0).painting_border().first_color(),
+            red
+        );
+        let glow = linear_gradient(
+            90.0,
+            linear_color_stop(red, 0.0),
+            linear_color_stop(red.opacity(0.0), 1.0),
+        )
+        .glowing(12.0);
+        assert_eq!(glow.solid.h, 12.0);
+        assert!(!glow.paints_border());
+        assert_eq!(Background::from(red).grain(0.03).solid.s, 0.03);
+    }
+
+    #[test]
+    fn test_a_quad_stays_as_small_as_it_was() {
+        assert_eq!(std::mem::size_of::<Background>(), 72);
+        assert_eq!(std::mem::size_of::<crate::Quad>(), 160);
     }
 
     #[test]

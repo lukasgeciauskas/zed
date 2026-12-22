@@ -447,6 +447,7 @@ impl ForcedColorScope {
                 ..self.background
             })),
             BackgroundTag::LinearGradient
+            | BackgroundTag::MultiStopGradient
             | BackgroundTag::PatternSlash
             | BackgroundTag::Checkerboard => None,
         }

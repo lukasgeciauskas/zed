@@ -6729,6 +6729,63 @@ impl Window {
         self.insert_quad(quad);
     }
 
+    /// Paints a border of `widths` with a gradient that runs over the whole of `bounds`
+    /// (Astryx patch R88): brushed metal along an edge, a frame lit from one corner.
+    pub fn paint_border_gradient(
+        &mut self,
+        bounds: Bounds<Pixels>,
+        corner_radii: Corners<Pixels>,
+        widths: Edges<Pixels>,
+        style: BorderStyle,
+        gradient: impl Into<Background>,
+    ) {
+        self.paint_quad_unforced(quad(
+            bounds,
+            corner_radii,
+            gradient.into().painting_border(),
+            widths,
+            transparent_black(),
+            style,
+        ));
+    }
+
+    /// Paints the still glow of a line that fills `bounds` (Astryx patch R88): `gradient`
+    /// along the line, fading out over `radius` around it. It is one rectangle with no blur,
+    /// drawn again only when the frame is. Paint the line itself after it. Forced colors drop
+    /// it, as they drop shadows.
+    pub fn paint_glow(
+        &mut self,
+        bounds: Bounds<Pixels>,
+        gradient: impl Into<Background>,
+        radius: Pixels,
+    ) {
+        self.invalidator.debug_assert_paint();
+        if radius <= Pixels::ZERO
+            || self
+                .forced_color_scope()
+                .is_some_and(|scope| scope.drops_shadows())
+        {
+            return;
+        }
+        let transform = self.element_transform();
+        let line = self.snap_bounds(transform.apply_bounds(bounds));
+        let radius = ScaledPixels(
+            (radius.0 * transform.length_scale() * self.scale_factor())
+                .ceil()
+                .max(1.0),
+        );
+        let quad = Quad {
+            bounds: line.dilate(radius),
+            content_mask: self.snapped_content_mask(),
+            background: gradient
+                .into()
+                .glowing(radius.0)
+                .opacity(self.element_opacity()),
+            ..Quad::default()
+        };
+        self.insert_quad(quad);
+    }
+
     /// Paints a blurred copy of what is already drawn behind `bounds`, clipped to its
     /// corners, CSS `backdrop-filter: blur(radius)` (Astryx patch R2). Paint the element's
     /// background after it. A renderer without the effect draws nothing for it.
@@ -6811,9 +6868,15 @@ impl Window {
     }
 
     fn insert_quad(&mut self, quad: Quad) {
-        let has_background = !quad.background.is_transparent();
-        let has_border =
-            quad.border_widths != Edges::default() && !quad.border_color.is_transparent();
+        // Astryx patch R88: a gradient that paints the border is no background.
+        let gradient_border = quad.background.paints_border();
+        let has_background = !gradient_border && !quad.background.is_transparent();
+        let has_border = quad.border_widths != Edges::default()
+            && if gradient_border {
+                !quad.background.is_transparent()
+            } else {
+                !quad.border_color.is_transparent()
+            };
         if !has_background && !has_border {
             return;
         }
@@ -6843,7 +6906,11 @@ impl Window {
         // border, corners and gradients are still shaded relative to the full quad.
         let strip_quad = if plain_border {
             Quad {
-                background: quad.border_color.into(),
+                background: if gradient_border {
+                    quad.background.painting_inside()
+                } else {
+                    quad.border_color.into()
+                },
                 border_widths: Edges::default(),
                 ..quad
             }
